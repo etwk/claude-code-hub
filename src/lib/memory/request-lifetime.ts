@@ -226,7 +226,8 @@ function responseOwner(lifetime: RequestMemoryLifetime) {
 }
 
 export async function withRequestMemoryLifetime(
-  operation: () => Promise<Response>
+  operation: () => Promise<Response>,
+  clientSignal?: AbortSignal
 ): Promise<Response> {
   const lifetime = new RequestMemoryLifetime();
   const { token, release, sourceEnded, beginCancel } = responseOwner(lifetime);
@@ -236,6 +237,23 @@ export async function withRequestMemoryLifetime(
       if (!response.body) {
         release();
         return response;
+      }
+      // Next skips piping if the client disconnected while the handler was
+      // waiting for upstream. No one will pull or cancel the buffered error.
+      // Cancel only after the operation settles; detached work owns its leases.
+      if (clientSignal?.aborted) {
+        // A tee can wait forever for its other branch. Give cancellation the
+        // same bounded background ownership as a detached metering drain.
+        void retainRequestMemoryUntil(
+          response.body.cancel(clientSignal.reason),
+          "disconnected-response"
+        ).catch((error) => {
+          logger.warn("[RequestMemory] Disconnected response cancellation failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+        release();
+        return new Response(null, { status: 499 });
       }
       const reader = response.body.getReader();
       // A consumer may stop after the final chunk without pulling EOF. The source

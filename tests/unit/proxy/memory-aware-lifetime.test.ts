@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AsyncTaskManager } from "@/lib/async-task-manager";
 import { loadRequestBody, retainRequestMemory } from "@/lib/body-store/request-body-store";
@@ -107,6 +108,61 @@ describe("请求内存确定性回收", () => {
       else await expect(reader.read()).rejects.toThrow("source failed");
     }
   );
+
+  it.each(["resolve", "reject"] as const)(
+    "keeps detached owners through pre-handoff cancellation (%s)",
+    async (end) => {
+      const governor = new MemoryGovernor({ remote: false, monitor: false });
+      const client = new AbortController();
+      const cancelStarted = Promise.withResolvers<unknown>();
+      const canceled = Promise.withResolvers<void>();
+      let releaseBackground!: () => void;
+      const pending = withRequestMemoryLifetime(async () => {
+        attachRequestMemory(governor.tryLease(100)!);
+        releaseBackground = retainCurrentRequestMemory("detached");
+        client.abort();
+        return new Response(
+          new ReadableStream({
+            cancel(reason) {
+              cancelStarted.resolve(reason);
+              return canceled.promise;
+            },
+          })
+        );
+      }, client.signal);
+      expect(await cancelStarted.promise).toBe(client.signal.reason);
+      expect(governor.snapshot().usedBytes).toBe(100);
+      if (end === "resolve") canceled.resolve();
+      else canceled.reject(new Error("source already gone"));
+      const response = await pending;
+      expect(response.status).toBe(499);
+      expect(response.body).toBeNull();
+      // Let the stream's cancellation promise and retention callback settle.
+      await nextTurn();
+      expect(governor.snapshot().usedBytes).toBe(100);
+      releaseBackground();
+      expect(governor.snapshot().usedBytes).toBe(0);
+    }
+  );
+
+  it("returns after disconnect even if cancellation waits on an unread clone", async () => {
+    vi.useFakeTimers();
+    const governor = new MemoryGovernor({ remote: false, monitor: false });
+    const source = new Response("buffered");
+    const unread = source.clone();
+    const forced = vi.fn();
+    const result = await withRequestMemoryLifetime(async () => {
+      attachRequestMemory(governor.tryLease(100)!);
+      onRequestMemoryForcedEnd(forced);
+      return source;
+    }, AbortSignal.abort());
+    expect(result.status).toBe(499);
+    expect(governor.snapshot().usedBytes).toBe(100);
+    await vi.advanceTimersByTimeAsync(151_000);
+    expect(forced).toHaveBeenCalledOnce();
+    expect(governor.snapshot().usedBytes).toBe(0);
+    await unread.body!.cancel();
+  });
 
   it("does not release on reader.closed before source cancellation settles", async () => {
     const governor = new MemoryGovernor({ remote: false, monitor: false });

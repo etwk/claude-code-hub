@@ -106,6 +106,7 @@ vi.mock("@/lib/logger", () => ({
 
 import { ProxyError } from "@/app/v1/_lib/proxy/errors";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
+import { getRequestMemoryLifetimeStats } from "@/lib/memory/request-lifetime";
 
 const settings: ProxySettingsFixture = {
   enableHighConcurrencyMode: false,
@@ -141,6 +142,48 @@ describe("handleProxyRequest public error behavior", () => {
     boundary.decrementObservedConcurrentCount.mockResolvedValue(undefined);
     boundary.trackObservedSession.mockResolvedValue(undefined);
   });
+
+  it.each([true, false])(
+    "handles a pre-header 499 without leaking a long history (aborted=%s)",
+    async (aborted) => {
+      const client = new AbortController();
+      const before = getRequestMemoryLifetimeStats().active;
+      const waiting = Promise.withResolvers<void>();
+      const upstream = Promise.withResolvers<Response>();
+      boundary.runGuards.mockResolvedValue(null);
+      boundary.send.mockImplementation(() => {
+        waiting.resolve();
+        return upstream.promise;
+      });
+      const request = new Request("http://localhost/v1/responses", {
+        method: "POST",
+        signal: client.signal,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          model: "gpt-test",
+          stream: true,
+          input: Array.from({ length: 2930 }, (_, i) => ({
+            role: i % 2 ? "assistant" : "user",
+            content: `message ${i}`,
+          })),
+        }),
+      });
+      const pending = handleProxyRequest(new Context(request));
+      await waiting.promise;
+      if (aborted) client.abort();
+      expect(getRequestMemoryLifetimeStats().active).toBe(before + 1);
+      upstream.reject(new ProxyError("Client aborted request", 499));
+      const response = await pending;
+      expect(response.status).toBe(499);
+      if (aborted) {
+        // A destroyed transport never reads or cancels the returned body.
+        expect(response.body).toBeNull();
+      } else {
+        expect((await response.json()).error).toBeDefined();
+      }
+      expect(getRequestMemoryLifetimeStats().active).toBe(before);
+    }
+  );
 
   it("translates a post-session forwarding error through the real error handler", async () => {
     boundary.runGuards.mockImplementation(async (session) => {

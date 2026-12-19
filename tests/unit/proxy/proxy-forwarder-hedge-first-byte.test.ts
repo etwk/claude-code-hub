@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
+import { attachRequestMemory, withRequestMemoryLifetime } from "@/lib/memory/request-lifetime";
+import { MemoryGovernor } from "../../../server-lib/memory-governor";
 
 const mocks = vi.hoisted(() => ({
   pickRandomProviderWithExclusion: vi.fn(),
@@ -1867,6 +1869,72 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
       expect(mocks.releaseProviderSession).toHaveBeenCalledWith(1, "sess-hedge");
       expect(mocks.releaseProviderSession).toHaveBeenCalledWith(2, "sess-hedge");
       expect(mocks.releaseProviderSession).not.toHaveBeenCalledWith(3, "sess-hedge");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a pending alternate endpoint owns request memory but cannot launch after client abort", async () => {
+    vi.useFakeTimers();
+    try {
+      const client = new AbortController();
+      const session = createSession(client.signal);
+      const first = createProvider({ id: 1, name: "p1", firstByteTimeoutStreamingMs: 100 });
+      const second = createProvider({ id: 2, name: "p2", firstByteTimeoutStreamingMs: 100 });
+      setProviderWithSessionRef(session, first);
+      mocks.pickRandomProviderWithExclusion.mockResolvedValueOnce(second);
+      const governor = new MemoryGovernor({ remote: false, monitor: false });
+      const waiting = Promise.withResolvers<void>();
+      const lookup = vi
+        .spyOn(
+          ProxyForwarder as unknown as {
+            resolveStreamingHedgeEndpoint: (
+              s: ProxySession,
+              p: Provider
+            ) => Promise<{ endpointId: null; baseUrl: string; endpointUrl: string }>;
+          },
+          "resolveStreamingHedgeEndpoint"
+        )
+        .mockImplementation(async (_session, provider) => {
+          if (provider.id === second.id) await waiting.promise;
+          return { endpointId: null, baseUrl: provider.url, endpointUrl: provider.url };
+        });
+      const controller = new AbortController();
+      const forward = vi
+        .spyOn(
+          ProxyForwarder as unknown as {
+            doForward: (...args: unknown[]) => Promise<Response>;
+          },
+          "doForward"
+        )
+        .mockImplementation(async (attemptSession) => {
+          const runtime = attemptSession as ProxySession & AttemptRuntime;
+          runtime.responseController = controller;
+          runtime.clearResponseTimeout = vi.fn();
+          return createStreamingResponse({ label: "p1", firstChunkDelayMs: 500, controller });
+        });
+      const started = Promise.withResolvers<void>();
+      const pending = withRequestMemoryLifetime(async () => {
+        attachRequestMemory(governor.tryLease(100)!);
+        const result = ProxyForwarder.send(session);
+        // Unlike Node timers, fake timers execute in the advancing caller's
+        // async context. Fire the threshold inside the request scope.
+        await vi.advanceTimersByTimeAsync(110);
+        started.resolve();
+        return result;
+      }, client.signal);
+      const rejected = expect(pending).rejects.toMatchObject({ statusCode: 499 });
+      await started.promise;
+      expect(lookup).toHaveBeenCalledTimes(2);
+      client.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      await rejected;
+      expect(governor.snapshot().usedBytes).toBe(100);
+      waiting.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(governor.snapshot().usedBytes).toBe(0);
+      expect(forward).toHaveBeenCalledOnce();
+      expect(mocks.releaseProviderSession).toHaveBeenCalledWith(second.id, "sess-hedge");
     } finally {
       vi.useRealTimers();
     }
