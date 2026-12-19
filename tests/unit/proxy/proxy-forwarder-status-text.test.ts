@@ -82,6 +82,27 @@ describe("ProxyForwarder - HTTP response framing", () => {
     await expect(send()).rejects.toMatchObject({ statusCode: 502 });
     expect(body.destroyed).toBe(true);
   });
+  it("checks both zlib header bytes before choosing wrapped over raw DEFLATE", async () => {
+    const data = Buffer.from("080200fdff7b7d010000ffff", "hex");
+    const body = Readable.from([data.subarray(0, 1), data.subarray(1)]);
+    undiciMocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      headers: { "content-encoding": "deflate" },
+      body,
+    });
+    expect(await (await send()).text()).toBe("{}");
+  });
+
+  it("does not report success for a partial second Zstd frame", async () => {
+    const frame = zstdCompressSync("first");
+    const body = Readable.from([Buffer.concat([frame, frame.subarray(0, 2)])]);
+    undiciMocks.request.mockResolvedValueOnce({
+      statusCode: 200,
+      headers: { "content-encoding": "zstd" },
+      body,
+    });
+    await expect((await send()).text()).rejects.toThrow();
+  });
   it("tears down a stalled decoder on client cancellation", async () => {
     const body = new PassThrough();
     undiciMocks.request.mockResolvedValueOnce({

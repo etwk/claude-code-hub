@@ -207,16 +207,36 @@ import {
 // output open across frames and pause native decoding when the client stalls.
 function createFramedDecoder(encoding: "deflate" | "zstd") {
   let current: ReturnType<typeof createInflate | typeof createZstdDecompress> | undefined;
+  let firstByte: number | undefined;
   function writeFrame(chunk: Buffer, done: (error?: Error | null) => void) {
     if (!current) {
-      if (encoding === "zstd") current = createZstdDecompress();
-      else current = (chunk[0] & 15) === 8 ? createInflate() : createInflateRaw();
+      if (encoding === "zstd") {
+        // Node 22 treats a complete second frame as trailing junk. It needs the
+        // bytesWritten loop below; newer Node can reject truncated trailers.
+        current = createZstdDecompress({
+          rejectGarbageAfterEnd: Number.parseInt(process.versions.node, 10) >= 26,
+        });
+      } else {
+        // RFC 1950: method, window size and check bits, even for split headers.
+        if (firstByte === undefined && chunk.length === 1) {
+          firstByte = chunk[0];
+          return done();
+        }
+        const cmf = firstByte ?? chunk[0];
+        const flg = firstByte === undefined ? chunk[1] : chunk[0];
+        const wrapped = (cmf & 15) === 8 && cmf <= 0x78 && ((cmf << 8) | flg) % 31 === 0;
+        current = wrapped ? createInflate() : createInflateRaw();
+      }
       current.once("error", (error) => output.destroy(error));
       current.on("data", (data: Buffer) => {
         if (!output.push(data)) current?.pause();
       });
     }
     const decoder = current;
+    if (firstByte !== undefined) {
+      decoder.write(Buffer.from([firstByte]));
+      firstByte = undefined;
+    }
     const before = decoder.bytesWritten;
     decoder.write(chunk, (error) => {
       if (error || output.destroyed) return done(error);
@@ -247,6 +267,10 @@ function createFramedDecoder(encoding: "deflate" | "zstd") {
     },
     final(done) {
       if (!current) return done(new Error("Empty compressed response"));
+      // Even an empty Zstd skippable frame has a four-byte magic and size.
+      if (encoding === "zstd" && current.bytesWritten < 8) {
+        return done(new Error("Truncated upstream Zstd frame"));
+      }
       current.once("end", () => {
         output.push(null);
         done();
