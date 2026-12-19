@@ -48,7 +48,9 @@ describe("upstream wire encoding", () => {
 
   it("dispatches once, releases the lease, and leaves the next provider a plain request", async () => {
     const lease = { shrinkTo: vi.fn(), release: vi.fn() };
-    const governor = { tryLease: vi.fn(() => lease) } as unknown as memory.MemoryGovernor;
+    const governor = {
+      tryLeaseOptional: vi.fn(async () => lease),
+    } as unknown as memory.MemoryGovernor;
     vi.spyOn(memory, "getMemoryGovernor").mockReturnValue(governor);
     const settings = { ...config.getEnvConfig(), UPSTREAM_ZSTD_ORIGINS: [origin] };
     vi.spyOn(config, "getEnvConfig").mockReturnValue(settings);
@@ -84,6 +86,6 @@ describe("upstream wire encoding", () => {
     expect(mocks.request).toHaveBeenCalledTimes(2);
     expect(mocks.request.mock.calls[1][1].body).toBe(body);
     expect(mocks.request.mock.calls[1][1].headers).toEqual(Object.fromEntries(headers));
-    expect(governor.tryLease).toHaveBeenCalledTimes(1);
+    expect(governor.tryLeaseOptional).toHaveBeenCalledTimes(1);
   });
 });

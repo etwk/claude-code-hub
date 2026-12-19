@@ -40,10 +40,18 @@ export async function encodeUpstreamJson(
   const capacity = 3 * bytes + 4 * MIB;
   const heap = getHeapStatistics();
   if (capacity > (heap.heap_size_limit - heap.used_heap_size) * 0.5) return null;
-  const lease = governor.tryLease(capacity, "body_materialize", { requireCapacity: true });
-  if (!lease) return null;
+  const lease = await governor.tryLeaseOptional(
+    capacity,
+    "body_materialize",
+    init.signal ?? undefined
+  );
+  if (!lease) {
+    init.signal?.throwIfAborted();
+    return null;
+  }
   let retained = false;
   try {
+    init.signal?.throwIfAborted();
     const body = await compress(Buffer.from(init.body), {
       params: { [constants.ZSTD_c_compressionLevel]: 1, [constants.ZSTD_c_checksumFlag]: 1 },
     });

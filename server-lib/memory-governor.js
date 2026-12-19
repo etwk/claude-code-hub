@@ -5,6 +5,7 @@ const { readResourceSnapshot } = require("./resource-snapshot");
 const { MEMORY_CREDIT_MESSAGE } = require("./memory-coordinator");
 const CREDIT_BYTES = 1024 * 1024;
 const ADMISSION_WAIT_MS = 20_000;
+const OPTIONAL_WAIT_MS = 25;
 
 class LocalCapacityError extends Error {
   constructor() {
@@ -38,6 +39,7 @@ class MemoryGovernor {
     this.leases = new Set();
     this.credits = 0;
     this.nextId = 0;
+    this.cancelledId = 0;
     this.releasedTotal = 0;
     this.pending = null;
     this.healthy = 0;
@@ -47,6 +49,10 @@ class MemoryGovernor {
       this.processRef.on("message", (message) => {
         if (message?.type !== MEMORY_CREDIT_MESSAGE || message.id !== this.pending?.id) return;
         if (!Number.isSafeInteger(message.bytes) || message.bytes < 0) return;
+        if (this.pending.optional && performance.now() >= this.pending.deadline) {
+          this.cancelOptional();
+          return;
+        }
         this.credits += message.bytes;
         const pending = this.pending;
         clearTimeout(pending.timer);
@@ -72,8 +78,8 @@ class MemoryGovernor {
       if (this.processRef.connected) {
         if (excess > 0) { this.credits -= excess; this.releasedTotal += excess; }
         // 幂等心跳也修复空闲 worker 丢失归还消息的情况，不依赖下一次流量。
-        if (this.releasedTotal > 0) {
-          try { this.processRef.send({ type: MEMORY_CREDIT_MESSAGE, op: "release", bytes: excess, releasedTotal: this.releasedTotal }, () => {}); } catch {}
+        if (this.releasedTotal > 0 || this.cancelledId > 0) {
+          try { this.processRef.send({ type: MEMORY_CREDIT_MESSAGE, op: "release", bytes: Math.max(0, excess), releasedTotal: this.releasedTotal, cancelledId: this.cancelledId }, () => {}); } catch {}
         }
       }
       return;
@@ -130,14 +136,27 @@ class MemoryGovernor {
     this.stages[stage] = current;
   }
 
-  requestCredits(bytes) {
+  cancelOptional() {
+    const pending = this.pending;
+    if (!pending?.optional) return;
+    this.pending = null;
+    this.cancelledId = pending.id;
+    pending.resolve();
+    // Heartbeats and the next acquire repeat the cancellation if lost.
+    try {
+      this.processRef.send({ type: MEMORY_CREDIT_MESSAGE, op: "cancel", bytes: 0, cancelledId: pending.id }, () => {});
+    } catch { /* The coordinator also reclaims grants on worker exit. */ }
+  }
+
+  requestCredits(bytes, optional = false) {
     if (!this.remote || !this.processRef.connected) return Promise.resolve();
+    if (!optional && this.pending?.optional) this.cancelOptional();
     if (this.pending) return this.pending.promise;
     const id = ++this.nextId;
     let resolve;
     const promise = new Promise((done) => { resolve = done; });
-    const requested = Math.ceil(Math.max(bytes, CREDIT_BYTES) / CREDIT_BYTES) * CREDIT_BYTES;
-    const pending = { id, promise, resolve, requested, sending: false, timer: null };
+    const requested = optional ? bytes : Math.ceil(Math.max(bytes, CREDIT_BYTES) / CREDIT_BYTES) * CREDIT_BYTES;
+    const pending = { id, promise, resolve, requested, sending: false, timer: null, optional, deadline: optional ? performance.now() + OPTIONAL_WAIT_MS : Infinity };
     this.pending = pending;
     const send = () => {
       if (this.pending !== pending) return;
@@ -145,27 +164,27 @@ class MemoryGovernor {
       if (!pending.sending) {
         pending.sending = true;
         try {
-          this.processRef.send({ type: MEMORY_CREDIT_MESSAGE, op: "acquire", id, bytes: requested, releasedTotal: this.releasedTotal }, (error) => {
+          this.processRef.send({ type: MEMORY_CREDIT_MESSAGE, op: "acquire", id, bytes: requested, releasedTotal: this.releasedTotal, optional, cancelledId: this.cancelledId }, (error) => {
             pending.sending = false;
             if (error) resolve();
           });
         } catch { pending.sending = false; resolve(); }
       }
       // 回复丢失时重试相同 ID；IPC 写入尚未完成时不再堆积发送。
-      if (this.pending === pending) { pending.timer = setTimeout(send, 1000); pending.timer.unref?.(); }
+      if (!optional && this.pending === pending) { pending.timer = setTimeout(send, 1000); pending.timer.unref?.(); }
     };
     send();
     return promise;
   }
 
-  async waitForCredits(bytes, signal, waitMs) {
+  async waitForCredits(bytes, signal, waitMs, optional = false) {
     if (signal?.aborted) throw signal.reason || new DOMException("Aborted", "AbortError");
     if (waitMs <= 0) throw new LocalCapacityError();
     let timer;
     let onAbort;
     try {
       return await Promise.race([
-        this.requestCredits(bytes),
+        this.requestCredits(bytes, optional),
         new Promise((_, reject) => {
           timer = setTimeout(() => reject(new LocalCapacityError()), waitMs);
           onAbort = () => reject(signal.reason || new DOMException("Aborted", "AbortError"));
@@ -177,6 +196,28 @@ class MemoryGovernor {
       clearTimeout(timer);
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
+  }
+
+  // One bounded IPC exchange, never queue for capacity or compete with pending admission.
+  async tryLeaseOptional(bytes, tag, signal) {
+    if (this.waiting || this.pending) return null;
+    const options = { requireCapacity: true };
+    const lease = this.tryLease(bytes, tag, options);
+    if (lease || !this.remote || !this.processRef.connected) return lease;
+    // Accounting-only leases count against the budget but never ask for credits.
+    const deficit = bytes + this.used - this.credits;
+    const id = this.nextId + 1;
+    try {
+      const reply = await this.waitForCredits(deficit, signal, OPTIONAL_WAIT_MS, true);
+      if (!reply) return null;
+    } catch (error) {
+      if (!isLocalCapacityError(error)) throw error;
+      return null;
+    } finally {
+      if (this.pending?.id === id) this.cancelOptional();
+    }
+    signal?.throwIfAborted();
+    return this.waiting ? null : this.tryLease(bytes, tag, options);
   }
 
   // Optional work may skip itself for lack of budget even when admission is off.

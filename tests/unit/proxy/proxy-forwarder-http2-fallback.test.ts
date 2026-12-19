@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import * as upstreamJson from "@/app/v1/_lib/proxy/upstream-json";
+import * as config from "@/lib/config/env.schema";
 import {
   clearHttp2TransportQuarantine,
   isHttp2TransportQuarantined,
@@ -185,6 +187,70 @@ describe("ProxyForwarder HTTP/2 fallback", () => {
     await resetGlobalAgentPool();
   });
 
+  it("excludes encoding but preserves elapsed provider time across H1 fallback", async () => {
+    vi.useFakeTimers();
+    const provider = createProvider();
+    const session = createSession(provider);
+    const settings = {
+      ...config.getEnvConfig(),
+      UPSTREAM_ZSTD_ORIGINS: [new URL(provider.url).origin],
+    };
+    const env = vi.spyOn(config, "getEnvConfig").mockReturnValue(settings);
+    const encode = vi.spyOn(upstreamJson, "encodeUpstreamJson").mockImplementation(async () => {
+      vi.advanceTimersByTime(2000);
+      return null;
+    });
+    try {
+      mocks.request.mockImplementationOnce(() => {
+        vi.advanceTimersByTime(600);
+        throw Object.assign(new Error("Stream closed"), { code: "ERR_HTTP2_STREAM_ERROR" });
+      });
+      mocks.request.mockResolvedValueOnce(responseFixture());
+      const forwarder = ProxyForwarder as unknown as {
+        doForward: (...args: unknown[]) => Promise<Response>;
+      };
+      await forwarder.doForward(session, provider, provider.url);
+      expect(encode).toHaveBeenCalledTimes(2);
+      const signal = mocks.request.mock.calls[1][1].signal as AbortSignal;
+      vi.advanceTimersByTime(399);
+      expect(signal.aborted).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(signal.aborted).toBe(true);
+    } finally {
+      releaseAgent(session);
+      encode.mockRestore();
+      env.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+  it("does not revive an expired deadline to encode a fallback", async () => {
+    vi.useFakeTimers();
+    const provider = createProvider();
+    const session = createSession(provider);
+    const settings = {
+      ...config.getEnvConfig(),
+      UPSTREAM_ZSTD_ORIGINS: [new URL(provider.url).origin],
+    };
+    const env = vi.spyOn(config, "getEnvConfig").mockReturnValue(settings);
+    try {
+      mocks.request.mockImplementationOnce(() => {
+        vi.spyOn(performance, "now").mockReturnValue(1001);
+        throw Object.assign(new Error("Stream closed"), { code: "ERR_HTTP2_STREAM_ERROR" });
+      });
+      const forwarder = ProxyForwarder as unknown as {
+        doForward: (...args: unknown[]) => Promise<Response>;
+      };
+      await expect(forwarder.doForward(session, provider, provider.url)).rejects.toMatchObject({
+        statusCode: 524,
+      });
+      expect(mocks.request).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.mocked(performance.now).mockRestore?.();
+      releaseAgent(session);
+      env.mockRestore();
+      vi.useRealTimers();
+    }
+  });
   it("retries the same body over H1 and keeps later attempts on H1", async () => {
     const h2Error = new Error("Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM");
     Object.assign(h2Error, { code: "ERR_HTTP2_STREAM_ERROR" });

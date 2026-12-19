@@ -3967,7 +3967,7 @@ export class ProxyForwarder {
       const effectiveDelayMs = Math.max(1, delayMs);
       responseTimeoutPhase = phase;
       responseTimeoutRemainingMs = effectiveDelayMs;
-      responseTimeoutDeadlineAt = Date.now() + effectiveDelayMs;
+      responseTimeoutDeadlineAt = performance.now() + effectiveDelayMs;
       responseTimeoutPaused = false;
       responseTimeoutId = setTimeout(() => {
         responseTimeoutId = null;
@@ -3995,17 +3995,27 @@ export class ProxyForwarder {
     };
     const pauseScheduledResponseTimeout = () => {
       if (responseTimeoutPaused || !responseTimeoutId || responseTimeoutDeadlineAt === null) return;
-      responseTimeoutRemainingMs = Math.max(1, responseTimeoutDeadlineAt - Date.now());
+      responseTimeoutRemainingMs = Math.max(1, responseTimeoutDeadlineAt - performance.now());
       clearTimeout(responseTimeoutId);
       responseTimeoutId = null;
       responseTimeoutDeadlineAt = null;
       responseTimeoutPaused = true;
     };
-    const resumeScheduledResponseTimeout = () => {
+    const resumeScheduledResponseTimeout = (phase = "stream_gate_budget_resume") => {
       if (!responseTimeoutPaused) return;
       responseTimeoutPaused = false;
       if (responseController.signal.aborted || session.clientAbortSignal?.aborted) return;
-      scheduleResponseTimeout("stream_gate_budget_resume", responseTimeoutRemainingMs);
+      scheduleResponseTimeout(phase, responseTimeoutRemainingMs);
+    };
+    const encodingTimeout = {
+      pause: () => {
+        if (responseTimeoutDeadlineAt !== null && responseTimeoutDeadlineAt <= performance.now()) {
+          responseController.abort();
+        }
+        responseController.signal.throwIfAborted();
+        pauseScheduledResponseTimeout();
+      },
+      resume: () => resumeScheduledResponseTimeout(responseTimeoutPhase),
     };
     const buildResponseTimeoutError = () =>
       new ProxyError(
@@ -4250,7 +4260,8 @@ export class ProxyForwarder {
               provider.name,
               session,
               deferDetailSnapshotPersistence,
-              onUpstreamDispatch
+              onUpstreamDispatch,
+              encodingTimeout
             )
           : await fetchWithDispatch(proxyUrl, init);
       // ⭐ fetch 成功：收到 HTTP 响应头，保留响应超时继续监控
@@ -4518,7 +4529,8 @@ export class ProxyForwarder {
                 provider.name,
                 session,
                 deferDetailSnapshotPersistence,
-                onUpstreamDispatch
+                onUpstreamDispatch,
+                encodingTimeout
               )
             : await fetchWithDispatch(proxyUrl, http1FallbackInit);
 
@@ -4596,7 +4608,8 @@ export class ProxyForwarder {
                     provider.name,
                     session,
                     deferDetailSnapshotPersistence,
-                    onUpstreamDispatch
+                    onUpstreamDispatch,
+                    encodingTimeout
                   )
                 : await fetchWithDispatch(proxyUrl, fallbackInit);
               logger.info("ProxyForwarder: Direct connection succeeded after proxy failure", {
@@ -9566,7 +9579,8 @@ export class ProxyForwarder {
     providerName: string,
     session?: ProxySession,
     deferDetailSnapshotPersistence: boolean = false,
-    onUpstreamDispatch?: () => void
+    onUpstreamDispatch?: () => void,
+    encodingTimeout?: { pause(): void; resume(): void }
   ): Promise<Response> {
     const {
       FETCH_HEADERS_TIMEOUT: headersTimeout,
@@ -9607,10 +9621,17 @@ export class ProxyForwarder {
       return undefined;
     };
 
-    const encoded = origins?.length
-      ? await encodeUpstreamJson(url, init, origins, getMemoryGovernor())
-      : null;
-    if (encoded) retainRequestMemory(encoded.body, encoded.lease);
+    let encoded = null;
+    if (origins?.length) {
+      // Local encoding must not consume or reset the remaining provider deadline.
+      encodingTimeout?.pause();
+      try {
+        encoded = await encodeUpstreamJson(url, init, origins, getMemoryGovernor());
+        if (encoded) retainRequestMemory(encoded.body, encoded.lease);
+      } finally {
+        encodingTimeout?.resume();
+      }
+    }
     onUpstreamDispatch?.();
     const undiciRes = await undiciRequest(url, {
       method: init.method as string,

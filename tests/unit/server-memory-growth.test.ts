@@ -60,6 +60,18 @@ describe("remote memory growth", () => {
     expect(coordinator.snapshot().grantedBytes).toBe(0);
   });
 
+  it("preempts optional work for required growth instead of sharing its denial", async () => {
+    const { governor, close } = remoteGovernor(1024 ** 2);
+    const lease = governor.tryLease(0)!;
+    try {
+      const optional = governor.tryLeaseOptional(2 * 1024 ** 2, "body_materialize");
+      expect(await lease.tryGrowAsync(1024 ** 2)).toBe(true);
+      expect(await optional).toBeNull();
+    } finally {
+      lease.release();
+      close();
+    }
+  });
   it("returns false immediately after an authoritative partial grant", async () => {
     const { governor, close } = remoteGovernor(1536 * 1024);
     const lease = await governor.acquire(128 * 1024);

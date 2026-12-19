@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { EventEmitter } from "node:events";
 import { zstdDecompressSync } from "node:zlib";
 import { MemoryGovernor as Governor } from "../../../../../server-lib/memory-governor";
 import { describe, expect, it, vi } from "vitest";
@@ -19,7 +20,7 @@ const init = {
 function budget(available = true) {
   const lease = { shrinkTo: vi.fn(), release: vi.fn() };
   const tryLease = vi.fn(() => (available ? lease : null));
-  return { lease, tryLease, governor: { tryLease } as unknown as MemoryGovernor };
+  return { lease, tryLease, governor: { tryLeaseOptional: tryLease } as unknown as MemoryGovernor };
 }
 
 describe("private upstream request encoding", () => {
@@ -66,6 +67,43 @@ describe("private upstream request encoding", () => {
     expect(governor.snapshot().usedBytes).toBe(2);
     request?.release();
   });
+  it("covers existing accounting-only work on the first coordinated compression", async () => {
+    const child = Object.assign(new EventEmitter(), { env: {}, connected: true, send: vi.fn() });
+    const governor = new Governor({ processRef: child, remote: true, monitor: false });
+    const request = governor.tryLease(3 * 1024 ** 2)!;
+    expect(child.send).not.toHaveBeenCalled();
+    const pending = encodeUpstreamJson(url, init, [origin], governor);
+    const [message] = child.send.mock.calls[0];
+    child.emit("message", message);
+    const encoded = await pending;
+    expect(zstdDecompressSync(encoded!.body).toString()).toBe(json);
+    encoded!.lease.release();
+    request.release();
+    governor.sample();
+    expect(governor.snapshot()).toMatchObject({ usedBytes: 0, limitBytes: 0, waiting: 0 });
+  });
+  it("does not queue behind a missing credit reply or spend a late grant twice", async () => {
+    vi.useFakeTimers();
+    const child = Object.assign(new EventEmitter(), { env: {}, connected: true, send: vi.fn() });
+    try {
+      const governor = new Governor({ processRef: child, remote: true, monitor: false });
+      const pending = encodeUpstreamJson(url, init, [origin], governor);
+      expect(await encodeUpstreamJson(url, init, [origin], governor)).toBeNull();
+      expect(child.send).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(await pending).toBeNull();
+      const [message] = child.send.mock.calls[0];
+      child.emit("message", message);
+      child.emit("message", message);
+      expect(governor.snapshot()).toMatchObject({ limitBytes: 0, usedBytes: 0 });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(child.send).toHaveBeenCalledTimes(2);
+      expect(child.send.mock.calls[1][0]).toMatchObject({ op: "cancel", cancelledId: message.id });
+    } finally {
+      child.emit("disconnect");
+      vi.useRealTimers();
+    }
+  });
   it("releases the extra reservation if aborted while encoding", async () => {
     const { governor, lease } = budget();
     const controller = new AbortController();
@@ -75,6 +113,8 @@ describe("private upstream request encoding", () => {
       [origin],
       governor
     );
+    // Let the reservation resolve and enter zstdCompress before its native callback runs.
+    await Promise.resolve();
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(lease.release).toHaveBeenCalledTimes(1);
