@@ -116,6 +116,19 @@ describe("ProxyForwarder - HTTP response framing", () => {
     await vi.waitFor(() => expect(body.destroyed).toBe(true));
   });
 
+  it.each([deflateSync, deflateRawSync])(
+    "rejects trailing DEFLATE input without waiting for a second end event",
+    async (compress) => {
+      const body = Readable.from([Buffer.concat([compress("hi"), Buffer.from("junk")])]);
+      undiciMocks.request.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { "content-encoding": "deflate" },
+        body,
+      });
+      const response = await send();
+      await expect(response.text()).rejects.toThrow();
+    }
+  );
   it("surfaces invalid deflate instead of a successful truncated response", async () => {
     const body = Readable.from([Buffer.from([255, 255, 255])]);
     undiciMocks.request.mockResolvedValueOnce({

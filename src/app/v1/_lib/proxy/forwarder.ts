@@ -225,7 +225,8 @@ function createFramedDecoder(encoding: "deflate" | "zstd") {
         const cmf = firstByte ?? chunk[0];
         const flg = firstByte === undefined ? chunk[1] : chunk[0];
         const wrapped = (cmf & 15) === 8 && cmf <= 0x78 && ((cmf << 8) | flg) % 31 === 0;
-        current = wrapped ? createInflate() : createInflateRaw();
+        const options = { rejectGarbageAfterEnd: true };
+        current = wrapped ? createInflate(options) : createInflateRaw(options);
       }
       current.once("error", (error) => output.destroy(error));
       current.on("data", (data: Buffer) => {
@@ -267,6 +268,7 @@ function createFramedDecoder(encoding: "deflate" | "zstd") {
     },
     final(done) {
       if (!current) return done(new Error("Empty compressed response"));
+      if (current.readableEnded) return done(new Error("Unexpected end of compressed response"));
       // Even an empty Zstd skippable frame has a four-byte magic and size.
       if (encoding === "zstd" && current.bytesWritten < 8) {
         return done(new Error("Truncated upstream Zstd frame"));
