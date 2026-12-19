@@ -12,6 +12,7 @@ import {
 import type { Dispatcher } from "undici";
 import { request as undiciRequest } from "undici";
 import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
+import { ZstdFrameBoundary } from "@/app/v1/_lib/proxy/zstd-frame-boundary";
 import { findDbPoolAdmissionError, findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { applyAnthropicProviderOverridesWithAudit } from "@/lib/anthropic/provider-overrides";
 import { STORE_SCRATCH_BYTES } from "@/lib/body-store/byte-store";
@@ -206,16 +207,13 @@ import {
 // at the first frame and leave the suffix of that write unconsumed. Keep the
 // output open across frames and pause native decoding when the client stalls.
 function createFramedDecoder(encoding: "deflate" | "zstd") {
+  const frames = encoding === "zstd" ? new ZstdFrameBoundary() : null;
   let current: ReturnType<typeof createInflate | typeof createZstdDecompress> | undefined;
   let firstByte: number | undefined;
   function writeFrame(chunk: Buffer, done: (error?: Error | null) => void) {
     if (!current) {
       if (encoding === "zstd") {
-        // Node 22 treats a complete second frame as trailing junk. It needs the
-        // bytesWritten loop below; newer Node can reject truncated trailers.
-        current = createZstdDecompress({
-          rejectGarbageAfterEnd: Number.parseInt(process.versions.node, 10) >= 26,
-        });
+        current = createZstdDecompress();
       } else {
         // RFC 1950: method, window size and check bits, even for split headers.
         if (firstByte === undefined && chunk.length === 1) {
@@ -263,14 +261,19 @@ function createFramedDecoder(encoding: "deflate" | "zstd") {
       done(error);
     },
     write(chunk: Buffer, _encoding, done) {
+      // Account for each input byte once, not again when forwarding a suffix.
+      try {
+        frames?.push(chunk);
+      } catch (error) {
+        return done(error as Error);
+      }
       if (chunk.length) writeFrame(chunk, done);
       else done();
     },
     final(done) {
       if (!current) return done(new Error("Empty compressed response"));
       if (current.readableEnded) return done(new Error("Unexpected end of compressed response"));
-      // Even an empty Zstd skippable frame has a four-byte magic and size.
-      if (encoding === "zstd" && current.bytesWritten < 8) {
+      if (frames && !frames.complete) {
         return done(new Error("Truncated upstream Zstd frame"));
       }
       current.once("end", () => {

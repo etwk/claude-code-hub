@@ -93,15 +93,21 @@ describe("ProxyForwarder - HTTP response framing", () => {
     expect(await (await send()).text()).toBe("{}");
   });
 
-  it("does not report success for a partial second Zstd frame", async () => {
-    const frame = zstdCompressSync("first");
-    const body = Readable.from([Buffer.concat([frame, frame.subarray(0, 2)])]);
-    undiciMocks.request.mockResolvedValueOnce({
-      statusCode: 200,
-      headers: { "content-encoding": "zstd" },
-      body,
-    });
-    await expect((await send()).text()).rejects.toThrow();
+  it.each([true, false])("rejects every truncated second Zstd frame (split=%s)", async (split) => {
+    const first = zstdCompressSync("first");
+    const second = zstdCompressSync("second");
+    for (let length = 1; length <= second.length; length++) {
+      const parts = [first, second.subarray(0, length)];
+      const body = Readable.from(split ? parts : [Buffer.concat(parts)]);
+      undiciMocks.request.mockResolvedValueOnce({
+        statusCode: 200,
+        headers: { "content-encoding": "zstd" },
+        body,
+      });
+      const text = (await send()).text();
+      if (length === second.length) await expect(text).resolves.toBe("firstsecond");
+      else await expect(text).rejects.toThrow();
+    }
   });
   it("tears down a stalled decoder on client cancellation", async () => {
     const body = new PassThrough();
