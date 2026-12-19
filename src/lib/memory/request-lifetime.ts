@@ -213,14 +213,23 @@ function responseOwner(lifetime: RequestMemoryLifetime) {
     abandonedResponses.unregister(token);
     lifetime.releaseRoot();
   };
-  return { token, release };
+  // Keep the observer outside the operation closure: Hono's context owns the
+  // wrapped response. Never let a long-lived source pin that finalizer target.
+  let cancelling = false;
+  const sourceEnded = () => {
+    if (!cancelling) release();
+  };
+  const beginCancel = () => {
+    cancelling = true;
+  };
+  return { token, release, sourceEnded, beginCancel };
 }
 
 export async function withRequestMemoryLifetime(
   operation: () => Promise<Response>
 ): Promise<Response> {
   const lifetime = new RequestMemoryLifetime();
-  const { token, release } = responseOwner(lifetime);
+  const { token, release, sourceEnded, beginCancel } = responseOwner(lifetime);
   return storage.run(lifetime, async () => {
     try {
       const response = await operation();
@@ -229,6 +238,9 @@ export async function withRequestMemoryLifetime(
         return response;
       }
       const reader = response.body.getReader();
+      // A consumer may stop after the final chunk without pulling EOF. The source
+      // can also fail between pulls. Cancellation owns release until cancel settles.
+      void reader.closed.then(sourceEnded, sourceEnded);
       const wrapped = new Response(
         new ReadableStream<Uint8Array>(
           {
@@ -238,17 +250,18 @@ export async function withRequestMemoryLifetime(
                   const result = await reader.read();
                   if (result.done) {
                     reader.releaseLock();
-                    release();
+                    sourceEnded();
                     controller.close();
                   } else controller.enqueue(result.value);
                 } catch (error) {
                   reader.releaseLock();
-                  release();
+                  sourceEnded();
                   controller.error(error);
                 }
               });
             },
             cancel(reason) {
+              beginCancel();
               return storage.run(lifetime, async () => {
                 try {
                   await reader.cancel(reason);

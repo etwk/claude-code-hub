@@ -80,6 +80,51 @@ describe("请求内存确定性回收", () => {
     expect(governor.snapshot().usedBytes).toBe(0);
   });
 
+  it.each(["close", "error"] as const)(
+    "releases on source %s without another pull",
+    async (end) => {
+      const governor = new MemoryGovernor({ remote: false, monitor: false });
+      let source!: ReadableStreamDefaultController<Uint8Array>;
+      const response = await withRequestMemoryLifetime(async () => {
+        attachRequestMemory(governor.tryLease(100)!);
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              source = controller;
+              controller.enqueue(new Uint8Array([42]));
+            },
+          })
+        );
+      });
+      const reader = response.body!.getReader();
+      expect((await reader.read()).value).toEqual(new Uint8Array([42]));
+      expect(governor.snapshot().usedBytes).toBe(100);
+      if (end === "close") source.close();
+      else source.error(new Error("source failed"));
+      await Promise.resolve();
+      expect(governor.snapshot().usedBytes).toBe(0);
+      if (end === "close") expect((await reader.read()).done).toBe(true);
+      else await expect(reader.read()).rejects.toThrow("source failed");
+    }
+  );
+
+  it("does not release on reader.closed before source cancellation settles", async () => {
+    const governor = new MemoryGovernor({ remote: false, monitor: false });
+    const canceled = Promise.withResolvers<void>();
+    const response = await withRequestMemoryLifetime(async () => {
+      attachRequestMemory(governor.tryLease(100)!);
+      return new Response(new ReadableStream({ cancel: () => canceled.promise }));
+    });
+    const reader = response.body!.getReader();
+    const read = reader.read();
+    await Promise.resolve();
+    const pending = reader.cancel();
+    expect((await read).done).toBe(true);
+    expect(governor.snapshot().usedBytes).toBe(100);
+    canceled.resolve();
+    await pending;
+    expect(governor.snapshot().usedBytes).toBe(0);
+  });
   it("取消响应后，后台消费者实际结束才释放；多个消费者不重复归还", async () => {
     const governor = new MemoryGovernor({
       limit: 100,
