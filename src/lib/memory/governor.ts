@@ -40,7 +40,11 @@ export interface MemoryGovernor {
     waitMs?: number,
     tag?: MemoryLeaseTag
   ): Promise<MemoryLease>;
-  tryLease(bytes: number, tag?: MemoryLeaseTag): MemoryLease | null;
+  tryLease(
+    bytes: number,
+    tag?: MemoryLeaseTag,
+    options?: { requireCapacity?: boolean }
+  ): MemoryLease | null;
   snapshot(): {
     enabled: boolean;
     usedBytes: number;

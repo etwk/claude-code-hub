@@ -8,6 +8,7 @@ import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
 import { findDbPoolAdmissionError, findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { applyAnthropicProviderOverridesWithAudit } from "@/lib/anthropic/provider-overrides";
 import { STORE_SCRATCH_BYTES } from "@/lib/body-store/byte-store";
+import { retainRequestMemory } from "@/lib/body-store/request-body-store";
 import {
   getCircuitState,
   getProviderHealthInfo,
@@ -27,7 +28,7 @@ import { recordEndpointFailure, recordEndpointSuccess } from "@/lib/endpoint-cir
 import { applyGeminiGoogleSearchOverrideWithAudit } from "@/lib/gemini/provider-overrides";
 import { isLangfuseEnabled } from "@/lib/langfuse";
 import { logger } from "@/lib/logger";
-import { isLocalCapacityError } from "@/lib/memory/governor";
+import { getMemoryGovernor, isLocalCapacityError } from "@/lib/memory/governor";
 import {
   retainCurrentRequestMemory,
   retainRequestMemoryUntil,
@@ -194,6 +195,7 @@ import {
   type ThinkingSignatureRectifierResult,
   type ThinkingSignatureRectifierTrigger,
 } from "./thinking-signature-rectifier";
+import { encodeUpstreamJson } from "./upstream-json";
 
 /** Default User-Agent for Codex CLI requests when none is provided */
 export const DEFAULT_CODEX_USER_AGENT =
@@ -9566,8 +9568,11 @@ export class ProxyForwarder {
     deferDetailSnapshotPersistence: boolean = false,
     onUpstreamDispatch?: () => void
   ): Promise<Response> {
-    const { FETCH_HEADERS_TIMEOUT: headersTimeout, FETCH_BODY_TIMEOUT: bodyTimeout } =
-      getEnvConfig();
+    const {
+      FETCH_HEADERS_TIMEOUT: headersTimeout,
+      FETCH_BODY_TIMEOUT: bodyTimeout,
+      UPSTREAM_ZSTD_ORIGINS: origins,
+    } = getEnvConfig();
 
     logger.debug("ProxyForwarder: Using undici.request to bypass auto-decompression", {
       providerId,
@@ -9602,11 +9607,15 @@ export class ProxyForwarder {
       return undefined;
     };
 
+    const encoded = origins?.length
+      ? await encodeUpstreamJson(url, init, origins, getMemoryGovernor())
+      : null;
+    if (encoded) retainRequestMemory(encoded.body, encoded.lease);
     onUpstreamDispatch?.();
     const undiciRes = await undiciRequest(url, {
       method: init.method as string,
-      headers: headersObj,
-      body: toUndiciBody(init.body),
+      headers: encoded ? Object.fromEntries(encoded.headers) : headersObj,
+      body: encoded?.body ?? toUndiciBody(init.body),
       signal: init.signal,
       dispatcher: init.dispatcher,
       bodyTimeout,

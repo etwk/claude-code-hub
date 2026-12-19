@@ -179,10 +179,11 @@ class MemoryGovernor {
     }
   }
 
-  tryLease(bytes, tag = "untagged") {
+  // Optional work may skip itself for lack of budget even when admission is off.
+  tryLease(bytes, tag = "untagged", { requireCapacity = false } = {}) {
     if (!Number.isSafeInteger(bytes) || bytes < 0) throw new RangeError("Invalid memory lease size");
     const limit = this.remote ? this.credits : this.limit;
-    if (this.enabled && bytes > limit - this.used) return null;
+    if ((this.enabled || requireCapacity) && bytes > limit - this.used) return null;
     this.used += bytes;
     this.peak = Math.max(this.peak, this.used);
     let size = bytes;
@@ -194,7 +195,7 @@ class MemoryGovernor {
       if (released) return false;
       if (target <= size) return true;
       const delta = target - size;
-      if (this.enabled && delta > (this.remote ? this.credits : this.limit) - this.used) {
+      if ((this.enabled || requireCapacity) && delta > (this.remote ? this.credits : this.limit) - this.used) {
         if (requestCredits) void this.requestCredits(delta);
         return false;
       }

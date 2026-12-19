@@ -32,6 +32,13 @@ const optionalNumber = (schema: z.ZodNumber) =>
 // biome-ignore format: preserve the established environment schema layout
 export const EnvSchema = z.object({
   NODE_ENV: z.enum(["development", "production", "test"]).default("development"),
+  // Exact HTTP(S) origins whose inference endpoints accept zstd JSON. Disabled by default.
+  UPSTREAM_ZSTD_ORIGINS: z.string().default("").transform((s) =>
+    s.trim() ? s.split(",").map((v) => v.trim()) : []
+  ).pipe(z.array(z.string().refine((s) =>
+    URL.canParse(s) && /^https?:\/\//.test(s) && new URL(s).origin === s,
+    "Expected a canonical HTTP(S) origin without path or credentials"
+  ))),
   DSN: optionalPreprocessed((val) => {
     // 构建时如果 DSN 为空或是占位符,转为 undefined
     if (!val || typeof val !== "string") return undefined;
