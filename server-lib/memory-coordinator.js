@@ -39,6 +39,14 @@ function createMemoryCoordinator({ readSnapshot = readResourceSnapshot, env = pr
       if (message?.type !== MESSAGE || !clients.has(worker)) return;
       const bytes = message.bytes;
       if (!Number.isSafeInteger(bytes) || bytes < 0) return;
+      // A worker abandons only an unanswered optional request. A later request
+      // repeats its ID so losing the cancellation message cannot strand credits.
+      if (state.optional && message.cancelledId === state.requestId) {
+        state.bytes -= state.replyBytes;
+        granted -= state.replyBytes;
+        state.replyBytes = 0;
+        state.optional = false;
+      }
       // 累计归还量也随下一次申请携带；归还消息丢失或重复都不会泄漏/重复释放额度。
       const releasedTotal = message.releasedTotal ?? state.releasedTotal;
       if (!Number.isSafeInteger(releasedTotal) || releasedTotal < state.releasedTotal || releasedTotal - state.releasedTotal > state.bytes) return;
@@ -48,7 +56,9 @@ function createMemoryCoordinator({ readSnapshot = readResourceSnapshot, env = pr
         if (message.id < state.requestId) return;
         if (message.id > state.requestId) {
           state.requestId = message.id;
-          state.replyBytes = Math.min(bytes, Math.max(0, target - granted));
+          state.optional = message.optional === true;
+          const available = Math.max(0, target - granted);
+          state.replyBytes = state.optional && bytes > available ? 0 : Math.min(bytes, available);
           state.bytes += state.replyBytes; granted += state.replyBytes;
         }
         try {

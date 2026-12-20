@@ -16,6 +16,7 @@ import { ZstdFrameBoundary } from "@/app/v1/_lib/proxy/zstd-frame-boundary";
 import { findDbPoolAdmissionError, findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { applyAnthropicProviderOverridesWithAudit } from "@/lib/anthropic/provider-overrides";
 import { STORE_SCRATCH_BYTES } from "@/lib/body-store/byte-store";
+import { retainRequestMemory } from "@/lib/body-store/request-body-store";
 import {
   getCircuitState,
   getProviderHealthInfo,
@@ -35,7 +36,7 @@ import { recordEndpointFailure, recordEndpointSuccess } from "@/lib/endpoint-cir
 import { applyGeminiGoogleSearchOverrideWithAudit } from "@/lib/gemini/provider-overrides";
 import { isLangfuseEnabled } from "@/lib/langfuse";
 import { logger } from "@/lib/logger";
-import { isLocalCapacityError } from "@/lib/memory/governor";
+import { getMemoryGovernor, isLocalCapacityError } from "@/lib/memory/governor";
 import {
   retainCurrentRequestMemory,
   retainRequestMemoryUntil,
@@ -202,6 +203,7 @@ import {
   type ThinkingSignatureRectifierResult,
   type ThinkingSignatureRectifierTrigger,
 } from "./thinking-signature-rectifier";
+import { encodeUpstreamJson } from "./upstream-json";
 
 // Some providers use raw DEFLATE. Older Node releases also stop a Zstd stream
 // at the first frame and leave the suffix of that write unconsumed. Keep the
@@ -4074,7 +4076,7 @@ export class ProxyForwarder {
       const effectiveDelayMs = Math.max(1, delayMs);
       responseTimeoutPhase = phase;
       responseTimeoutRemainingMs = effectiveDelayMs;
-      responseTimeoutDeadlineAt = Date.now() + effectiveDelayMs;
+      responseTimeoutDeadlineAt = performance.now() + effectiveDelayMs;
       responseTimeoutPaused = false;
       responseTimeoutId = setTimeout(() => {
         responseTimeoutId = null;
@@ -4102,17 +4104,27 @@ export class ProxyForwarder {
     };
     const pauseScheduledResponseTimeout = () => {
       if (responseTimeoutPaused || !responseTimeoutId || responseTimeoutDeadlineAt === null) return;
-      responseTimeoutRemainingMs = Math.max(1, responseTimeoutDeadlineAt - Date.now());
+      responseTimeoutRemainingMs = Math.max(1, responseTimeoutDeadlineAt - performance.now());
       clearTimeout(responseTimeoutId);
       responseTimeoutId = null;
       responseTimeoutDeadlineAt = null;
       responseTimeoutPaused = true;
     };
-    const resumeScheduledResponseTimeout = () => {
+    const resumeScheduledResponseTimeout = (phase = "stream_gate_budget_resume") => {
       if (!responseTimeoutPaused) return;
       responseTimeoutPaused = false;
       if (responseController.signal.aborted || session.clientAbortSignal?.aborted) return;
-      scheduleResponseTimeout("stream_gate_budget_resume", responseTimeoutRemainingMs);
+      scheduleResponseTimeout(phase, responseTimeoutRemainingMs);
+    };
+    const encodingTimeout = {
+      pause: () => {
+        if (responseTimeoutDeadlineAt !== null && responseTimeoutDeadlineAt <= performance.now()) {
+          responseController.abort();
+        }
+        responseController.signal.throwIfAborted();
+        pauseScheduledResponseTimeout();
+      },
+      resume: () => resumeScheduledResponseTimeout(responseTimeoutPhase),
     };
     const buildResponseTimeoutError = () =>
       new ProxyError(
@@ -4357,7 +4369,8 @@ export class ProxyForwarder {
               provider.name,
               session,
               deferDetailSnapshotPersistence,
-              onUpstreamDispatch
+              onUpstreamDispatch,
+              encodingTimeout
             )
           : await fetchWithDispatch(proxyUrl, init);
       // ⭐ fetch 成功：收到 HTTP 响应头，保留响应超时继续监控
@@ -4625,7 +4638,8 @@ export class ProxyForwarder {
                 provider.name,
                 session,
                 deferDetailSnapshotPersistence,
-                onUpstreamDispatch
+                onUpstreamDispatch,
+                encodingTimeout
               )
             : await fetchWithDispatch(proxyUrl, http1FallbackInit);
 
@@ -4703,7 +4717,8 @@ export class ProxyForwarder {
                     provider.name,
                     session,
                     deferDetailSnapshotPersistence,
-                    onUpstreamDispatch
+                    onUpstreamDispatch,
+                    encodingTimeout
                   )
                 : await fetchWithDispatch(proxyUrl, fallbackInit);
               logger.info("ProxyForwarder: Direct connection succeeded after proxy failure", {
@@ -9685,10 +9700,14 @@ export class ProxyForwarder {
     providerName: string,
     session?: ProxySession,
     deferDetailSnapshotPersistence: boolean = false,
-    onUpstreamDispatch?: () => void
+    onUpstreamDispatch?: () => void,
+    encodingTimeout?: { pause(): void; resume(): void }
   ): Promise<Response> {
-    const { FETCH_HEADERS_TIMEOUT: headersTimeout, FETCH_BODY_TIMEOUT: bodyTimeout } =
-      getEnvConfig();
+    const {
+      FETCH_HEADERS_TIMEOUT: headersTimeout,
+      FETCH_BODY_TIMEOUT: bodyTimeout,
+      UPSTREAM_ZSTD_ORIGINS: origins,
+    } = getEnvConfig();
 
     logger.debug("ProxyForwarder: Using undici.request to bypass auto-decompression", {
       providerId,
@@ -9723,11 +9742,22 @@ export class ProxyForwarder {
       return undefined;
     };
 
+    let encoded = null;
+    if (origins?.length) {
+      // Local encoding must not consume or reset the remaining provider deadline.
+      encodingTimeout?.pause();
+      try {
+        encoded = await encodeUpstreamJson(url, init, origins, getMemoryGovernor());
+        if (encoded) retainRequestMemory(encoded.body, encoded.lease);
+      } finally {
+        encodingTimeout?.resume();
+      }
+    }
     onUpstreamDispatch?.();
     const undiciRes = await undiciRequest(url, {
       method: init.method as string,
-      headers: headersObj,
-      body: toUndiciBody(init.body),
+      headers: encoded ? Object.fromEntries(encoded.headers) : headersObj,
+      body: encoded?.body ?? toUndiciBody(init.body),
       signal: init.signal,
       dispatcher: init.dispatcher,
       bodyTimeout,

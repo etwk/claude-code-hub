@@ -63,6 +63,73 @@ describe("内存租约与本地准入", () => {
     expect(coordinator.snapshot().grantedBytes).toBe(0);
     worker.emit("exit");
   });
+  it("never strands a partial or unanswered optional grant", async () => {
+    vi.useFakeTimers();
+    const coordinator = createMemoryCoordinator({
+      env: { CCH_MEMORY_BUDGET_BYTES: "1048576" },
+      readSnapshot: () => ({ availableRamBytes: 2 ** 30, availableSwapBytes: 0 }),
+    });
+    const worker = Object.assign(new EventEmitter(), { send: vi.fn() });
+    const child = Object.assign(new EventEmitter(), {
+      env: {},
+      connected: true,
+      send(message: { op: string }) {
+        if (message.op !== "cancel") worker.emit("message", message);
+      },
+    });
+    coordinator.resetBaseline();
+    coordinator.attach(worker);
+    const governor = new MemoryGovernor({ processRef: child, remote: true, monitor: false });
+    const denied = governor.tryLeaseOptional(1048577, "body_materialize");
+    expect(coordinator.snapshot().grantedBytes).toBe(0);
+    child.emit("message", worker.send.mock.calls[0][0]);
+    expect(await denied).toBeNull();
+    const optional = governor.tryLeaseOptional(1048576, "body_materialize");
+    expect(coordinator.snapshot().grantedBytes).toBe(1048576);
+    await vi.advanceTimersByTimeAsync(25);
+    expect(await optional).toBeNull();
+    governor.setEnabled(true);
+    const required = governor.acquire(1048576);
+    child.emit("message", worker.send.mock.calls[1][0]); // abandoned reply
+    child.emit("message", worker.send.mock.calls[2][0]);
+    await vi.advanceTimersByTimeAsync(50);
+    (await required).release();
+    governor.sample();
+    expect(coordinator.snapshot().grantedBytes).toBe(0);
+  });
+  it("prioritizes required admission over a pending optional lease", async () => {
+    vi.useFakeTimers();
+    const child = Object.assign(new EventEmitter(), { env: {}, connected: true, send: vi.fn() });
+    const governor = new MemoryGovernor({
+      processRef: child,
+      remote: true,
+      monitor: false,
+      enabled: true,
+    });
+    const optional = governor.tryLeaseOptional(100, "body_materialize");
+    const required = governor.acquire(100);
+    child.emit("message", child.send.mock.calls[0][0]);
+    child.emit("message", child.send.mock.calls[2][0]);
+    expect(await optional).toBeNull();
+    await vi.advanceTimersByTimeAsync(50);
+    (await required).release();
+    expect(governor.snapshot().usedBytes).toBe(0);
+  });
+  it("ignores overdue replies and reconciles a lost cancel on idle heartbeats", async () => {
+    vi.useFakeTimers();
+    const child = Object.assign(new EventEmitter(), { env: {}, connected: true, send: vi.fn() });
+    const governor = new MemoryGovernor({ processRef: child, remote: true, monitor: false });
+    const optional = governor.tryLeaseOptional(100, "body_materialize");
+    const clock = vi.spyOn(performance, "now").mockReturnValue(26);
+    try {
+      child.emit("message", child.send.mock.calls[0][0]);
+      expect(await optional).toBeNull();
+      governor.sample();
+      expect(child.send.mock.calls.at(-1)?.[0]).toMatchObject({ op: "release", cancelledId: 1 });
+    } finally {
+      clock.mockRestore();
+    }
+  });
   it("20 秒拒绝，并移除等待者", async () => {
     vi.useFakeTimers();
     const governor = new MemoryGovernor({
