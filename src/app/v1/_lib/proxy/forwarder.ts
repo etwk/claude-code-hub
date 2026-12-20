@@ -1,10 +1,18 @@
 import { STATUS_CODES } from "node:http";
 import type { Readable } from "node:stream";
-import { pipeline as streamPipeline } from "node:stream";
-import { createGunzip, constants as zlibConstants } from "node:zlib";
+import { Duplex, pipeline as streamPipeline } from "node:stream";
+import {
+  createBrotliDecompress,
+  createGunzip,
+  createInflate,
+  createInflateRaw,
+  createZstdDecompress,
+  constants as zlibConstants,
+} from "node:zlib";
 import type { Dispatcher } from "undici";
 import { request as undiciRequest } from "undici";
 import { DiscoveryPrebuffer } from "@/app/v1/_lib/proxy/discovery-prebuffer";
+import { ZstdFrameBoundary } from "@/app/v1/_lib/proxy/zstd-frame-boundary";
 import { findDbPoolAdmissionError, findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { applyAnthropicProviderOverridesWithAudit } from "@/lib/anthropic/provider-overrides";
 import { STORE_SCRATCH_BYTES } from "@/lib/body-store/byte-store";
@@ -194,6 +202,107 @@ import {
   type ThinkingSignatureRectifierResult,
   type ThinkingSignatureRectifierTrigger,
 } from "./thinking-signature-rectifier";
+
+// Some providers use raw DEFLATE. Older Node releases also stop a Zstd stream
+// at the first frame and leave the suffix of that write unconsumed. Keep the
+// output open across frames and pause native decoding when the client stalls.
+function createFramedDecoder(encoding: "deflate" | "zstd") {
+  const frames = encoding === "zstd" ? new ZstdFrameBoundary() : null;
+  let current: ReturnType<typeof createInflate | typeof createZstdDecompress> | undefined;
+  let firstByte: number | undefined;
+  function writeFrame(chunk: Buffer, done: (error?: Error | null) => void) {
+    if (!current) {
+      if (encoding === "zstd") {
+        current = createZstdDecompress();
+      } else {
+        // RFC 1950: method, window size and check bits, even for split headers.
+        if (firstByte === undefined && chunk.length === 1) {
+          firstByte = chunk[0];
+          return done();
+        }
+        const cmf = firstByte ?? chunk[0];
+        const flg = firstByte === undefined ? chunk[1] : chunk[0];
+        const wrapped = (cmf & 15) === 8 && cmf <= 0x78 && ((cmf << 8) | flg) % 31 === 0;
+        const options = { rejectGarbageAfterEnd: true };
+        current = wrapped ? createInflate(options) : createInflateRaw(options);
+      }
+      current.once("error", (error) => output.destroy(error));
+      current.on("data", (data: Buffer) => {
+        if (!output.push(data)) current?.pause();
+      });
+    }
+    const decoder = current;
+    if (firstByte !== undefined) {
+      decoder.write(Buffer.from([firstByte]));
+      firstByte = undefined;
+    }
+    const before = decoder.bytesWritten;
+    decoder.write(chunk, (error) => {
+      if (error || output.destroyed) return done(error);
+      const consumed = decoder.bytesWritten - before;
+      if (encoding !== "zstd" || consumed === chunk.length) return done();
+      if (!consumed) return done(new Error("Invalid upstream Zstd frame"));
+      const next = () => {
+        decoder.destroy();
+        current = undefined;
+        if (output.destroyed) return done();
+        writeFrame(chunk.subarray(consumed), done);
+      };
+      if (decoder.readableEnded) next();
+      else decoder.once("end", next);
+    });
+  }
+  const output = new Duplex({
+    read() {
+      current?.resume();
+    },
+    destroy(error, done) {
+      current?.destroy();
+      done(error);
+    },
+    write(chunk: Buffer, _encoding, done) {
+      // Account for each input byte once, not again when forwarding a suffix.
+      try {
+        frames?.push(chunk);
+      } catch (error) {
+        return done(error as Error);
+      }
+      if (chunk.length) writeFrame(chunk, done);
+      else done();
+    },
+    final(done) {
+      if (!current) return done(new Error("Empty compressed response"));
+      if (current.readableEnded) return done(new Error("Unexpected end of compressed response"));
+      if (frames && !frames.complete) {
+        return done(new Error("Truncated upstream Zstd frame"));
+      }
+      current.once("end", () => {
+        output.push(null);
+        done();
+      });
+      current.end();
+    },
+  });
+  return output;
+}
+
+function createResponseDecoder(encoding: string) {
+  switch (encoding) {
+    case "gzip":
+    case "x-gzip":
+      return createGunzip({
+        flush: zlibConstants.Z_SYNC_FLUSH,
+        finishFlush: zlibConstants.Z_SYNC_FLUSH,
+      });
+    case "deflate":
+    case "zstd":
+      return createFramedDecoder(encoding);
+    case "br":
+      return createBrotliDecompress();
+    default:
+      return null;
+  }
+}
 
 /** Default User-Agent for Codex CLI requests when none is provided */
 export const DEFAULT_CODEX_USER_AGENT =
@@ -9691,35 +9800,51 @@ export class ProxyForwarder {
       }
     }
 
-    // 检测响应是否为 gzip 压缩
-    const encoding = responseHeaders.get("content-encoding")?.toLowerCase() || "";
+    // Next.js strips Content-Encoding on send. Even raw routes must return decoded bytes.
+    const encoding = responseHeaders.get("content-encoding")?.trim().toLowerCase() || "";
+    const status = undiciRes.statusCode;
+    if (init.method === "HEAD" || status === 204 || status === 205 || status === 304) {
+      rawBody.resume();
+      return new Response(null, {
+        status,
+        statusText: STATUS_CODES[status] ?? "",
+        headers: responseHeaders,
+      });
+    }
     let bodyStream: ReadableStream<Uint8Array>;
-
-    if (encoding.includes("gzip")) {
-      logger.debug("ProxyForwarder: Response is gzip encoded, decompressing manually", {
-        providerId,
-        providerName,
-        contentEncoding: encoding,
-      });
-
-      // 创建容错 Gunzip 解压器
-      const gunzip = createGunzip({
-        flush: zlibConstants.Z_SYNC_FLUSH,
-        finishFlush: zlibConstants.Z_SYNC_FLUSH,
-      });
-
-      // 捕获 Gunzip 错误：使用 destroy(err) 而非 end()，避免与下游 cancel() 调用
-      // destroy(reason) 之间出现状态竞争，导致 native zlib 段错误（issue #1147）
-      gunzip.on("error", (err) => {
-        logger.warn("ProxyForwarder: Gunzip decompression error", {
+    const codings = encoding
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part && part !== "identity");
+    if (codings.length) {
+      // Requests already specify identity. A partial representation cannot be
+      // decoded in isolation, nor can its original byte offsets be reused.
+      if (status === 206 || codings.length > 5) {
+        rawBody.destroy();
+        throw new ProxyError("Unsupported upstream response encoding", 502);
+      }
+      const stages: Duplex[] = [];
+      for (const coding of codings.reverse()) {
+        const stage = createResponseDecoder(coding);
+        if (!stage) {
+          for (const previous of stages) previous.destroy();
+          rawBody.destroy();
+          throw new ProxyError("Unsupported upstream response encoding", 502);
+        }
+        stages.push(stage);
+      }
+      const decoder = stages[stages.length - 1];
+      // Destroy rather than end on error to avoid racing downstream cancellation (#1147).
+      decoder.on("error", (err) => {
+        logger.warn("ProxyForwarder: Response decompression error", {
           providerId,
           providerName,
           error: err.message,
           note: "Stream destroyed; partial data may already have been forwarded",
         });
-        if (!gunzip.destroyed) {
+        if (!decoder.destroyed) {
           try {
-            gunzip.destroy(err);
+            decoder.destroy(err);
           } catch {
             // ignore
           }
@@ -9728,7 +9853,7 @@ export class ProxyForwarder {
 
       // 使用 stream.pipeline() 替代 .pipe()，确保任一端出错时双向 destroy
       // 原子完成，消除 .pipe() 在错误路径上残留的清理竞争窗口
-      streamPipeline(rawBody, gunzip, (err) => {
+      streamPipeline([rawBody, ...stages], (err) => {
         if (err) {
           const code = (err as NodeJS.ErrnoException).code;
           const isExpectedDisconnect =
@@ -9738,7 +9863,7 @@ export class ProxyForwarder {
             code === "ABORT_ERR" ||
             code === "ERR_STREAM_PREMATURE_CLOSE";
           const log = isExpectedDisconnect ? logger.debug : logger.warn;
-          log("ProxyForwarder: rawBody->gunzip pipeline ended with error", {
+          log("ProxyForwarder: Response decoder pipeline ended with error", {
             providerId,
             providerName,
             error: err.message,
@@ -9747,20 +9872,17 @@ export class ProxyForwarder {
         }
       });
 
-      // 将 Gunzip 流转换为 Web 流（容错版本）
-      bodyStream = nodeStreamToWebStreamSafe(gunzip, providerId, providerName);
+      bodyStream = nodeStreamToWebStreamSafe(decoder, providerId, providerName);
 
       // 移除 content-encoding 和 content-length（避免下游再解压或使用错误长度）
       responseHeaders.delete("content-encoding");
       responseHeaders.delete("content-length");
+      responseHeaders.delete("content-digest");
+      responseHeaders.delete("repr-digest");
+      responseHeaders.delete("digest");
+      responseHeaders.delete("content-md5");
+      responseHeaders.delete("etag");
     } else {
-      // 非 gzip：直接转换 Node 流为 Web 流
-      logger.debug("ProxyForwarder: Response is not gzip encoded, passing through", {
-        providerId,
-        providerName,
-        contentEncoding: encoding || "(none)",
-      });
-      // 注意：使用前面已添加错误处理器的 rawBody
       bodyStream = nodeStreamToWebStreamSafe(rawBody, providerId, providerName);
     }
 
@@ -9768,7 +9890,7 @@ export class ProxyForwarder {
       providerId,
       providerName,
       statusCode: undiciRes.statusCode,
-      hasGzip: encoding.includes("gzip"),
+      contentEncoding: encoding || "identity",
     });
 
     return new Response(bodyStream, {
