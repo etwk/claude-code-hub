@@ -109,6 +109,7 @@ vi.mock("@/lib/proxy-status-tracker", () => ({
   },
 }));
 
+import { Context } from "hono";
 import { ProxyError } from "@/app/v1/_lib/proxy/errors";
 
 describe("handleProxyRequest - hedge terminal error pipeline", async () => {
@@ -130,7 +131,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
   });
 
   test("verboseProviderError=false 时，hedge 终态错误应返回标准 envelope，而不是裸 upstream message", async () => {
-    const res = await handleProxyRequest({} as any);
+    const res = await handleProxyRequest(new Context(new Request(h.session.requestUrl)));
 
     expect(res.status).toBe(503);
     expect(res.headers.get("x-cch-session-id")).toBeNull();
@@ -154,7 +155,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
       }
     );
 
-    const res = await handleProxyRequest({} as any);
+    const res = await handleProxyRequest(new Context(new Request(h.session.requestUrl)));
     const body = await res.json();
 
     expect(body.error.message).toContain("Quota exceeded");
@@ -176,7 +177,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
       }
     );
 
-    const res = await handleProxyRequest({} as any);
+    const res = await handleProxyRequest(new Context(new Request(h.session.requestUrl)));
     const body = await res.json();
 
     expect(body.error.message).toBe(
@@ -197,7 +198,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
       },
     };
 
-    const res = await handleProxyRequest({} as any);
+    const res = await handleProxyRequest(new Context(new Request(h.session.requestUrl)));
 
     expect(res.status).toBe(451);
     expect(res.headers.get("x-cch-session-id")).toBeNull();

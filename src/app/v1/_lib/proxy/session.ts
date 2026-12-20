@@ -178,7 +178,6 @@ export class ProxySession {
   readonly headerLog: string;
   readonly request: ProxyRequestPayload;
   readonly userAgent: string | null; // User-Agent（用于客户端类型分析）
-  readonly context: Context; // Hono Context（用于转换器）
   readonly clientAbortSignal: AbortSignal | null; // 客户端中断信号
   userName: string;
   authState: AuthState | null;
@@ -361,7 +360,6 @@ export class ProxySession {
     headerLog: string;
     request: ProxyRequestPayload;
     userAgent: string | null;
-    context: Context;
     clientAbortSignal: AbortSignal | null;
   }) {
     this.startTime = init.startTime;
@@ -381,7 +379,6 @@ export class ProxySession {
       "gemini"
     );
     this.userAgent = init.userAgent;
-    this.context = init.context;
     this.clientAbortSignal = init.clientAbortSignal;
     this.userName = "unknown";
     this.authState = null;
@@ -496,10 +493,10 @@ export class ProxySession {
       headerLog,
       request,
       userAgent,
-      context: c,
       clientAbortSignal,
     });
     session.setOriginalModel(resolvedModel);
+    // 不保留 Hono Context：其 res.body 正是持有本回调的 FinalizationRegistry 的回收目标。
     // 后台所有者卡住且宽限到期时，租约已被强制归还；同步丢弃正文引用，避免被卡住的闭包继续钉住内存。
     onRequestMemoryForcedEnd(() => session.dropRequestBodyAfterForcedMemoryRelease());
     return session;

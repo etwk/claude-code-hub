@@ -5537,6 +5537,9 @@ export class ProxyForwarder {
         return;
       }
 
+      // The threshold timer detaches provider selection and endpoint setup.
+      // A winner or client abort may settle the root before runAttempt takes over.
+      const releaseSetup = retainCurrentRequestMemory("hedge-setup");
       launchingAlternative = (async () => {
         while (!settled && !winnerCommitted && !noMoreProviders) {
           const alternativeProvider = await ProxyForwarder.selectAlternative(
@@ -5575,6 +5578,7 @@ export class ProxyForwarder {
         })
         .finally(() => {
           launchingAlternative = null;
+          releaseSetup();
         });
 
       await launchingAlternative;
@@ -6321,6 +6325,11 @@ export class ProxyForwarder {
 
       launchedProviderIds.add(provider.id);
 
+      const discardLateSetup = () => {
+        if (!settled && !winnerCommitted && !noMoreProviders) return false;
+        ProxyForwarder.releaseProviderSessionRef(session, provider.id);
+        return true;
+      };
       if (!useOriginalSession && session.sessionId) {
         const limit = provider.limitConcurrentSessions || 0;
         const checkResult = await RateLimitService.checkAndTrackProviderSession(
@@ -6345,6 +6354,7 @@ export class ProxyForwarder {
             retainOnSuccess: checkResult.tracked,
           });
         }
+        if (discardLateSetup()) return false;
       }
 
       let endpointSelection: {
@@ -6355,6 +6365,7 @@ export class ProxyForwarder {
       try {
         endpointSelection = await ProxyForwarder.resolveStreamingHedgeEndpoint(session, provider);
       } catch (endpointError) {
+        if (discardLateSetup()) return false;
         lastError =
           endpointError instanceof Error ? endpointError : new Error(String(endpointError));
         lastErrorCategory = null;
@@ -6392,6 +6403,7 @@ export class ProxyForwarder {
         return false;
       }
 
+      if (discardLateSetup()) return false;
       launchedProviderCount += 1;
 
       const attemptSession = useOriginalSession
