@@ -8,6 +8,7 @@ import { createUpload } from "@/app/v1/_lib/video/upload";
 
 // Use the real handler and stream without touching storage or opening an HTTP connection.
 vi.mock("@/app/v1/_lib/video/access", () => ({
+  checkVideoPrompt: async () => {},
   authorizeVideo: (c: Context) => ({
     user: { id: Number(c.req.raw.headers.get("x-test-user")) },
     key: { id: 1 },
@@ -15,7 +16,12 @@ vi.mock("@/app/v1/_lib/video/access", () => ({
   }),
 }));
 vi.mock("@/app/v1/_lib/video/costs", () => ({}));
-vi.mock("@/app/v1/_lib/video/jobs", () => ({}));
+const jobs = vi.hoisted(() => ({
+  reserveJob: vi.fn(),
+  rejectSubmission: vi.fn(),
+  releaseSubmission: vi.fn(),
+}));
+vi.mock("@/app/v1/_lib/video/jobs", () => jobs);
 vi.mock("@/app/v1/_lib/video/rules", () => ({}));
 vi.mock("@/app/v1/_lib/video/sync", () => ({}));
 const dispatch = vi.hoisted(() => vi.fn());
@@ -384,6 +390,81 @@ describe("video upload lifecycle", () => {
   });
 });
 
+describe("video reservation handoff", () => {
+  const bytes = Buffer.from(JSON.stringify({ ...REQUIRED, seconds: 5, size: "800x400" }));
+  const job = { id: "local-job", submissionToken: "attempt" };
+  function post(signal?: AbortSignal) {
+    const raw = request(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      }),
+      {
+        "content-length": String(bytes.length),
+        "content-type": JSON_TYPE,
+        "idempotency-key": "retry",
+        "x-test-user": "12",
+      },
+      signal
+    );
+    return handleVideo({ req: { raw } } as Context);
+  }
+
+  beforeEach(() => {
+    dispatch.mockReset();
+    jobs.reserveJob.mockReset();
+    jobs.rejectSubmission.mockReset();
+    jobs.releaseSubmission.mockReset();
+  });
+
+  it.each(["client", "reader"])(
+    "removes a reservation completed after %s cancellation",
+    async (side) => {
+      const started = Promise.withResolvers<void>();
+      const hold = Promise.withResolvers<typeof job>();
+      const aborted = Promise.withResolvers<void>();
+      const client = new AbortController();
+      jobs.reserveJob.mockImplementationOnce(() => {
+        started.resolve();
+        return hold.promise;
+      });
+      let reader!: ReadableStreamDefaultReader<Uint8Array>;
+      dispatch.mockImplementationOnce(async (_provider, _path, { body, signal }) => {
+        signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+        reader = body.getReader();
+        const result = await reader.read();
+        if (result.value) throw new Error("unexpected final bytes");
+        throw new Error("reader closed");
+      });
+      const pending = post(client.signal);
+      await started.promise;
+      if (side === "client") client.abort();
+      else await reader.cancel();
+      await aborted.promise;
+      hold.resolve(job);
+      expect((await pending).status).toBe(400);
+      expect(jobs.rejectSubmission).toHaveBeenCalledWith(job);
+      expect(jobs.releaseSubmission).toHaveBeenCalledWith(job);
+      expect(jobs.rejectSubmission).toHaveBeenCalledBefore(jobs.releaseSubmission);
+      dispatch.mockRejectedValueOnce(new VideoError(503, "Unavailable"));
+      expect((await post()).status).toBe(503);
+    }
+  );
+
+  it("keeps an ambiguous hold if the connection breaks after the last block", async () => {
+    jobs.reserveJob.mockResolvedValueOnce(job);
+    dispatch.mockImplementationOnce(async (_provider, _path, { body }) => {
+      await body.getReader().read();
+      throw new Error("reply lost");
+    });
+    expect((await post()).status).toBe(502);
+    expect(jobs.releaseSubmission).toHaveBeenCalledWith(job);
+    expect(jobs.rejectSubmission).not.toHaveBeenCalled();
+  });
+});
+
 function sender(user: number, length = 1024 * 1024) {
   let source!: ReadableStreamDefaultController<Uint8Array>;
   const cancel = vi.fn();
@@ -532,7 +613,7 @@ describe("video upload deadlines and slots", () => {
       },
       undefined,
       undefined,
-      timeout
+      { interrupt: timeout, handoff: vi.fn() }
     );
     const read = new Response(stream).text();
     await entered.promise;

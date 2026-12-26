@@ -2282,7 +2282,12 @@ export async function resetUserLimitsOnly(userId: number): Promise<ActionResult>
     // Clear Redis cost cache (but NOT active sessions, NOT DB logs)
     try {
       const { clearUserCostCache } = await import("@/lib/redis/cost-cache-cleanup");
-      const cacheResult = await clearUserCostCache({ userId, keyIds, keyHashes });
+      const cacheResult = await clearUserCostCache({
+        userId,
+        keyIds,
+        keyHashes,
+        fixedResetAt: resetAt,
+      });
       if (!cacheResult) {
         logger.warn("Reset user limits only completed without Redis cleanup", {
           userId,

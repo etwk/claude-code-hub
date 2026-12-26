@@ -293,7 +293,7 @@ export async function createUpload(
   beforeCommit: (metadata: VideoMetadata) => Promise<void>,
   upstream?: AbortSignal,
   defaultModel?: string,
-  onTimeout?: (error: VideoError) => void
+  lifecycle?: { interrupt: (error: VideoError) => void; handoff: () => void }
 ): Promise<ReadableStream<Uint8Array>> {
   const signal = upstream ? AbortSignal.any([request.signal, upstream]) : request.signal;
   let parsed: UploadInspection;
@@ -311,6 +311,7 @@ export async function createUpload(
   let remaining = parsed.length;
   let pending: Uint8Array | undefined;
   let stopped = false;
+  let admitting = false;
   let failure: VideoError | undefined;
   let output: ReadableStreamDefaultController<Uint8Array> | undefined;
   let idle = setTimeout(timeout, FIRST_BYTE_MS);
@@ -339,7 +340,7 @@ export async function createUpload(
     const error = new VideoError(408, "Video upload timed out.", "upload_timeout");
     stop(error);
     // Interrupt the transport even if it is currently blocked on a socket write.
-    onTimeout?.(error);
+    lifecycle?.interrupt(error);
   }
 
   async function nextChunk() {
@@ -373,7 +374,6 @@ export async function createUpload(
         output = controller;
       },
       async pull(controller) {
-        let admitting = false;
         try {
           if (!pending) {
             pending = await nextChunk();
@@ -405,6 +405,7 @@ export async function createUpload(
           await beforeCommit(metadata);
           if (stopped) return;
           controller.enqueue(bytes);
+          lifecycle?.handoff();
           controller.close();
           stop();
         } catch (error) {
@@ -415,7 +416,12 @@ export async function createUpload(
           else controller.error(new VideoError(400, "Invalid video upload."));
         }
       },
-      cancel: () => stop(),
+      cancel() {
+        stop();
+        // A provider can drop its reader while reservation is still pending. Stop
+        // admission too, without masking an early refusal before the final block.
+        if (admitting) lifecycle?.interrupt(new VideoError(400, "Video upload cancelled."));
+      },
     },
     { highWaterMark: 0 }
   );

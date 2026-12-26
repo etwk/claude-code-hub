@@ -1168,7 +1168,8 @@ export async function resetKeyLimitsOnly(keyId: number): Promise<ActionResult> {
       };
     }
 
-    const updated = await resetKeyCostResetAt(keyId, new Date());
+    const resetAt = new Date();
+    const updated = await resetKeyCostResetAt(keyId, resetAt);
     if (!updated) {
       return {
         ok: false,
@@ -1182,6 +1183,7 @@ export async function resetKeyLimitsOnly(keyId: number): Promise<ActionResult> {
       const cacheResult = await clearSingleKeyCostCache({
         keyId,
         keyHash: key.key,
+        fixedResetAt: resetAt,
       });
       if (cacheResult) {
         logger.info("Reset key limits only - Redis cost cache cleared", {

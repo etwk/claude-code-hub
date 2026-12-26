@@ -194,9 +194,12 @@ async function budgetHit(
       if (period === "5h" && mode === "fixed") {
         const now = new Date();
         const anchor = await fixedWindowEnd(tx, scope, owner.id, now, reset);
-        // Redis rounds TTLs to seconds. A missing anchor means no prior spend;
-        // the holds query remains unbounded in both cases.
-        const firstCharge = anchor ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS - 1000) : now;
+        // Only a Redis-only anchor has a rounded TTL. A durable video window
+        // starts exactly at its first charge, not in the previous window.
+        const roundingMs = anchor?.videoUsd === null ? 1000 : 0;
+        const firstCharge = anchor
+          ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS - roundingMs)
+          : now;
         if (costUsd === null && anchor?.videoUsd != null) {
           await RateLimitService.restoreFixed5hCost(scope, owner.id, {
             usageUsd: anchor.videoUsd,

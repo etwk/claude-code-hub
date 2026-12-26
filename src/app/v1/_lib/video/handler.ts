@@ -30,10 +30,14 @@ const MAX_PREFLIGHT = 8;
 const MAX_UPLOADING = 2;
 
 // Worker-local bounds on transport resources, independent of job and chat session counts.
-const downloads = new Set<{ userId: number; keyId: number }>();
-const MAX_DOWNLOADS = 8;
-const MAX_USER_DOWNLOADS = 4;
-const MAX_KEY_DOWNLOADS = 2;
+interface Operation {
+  userId: number;
+  keyId: number;
+}
+const operations = new Set<Operation>();
+const MAX_OPERATIONS = 8;
+const MAX_USER_OPERATIONS = 4;
+const MAX_KEY_OPERATIONS = 2;
 const DOWNLOAD_MS = 300_000;
 const DOWNLOAD_IDLE_MS = 30_000;
 
@@ -77,6 +81,8 @@ async function submit(actor: VideoActor, request: Request) {
   const stop = new AbortController();
   const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(330_000)]);
   let reservation: Promise<VideoJob> | undefined;
+  let handedOff = false;
+  let refused = false;
   try {
     // Pin the destination before reading any bytes. The provider requires the
     // exact Content-Length before enqueueing; the last block stays here until
@@ -86,6 +92,7 @@ async function submit(actor: VideoActor, request: Request) {
       async (metadata) => {
         if (metadata.model !== actor.model) throw new VideoError(400, "Unsupported video model.");
         await checkVideoPrompt(actor, metadata.prompt);
+        signal.throwIfAborted();
         // The upload is forwarded byte-for-byte. Omitted values will use the
         // provider's current defaults, not necessarily those of a prior POST.
         const defaults =
@@ -96,24 +103,27 @@ async function submit(actor: VideoActor, request: Request) {
           signal.throwIfAborted();
           return price;
         };
+        const admission = request.headers.has("idempotency-key")
+          ? {
+              seconds: metadata.seconds ?? defaults!.seconds.default,
+              size: metadata.size || defaults!.default_size,
+              quote,
+            }
+          : await quote();
+        // Do not start a DB operation after cleanup has already observed no reservation.
         signal.throwIfAborted();
-        reservation = reserveJob(
-          actor,
-          id,
-          request.headers.has("idempotency-key")
-            ? {
-                seconds: metadata.seconds ?? defaults!.seconds.default,
-                size: metadata.size || defaults!.default_size,
-                quote,
-              }
-            : await quote()
-        );
+        reservation = reserveJob(actor, id, admission);
         await reservation;
         signal.throwIfAborted();
       },
       signal,
       actor.model,
-      (error) => stop.abort(error)
+      {
+        interrupt: (error) => stop.abort(error),
+        handoff() {
+          handedOff = true;
+        },
+      }
     );
     // Other requests may have started streaming during the bounded first read.
     if (uploading.size >= MAX_UPLOADING) uploadBusy(request);
@@ -129,20 +139,14 @@ async function submit(actor: VideoActor, request: Request) {
         "idempotency-key": id,
       },
     });
-    const data = await readVideoJson(response).catch(async (error: unknown) => {
-      if (
-        reservation &&
+    const data = await readVideoJson(response).catch((error: unknown) => {
+      refused =
         error instanceof VideoError &&
         ([400, 411, 413, 415, 422, 429].includes(error.status) ||
-          (error.status === 503 && error.code === "not_accepting"))
-      ) {
-        // rejectSubmission only releases the first unbound attempt. A refusal
-        // on a later retry cannot cancel an earlier ambiguous dispatch.
-        await rejectSubmission(await reservation);
-      }
+          (error.status === 503 && error.code === "not_accepting"));
       throw error;
     });
-    if (!reservation) throw invalidVideoResponse();
+    if (!handedOff || !reservation) throw invalidVideoResponse();
     return json(await syncVideo(await reservation, data));
   } catch (error) {
     // A transport abort can wrap or replace the upload timeout with a generic error.
@@ -152,10 +156,17 @@ async function submit(actor: VideoActor, request: Request) {
     stop.abort();
     preflighting.delete(actor.user.id);
     uploading.delete(actor.user.id);
-    // A disconnected client may have left after admission. Keep the durable
-    // hold on ambiguous dispatch; only a same-key replay can safely recover it.
+    // Reservation can finish after the request was cancelled. Before the final enqueue
+    // the provider cannot have a complete body. After it, preserve ambiguous holds.
+    // rejectSubmission also protects prior attempts on same-key retries.
     const job = await reservation?.catch(() => undefined);
-    if (job) await releaseSubmission(job);
+    if (job) {
+      try {
+        if (!handedOff || refused) await rejectSubmission(job);
+      } finally {
+        await releaseSubmission(job);
+      }
+    }
   }
 }
 
@@ -181,7 +192,7 @@ async function list(actor: VideoActor, params: URLSearchParams) {
   });
 }
 
-function acquireDownload({ user, key, provider }: VideoActor) {
+function acquireOperation({ user, key, provider }: VideoActor, content: boolean) {
   const { effectiveKeyLimit, normalizedUserLimit } = resolveKeyUserConcurrentSessionLimits(
     key.limitConcurrentSessions,
     user.limitConcurrentSessions
@@ -190,19 +201,25 @@ function acquireDownload({ user, key, provider }: VideoActor) {
   const providerLimit = normalizeConcurrentSessionLimit(provider.limitConcurrentSessions);
   let byUser = 0;
   let byKey = 0;
-  for (const active of downloads) {
+  for (const active of operations) {
     if (active.userId === user.id) byUser++;
     if (active.keyId === key.id) byKey++;
   }
   if (
-    downloads.size >= Math.min(MAX_DOWNLOADS, providerLimit || MAX_DOWNLOADS) ||
-    byUser >= Math.min(MAX_USER_DOWNLOADS, normalizedUserLimit || MAX_USER_DOWNLOADS) ||
-    byKey >= Math.min(MAX_KEY_DOWNLOADS, effectiveKeyLimit || MAX_KEY_DOWNLOADS)
+    operations.size >= Math.min(MAX_OPERATIONS, providerLimit || MAX_OPERATIONS) ||
+    byUser >= Math.min(MAX_USER_OPERATIONS, normalizedUserLimit || MAX_USER_OPERATIONS) ||
+    byKey >= Math.min(MAX_KEY_OPERATIONS, effectiveKeyLimit || MAX_KEY_OPERATIONS)
   ) {
-    throw new VideoError(429, "Video download capacity reached. Try again later.", "download_busy");
+    if (content)
+      throw new VideoError(
+        429,
+        "Video download capacity reached. Try again later.",
+        "download_busy"
+      );
+    throw new VideoError(429, "Video request capacity reached. Try again later.", "video_busy");
   }
   const slot = { userId: user.id, keyId: key.id };
-  downloads.add(slot);
+  operations.add(slot);
   return slot;
 }
 
@@ -210,7 +227,8 @@ async function download(
   actor: VideoActor,
   job: VideoJob,
   request: Request,
-  params: URLSearchParams
+  params: URLSearchParams,
+  slot: Operation
 ) {
   const variant = params.get("variant") ?? "video";
   if (variant !== "video" && variant !== "thumbnail") {
@@ -223,7 +241,6 @@ async function download(
     headers.set("range", range);
   }
   if (request.signal.aborted) throw new VideoError(400, "Video download cancelled.");
-  const slot = acquireDownload(actor);
   const transport = new AbortController();
   const deadline = setTimeout(timeout, DOWNLOAD_MS);
   let idle: NodeJS.Timeout | undefined;
@@ -231,7 +248,7 @@ async function download(
   let output: ReadableStreamDefaultController<Uint8Array> | undefined;
 
   function finish(error?: VideoError) {
-    if (!downloads.delete(slot)) return;
+    if (!operations.delete(slot)) return;
     clearTimeout(deadline);
     clearTimeout(idle);
     request.signal.removeEventListener("abort", cancel);
@@ -376,30 +393,43 @@ async function dispatch(c: Context) {
   const actor = await authorizeVideo(c, create);
   if (actor instanceof Response) return actor;
   if (create) return submit(actor, req);
-  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30_000)]);
-  if (req.method === "GET") {
-    if (path === `/v1/models/${encodeURIComponent(actor.model)}`) {
-      return json({ id: actor.model, object: "model", video: await videoRules(actor, signal) });
-    }
-    if (path === "/v1/videos") return list(actor, url.searchParams);
-  }
   const match = /^\/v1\/videos\/(video_[0-9a-f]{32})(?:\/(content|cancel))?$/.exec(path);
   const operation = match?.[2];
-  const allowed =
-    operation === "cancel"
-      ? req.method === "POST"
-      : req.method === "GET" || (!operation && req.method === "DELETE");
-  if (!match || !allowed) {
-    throw new VideoError(404, "Video not found.", "not_found");
+  const slot = acquireOperation(actor, operation === "content");
+  let streaming = false;
+  try {
+    const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30_000)]);
+    signal.throwIfAborted();
+    if (req.method === "GET") {
+      if (path === `/v1/models/${encodeURIComponent(actor.model)}`) {
+        return json({ id: actor.model, object: "model", video: await videoRules(actor, signal) });
+      }
+      if (path === "/v1/videos") return await list(actor, url.searchParams);
+    }
+    const allowed =
+      operation === "cancel"
+        ? req.method === "POST"
+        : req.method === "GET" || (!operation && req.method === "DELETE");
+    if (!match || !allowed) {
+      throw new VideoError(404, "Video not found.", "not_found");
+    }
+    const job = await findJob(actor, match[1]);
+    if (!job?.upstreamId || job.providerId !== actor.provider.id || job.model !== actor.model) {
+      throw new VideoError(404, "Video not found.", "not_found");
+    }
+    signal.throwIfAborted();
+    if (operation === "cancel") return await cancelVideo(actor, job, signal);
+    if (operation === "content") {
+      const response = await download(actor, job, req, url.searchParams, slot);
+      streaming = response.ok;
+      return response;
+    }
+    if (req.method === "DELETE") return await deleteVideo(actor, job, signal);
+    return json(await refreshVideo(actor.provider, job, signal));
+  } finally {
+    // Only successful content responses transfer ownership to the outgoing stream.
+    if (!streaming) operations.delete(slot);
   }
-  const job = await findJob(actor, match[1]);
-  if (!job?.upstreamId || job.providerId !== actor.provider.id || job.model !== actor.model) {
-    throw new VideoError(404, "Video not found.", "not_found");
-  }
-  if (operation === "cancel") return cancelVideo(actor, job, signal);
-  if (operation === "content") return download(actor, job, req, url.searchParams);
-  if (req.method === "DELETE") return deleteVideo(actor, job, signal);
-  return json(await refreshVideo(actor.provider, job, signal));
 }
 
 export async function handleVideo(c: Context): Promise<Response> {

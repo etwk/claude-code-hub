@@ -17,7 +17,9 @@ import { buildLeaseKey } from "@/lib/rate-limit/lease";
 import { LeaseService } from "@/lib/rate-limit/lease-service";
 import { RateLimitService as RedisRateLimits } from "@/lib/rate-limit/service";
 import {
+  clearSingleKeyCostCache,
   clearUser5hCostCache,
+  clearUserCostCache,
   prepareUserStatisticsResetFixed5h,
 } from "@/lib/redis/cost-cache-cleanup";
 import { collectModelPriceFieldEntries } from "@/lib/utils/model-price-fields";
@@ -284,6 +286,31 @@ it.skipIf(!hasRedis)(
       await redis.set(key, "1.25", "EX", 60);
       expect(await prepareUserStatisticsResetFixed5h(reset)).toBe(cutoff);
       expect(await redis.get(key)).toBe("1.25");
+
+      // Limits-only resets must fence even when a delayed callback would be
+      // the first writer. A key reset must not affect its parent or siblings.
+      const limitsAt = new Date();
+      const stale = { expiresAtMs, usageUsd: "9" };
+      await clearSingleKeyCostCache({ keyId: 7, keyHash: "test", fixedResetAt: limitsAt });
+      await RedisRateLimits.restoreFixed5hCost("key", 7, stale);
+      await RedisRateLimits.restoreFixed5hCost("key", 8, stale);
+      await RedisRateLimits.restoreFixed5hCost("user", 9, stale);
+      expect(
+        await redis.mget("key:7:cost_5h_fixed", "key:8:cost_5h_fixed", "user:9:cost_5h_fixed")
+      ).toEqual([null, "0|9", "0|9"]);
+      await clearUserCostCache({
+        userId: 9,
+        keyIds: [7, 8, 10],
+        keyHashes: [],
+        fixedResetAt: limitsAt,
+      });
+      await RedisRateLimits.restoreFixed5hCost("user", 9, stale);
+      await RedisRateLimits.restoreFixed5hCost("key", 8, stale);
+      await RedisRateLimits.restoreFixed5hCost("key", 10, stale);
+      expect(
+        await redis.mget("key:10:cost_5h_fixed", "key:8:cost_5h_fixed", "user:9:cost_5h_fixed")
+      ).toEqual([null, null, null]);
+      expect(await redis.get(key)).toBe("1.25");
     } finally {
       redisClient.mockReset();
       redis?.disconnect();
@@ -406,6 +433,24 @@ describe("video reservation budgets", () => {
     });
     vi.setSystemTime(new Date("2026-03-19T16:00:00Z"));
     await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+  });
+
+  it("excludes a charge just before the exact video window, retaining TTL rounding only for Redis", async () => {
+    actor.key.limit5hResetMode = "fixed";
+    actor.key.limit5hUsd = 6;
+    db.exec(`
+      INSERT INTO usage_ledger VALUES ('first', 3, 5, 6, '2026-03-19T10:59:59.600Z', NULL, false, '/v1/messages');
+      UPDATE video_jobs SET key_5h_until = '2026-03-19T16:00:00.000Z', cost_usd = 2 WHERE status = 'completed';
+    `);
+    // The durable window holds 3 reserved + 2 settled; another 1 fits.
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    db.exec("UPDATE video_jobs SET key_5h_until = NULL");
+    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
+      new Date("2026-03-19T16:00:00Z")
+    );
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 11 });
   });
 
   it("a user-only fixed reset retires the old user anchor but not holds or other limits", async () => {
