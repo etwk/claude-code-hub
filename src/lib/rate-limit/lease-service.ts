@@ -25,11 +25,13 @@ import {
   calculateLeaseSlice,
   createBudgetLease,
   deserializeLease,
+  fixed5hResetFenceKey,
   getLeaseTimeRange,
   isLeaseExpired,
   type LeaseEntityTypeType,
   type LeaseWindowType,
   serializeLease,
+  sharedFixed5hExpiry,
 } from "./lease";
 import type { DailyResetMode } from "./time-utils";
 
@@ -74,6 +76,8 @@ export interface LeaseSettlementEntity {
 export interface SettleLeaseBudgetsParams {
   requestId: string | number;
   cost: number;
+  createdAtMs?: number;
+  fixed5h?: Partial<Record<"key" | "user", { expiresAtMs: number }>>;
   entities: {
     key: LeaseSettlementEntity;
     user: LeaseSettlementEntity;
@@ -103,6 +107,14 @@ interface LeaseSettlementTarget {
   entityId: number;
   window: LeaseWindowType;
   resetMode?: DailyResetMode;
+}
+
+/** Ordinary-only counters remain decimal strings. Mixed windows keep both
+ * amounts in one key so expiry, eviction and manual resets stay atomic. */
+export function parseFixed5hUsage(value: string): number {
+  const separator = value.indexOf("|");
+  const ordinary = Number.parseFloat(value);
+  return separator < 0 ? ordinary : ordinary + Number.parseFloat(value.slice(separator + 1));
 }
 
 /**
@@ -139,7 +151,7 @@ export class LeaseService {
       return { currentUsage: 0, windowResetAtMs: null };
     }
 
-    const currentUsage = Number.parseFloat(value || "0");
+    const currentUsage = parseFixed5hUsage(value);
     const ttlSeconds = typeof ttlSecondsRaw === "number" ? ttlSecondsRaw : Number(ttlSecondsRaw);
     const windowResetAtMs =
       Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : null;
@@ -454,9 +466,23 @@ export class LeaseService {
     local settlements = {}
     local pendingWrites = {}
 
-    for keyIndex = 2, #KEYS do
+    -- Fences follow the lease keys, one per (window expiry, lease index) pair.
+    -- Only skip invalidated fixed windows, not the other scopes or periods.
+    local lastLease = #KEYS
+    local skipped = nil
+    if ARGV[3] then
+      skipped = {}
+      local clock = redis.call('TIME')
+      local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+      for i = #ARGV, 4, -2 do
+        local fence = tonumber(redis.call('GET', KEYS[lastLease]) or '0')
+        if tonumber(ARGV[i-1]) <= math.max(now, fence) then skipped[tonumber(ARGV[i])] = true end
+        lastLease = lastLease - 1
+      end
+    end
+    for keyIndex = 2, lastLease do
       local leaseKey = KEYS[keyIndex]
-      local leaseReply = redis.pcall("GET", leaseKey)
+      local leaseReply = (not skipped or not skipped[keyIndex]) and redis.pcall("GET", leaseKey)
       local leaseReadFailed = type(leaseReply) == "table" and leaseReply.err
 
       if leaseReadFailed or not leaseReply then
@@ -609,17 +635,30 @@ export class LeaseService {
 
       const targets = LeaseService.buildSettlementTargets(params);
       const markerKey = `lease:settlement:${requestId}`;
-      const leaseKeys = targets.map((target) =>
+      const args = targets.map((target) =>
         buildLeaseKey(target.entityType, target.entityId, target.window, target.resetMode)
       );
-
+      const { fixed5h, createdAtMs } = params;
+      const ordinaryExpiry = createdAtMs == null ? undefined : sharedFixed5hExpiry(createdAtMs);
+      const fences: string[] | undefined = fixed5h || ordinaryExpiry !== undefined ? [] : undefined;
+      if (fences) {
+        targets.forEach(({ entityType, entityId, window, resetMode }, index) => {
+          if (window !== "5h" || resetMode !== "fixed" || entityType === "provider") return;
+          const expiry = fixed5h?.[entityType]?.expiresAtMs ?? ordinaryExpiry;
+          if (expiry == null) return;
+          args.push(fixed5hResetFenceKey(`${entityType}:${entityId}:cost_5h_fixed`));
+          // Lua KEYS is one-indexed and starts with the deduplication marker.
+          fences.push(expiry.toString(), String(index + 2));
+        });
+      }
+      const keyCount = 1 + args.length;
+      args.push(params.cost.toString(), LeaseService.SETTLEMENT_MARKER_TTL_SECONDS.toString());
+      if (fences) args.push(...fences);
       const rawResult = (await redis.eval(
         LeaseService.SETTLE_LEASE_BUDGETS_LUA_SCRIPT,
-        1 + leaseKeys.length,
+        keyCount,
         markerKey,
-        ...leaseKeys,
-        params.cost.toString(),
-        LeaseService.SETTLEMENT_MARKER_TTL_SECONDS.toString()
+        ...args
       )) as unknown;
 
       if (!Array.isArray(rawResult) || rawResult.length !== 2) {

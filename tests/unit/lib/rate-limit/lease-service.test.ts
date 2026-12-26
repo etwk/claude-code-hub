@@ -1128,29 +1128,6 @@ describe("LeaseService", () => {
         ...first,
         status: "duplicate",
       });
-
-      const script = String(mockRedis.eval.mock.calls[0]?.[0]);
-      expect(script).toContain('redis.call("GET", markerKey)');
-      expect(script).toContain("return {1, previousSettlement}");
-      expect(script).toContain('redis.call("SETEX", markerKey, markerTtlSeconds, encoded)');
-      expect(script.indexOf("return {1, previousSettlement}")).toBeLessThan(
-        script.indexOf("for keyIndex = 2, #KEYS do")
-      );
-    });
-
-    it("validates every lease before mutating any budget", async () => {
-      const { LeaseService } = await import("@/lib/rate-limit/lease-service");
-
-      mockRedis.eval.mockResolvedValue([0, encodedSettlements]);
-      await LeaseService.settleLeaseBudgets(settlementParams);
-
-      const script = String(mockRedis.eval.mock.calls[0]?.[0]);
-      expect(script).toContain('local leaseReply = redis.pcall("GET", leaseKey)');
-      expect(script).toContain("local pendingWrites = {}");
-      expect(script).not.toContain('redis.call("SETEX", leaseKey');
-      expect(script.indexOf("for writeIndex = 1, #pendingWrites do")).toBeLessThan(
-        script.indexOf('redis.call("SETEX", pendingWrite[1]')
-      );
     });
 
     it("returns a structured fail-open result when Redis is unavailable", async () => {

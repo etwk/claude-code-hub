@@ -14,6 +14,7 @@
 
 ### 新增
 
+- 可选的异步视频 API：通过专用供应商提交最多 200 MiB 的 JSON 或 multipart 请求，查询、下载自己的视频，按分辨率和时长计费。排队中的任务可通过 `POST /v1/videos/{id}/cancel` 取消，仅已结束的任务可删除。配置见 `.env.example`。
 - 原生支持 `POST /v1/systemone`：通过 OpenAI Compatible 供应商转发 TypeSafe JSON
   及实验性图片 multipart 请求，保留嵌套应用字段和二进制图片；沿用认证、模型白名单、
   分组、限额、模型重定向与过滤规则，增加区分图片引用和字面对象键的语义文本检查，排除 fake-streaming，

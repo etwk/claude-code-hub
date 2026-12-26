@@ -7540,6 +7540,10 @@ async function trackCostToRedis(
     await RateLimitService.settleLeaseBudgets({
       requestId: eventId,
       cost: costFloat,
+      createdAtMs:
+        key.limit5hResetMode === "fixed" || user.limit5hResetMode === "fixed"
+          ? createdAtMs
+          : undefined,
       entities: {
         key: {
           id: key.id,

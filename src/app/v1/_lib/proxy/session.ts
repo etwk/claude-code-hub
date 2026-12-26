@@ -55,6 +55,7 @@ import type { SessionIdentityMetadata } from "@/types/session";
 import type { SpecialSetting, ThinkingConfigValue } from "@/types/special-settings";
 import type { BillingModelSource, CodexPriorityBillingSource } from "@/types/system-config";
 import type { User } from "@/types/user";
+import { isReservedVideoPath, isVideoModel } from "../video/config";
 import type { AffinityLookupResult } from "./affinity/affinity-store";
 import type { FingerprintChain } from "./affinity/fingerprint";
 import {
@@ -390,10 +391,30 @@ export class ProxySession {
     this.endpointPolicy = resolveEndpointPolicy(this.managedEndpoint);
   }
 
+  /** Header-only guard context: never consume, clone, log or retain a streaming request body. */
+  static forAccessCheck(c: Context, model: string): ProxySession {
+    const headers = c.req.raw.headers;
+    const requestUrl = new URL(c.req.url);
+    requestUrl.search = "";
+    return new ProxySession({
+      startTime: Date.now(),
+      method: c.req.method,
+      requestUrl,
+      headers,
+      headerLog: "",
+      request: { message: { model }, model, log: "" },
+      userAgent: headers.get("user-agent"),
+      clientAbortSignal: c.req.raw.signal,
+    });
+  }
+
   static async fromContext(c: Context): Promise<ProxySession> {
     const startTime = Date.now();
     const method = c.req.method.toUpperCase();
     const requestUrl = new URL(c.req.url);
+    if (isReservedVideoPath(requestUrl.pathname)) {
+      throw new ProxyError("Invalid video endpoint.", 400);
+    }
     const headers = new Headers(c.req.header());
     const headerLog = formatHeadersForLog(headers);
     const bodyResult = await parseRequestBody(c);
@@ -447,6 +468,10 @@ export class ProxySession {
       extractedModel !== null && isNativeGeminiModelPath(requestUrl.pathname)
         ? normalizeGeminiModelName(extractedModel)
         : extractedModel;
+
+    if (isVideoModel(resolvedModel)) {
+      throw new ProxyError("Video models require the videos endpoint.", 400);
+    }
 
     const isLargeRequestBody =
       (bodyResult.contentLength !== null &&

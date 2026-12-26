@@ -5,6 +5,7 @@
  * DB is authoritative, Redis stores lease slices.
  */
 
+import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
 import {
   type DailyResetMode,
   getTimeRangeForPeriodWithMode,
@@ -47,6 +48,16 @@ export interface BudgetLease {
  */
 export function createBudgetLease(params: BudgetLease): BudgetLease {
   return { ...params };
+}
+
+/** The shared window starts at the ledger timestamp, not response completion. */
+export function sharedFixed5hExpiry(createdAtMs: number) {
+  return videoProviderId() && videoModelId() ? createdAtMs + 5 * 60 * 60 * 1000 : undefined;
+}
+
+/** Maximum invalidated video window expiry. Keep this outside cost-cache scans. */
+export function fixed5hResetFenceKey(costKey: string): string {
+  return `cch:fixed5h-reset:${costKey}`;
 }
 
 /**

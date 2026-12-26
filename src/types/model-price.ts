@@ -23,6 +23,8 @@ export interface ModelPriceData {
   input_cost_per_token?: number;
   output_cost_per_token?: number;
   input_cost_per_request?: number; // 按次调用固定费用（与 token 费用叠加）
+  // USD per generated second, keyed by the model's resolution tier.
+  video_cost_per_second?: Record<string, number>;
 
   // 缓存相关价格
   cache_creation_input_token_cost?: number;
@@ -94,7 +96,13 @@ export interface ModelPriceData {
   max_input_tokens?: number;
   max_output_tokens?: number;
   max_tokens?: number;
-  mode?: "chat" | "image_generation" | "completion" | "responses" | (string & {});
+  mode?:
+    | "chat"
+    | "image_generation"
+    | "video_generation"
+    | "completion"
+    | "responses"
+    | (string & {});
 
   // 支持的功能
   supports_assistant_prefill?: boolean;

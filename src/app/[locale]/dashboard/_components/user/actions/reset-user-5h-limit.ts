@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { getTranslations } from "next-intl/server";
 import type { ActionResult } from "@/actions/types";
+import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
 import { emitActionAudit } from "@/lib/audit/emit";
 import { getSession } from "@/lib/auth";
 import { logger } from "@/lib/logger";
@@ -52,8 +53,8 @@ export async function resetUser5hLimitOnly(
 
     const { clearUser5hCostCache } = await import("@/lib/redis/cost-cache-cleanup");
 
+    const resetAt = new Date();
     if (resetMode === "rolling") {
-      const resetAt = new Date();
       const updated = await updateUserCostResetMarkers(userId, {
         limit5hCostResetAt: resetAt,
         enforceLimit5hMonotonic: true,
@@ -63,7 +64,11 @@ export async function resetUser5hLimitOnly(
       }
     }
 
-    const cleanupResult = redisReady ? await clearUser5hCostCache({ userId, resetMode }) : null;
+    const fixedResetAt =
+      resetMode === "fixed" && videoProviderId() && videoModelId() ? resetAt : undefined;
+    const cleanupResult = redisReady
+      ? await clearUser5hCostCache({ userId, resetMode, fixedResetAt })
+      : null;
     if (!cleanupResult || cleanupResult.cleanupFailed) {
       if (resetMode === "rolling") {
         logger.warn("Rolling user 5h reset requires Redis cleanup follow-up", {
@@ -107,6 +112,18 @@ export async function resetUser5hLimitOnly(
       };
     }
 
+    // Fixed windows are normally Redis-only. When video is enabled, prevent
+    // recovery from reopening the cleared user window from completed jobs.
+    // Never advance this marker if the required Redis cleanup failed.
+    if (fixedResetAt) {
+      const updated = await updateUserCostResetMarkers(userId, {
+        limit5hCostResetAt: resetAt,
+        enforceLimit5hMonotonic: true,
+      });
+      if (!updated) {
+        return { ok: false, error: tError("USER_NOT_FOUND"), errorCode: ERROR_CODES.NOT_FOUND };
+      }
+    }
     await invalidateCachedUser(userId).catch(() => {});
     const afterUser = await findUserById(userId);
     emitActionAudit({
