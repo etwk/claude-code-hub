@@ -168,7 +168,7 @@ vi.mock("@/lib/claude-code/metadata-user-id", () => ({
     injectClaudeMetadataUserIdWithContextMock(...args),
 }));
 
-vi.mock("@/app/v1/codex/session-completer", () => ({
+vi.mock("@/app/v1/_lib/codex/session-completer", () => ({
   completeCodexSessionIdentifiers: (...args: unknown[]) =>
     completeCodexSessionIdentifiersMock(...args),
 }));
@@ -372,6 +372,24 @@ describe("non-chat endpoint session context", () => {
     expect(callOrder).toEqual(["auth", "client", "model", "version", "probe", "provider"]);
     expect(callOrder).not.toContain("session");
     expect(callOrder).not.toContain("messageContext");
+  });
+
+  test("batch embeddings retain a local session without Responses-only upstream fields", async () => {
+    const { ProxySessionGuard } = await import("@/app/v1/_lib/proxy/session-guard");
+    const session = createProxySession(`${V1_ENDPOINT_PATHS.EMBEDDINGS}/`);
+    session.originalFormat = "openai";
+    session.request.message = { model: "text-embed", input: ["first", "second"] };
+    const original = structuredClone(session.request.message);
+    await ProxySessionGuard.ensure(session);
+    expect(completeCodexSessionIdentifiersMock).not.toHaveBeenCalled();
+    expect(session.request.message).toEqual(original);
+    expect(session.sessionId).toBe("session_assigned");
+
+    const responses = createProxySession(V1_ENDPOINT_PATHS.RESPONSES);
+    responses.originalFormat = "response";
+    responses.request.message = { model: "chat", input: [{ role: "user", content: "hello" }] };
+    await ProxySessionGuard.ensure(responses);
+    expect(completeCodexSessionIdentifiersMock).toHaveBeenCalledOnce();
   });
 
   test("raw-safe session context skips codex completion and claude metadata mutation", async () => {
