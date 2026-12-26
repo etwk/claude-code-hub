@@ -1,0 +1,760 @@
+// @vitest-environment node
+import { execFileSync, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { drizzle } from "drizzle-orm/postgres-js";
+import { migrate } from "drizzle-orm/postgres-js/migrator";
+import { Hono } from "hono";
+import postgres from "postgres";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import type * as Jobs from "@/app/v1/_lib/video/jobs";
+import type { VideoActor, VideoQuote, VideoUpdate } from "@/app/v1/_lib/video/types";
+
+// Keep the shared test hooks away from configured services, even when this file is skipped.
+const { trackCost, settleLeaseBudgets } = vi.hoisted(() => {
+  vi.stubEnv("DSN", "");
+  vi.stubEnv("DATABASE_URL", "");
+  vi.stubEnv("REDIS_URL", "");
+  return { trackCost: vi.fn(), settleLeaseBudgets: vi.fn() };
+});
+vi.mock("@/lib/rate-limit", () => ({
+  RateLimitService: { trackCost, settleLeaseBudgets, get5hWindowResetAt: async () => null },
+}));
+vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: async () => "UTC" }));
+
+// Linux + an already-local image only. No pulls, configured DSN, published ports or TCP listeners.
+const dockerHost = ["--host", "unix:///var/run/docker.sock"];
+const image = "postgres:16-alpine";
+const hasPostgres =
+  process.platform === "linux" &&
+  spawnSync("docker", [...dockerHost, "image", "inspect", image], {
+    stdio: "ignore",
+    timeout: 3000,
+  }).status === 0;
+
+function docker(...args: string[]) {
+  return execFileSync("docker", [...dockerHost, ...args], {
+    encoding: "utf8",
+    timeout: 15000,
+  }).trim();
+}
+
+const owner = {
+  user: { id: 1 },
+  key: { id: 1, providerGroup: "default" },
+  provider: { id: 1, providerType: "openai-compatible", costMultiplier: 1 },
+  model: "test-video",
+} as VideoActor;
+const otherKey = { ...owner, key: { ...owner.key, id: 2 } };
+const otherUser = { ...owner, user: { ...owner.user, id: 2 }, key: { ...owner.key, id: 3 } };
+const quote: VideoQuote = {
+  seconds: 5,
+  size: "640x480",
+  tier: "small",
+  costUsd: "2.500000000000000",
+  costMultiplier: 2,
+  groupCostMultiplier: 1.25,
+};
+const queued: VideoUpdate = {
+  id: "upstream",
+  status: "queued",
+  progress: 0,
+  completedAt: null,
+  expiresAt: null,
+};
+const completed = { ...queued, status: "completed", progress: 100 } as const;
+
+// The only application boundaries substituted are authentication and non-DB cache effects.
+describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
+  let dir: string;
+  let container: string;
+  let sql: postgres.Sql;
+  let jobs: typeof Jobs;
+
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "video-pg-"));
+    const socket = join(dir, "socket");
+    await mkdir(socket);
+    // The parent stays 0700. Allow only the container to create the Unix socket inside it.
+    await chmod(socket, 0o777);
+    container = docker(
+      "run",
+      "--detach",
+      "--rm",
+      "--pull=never",
+      "--network=none",
+      "--user=postgres",
+      "--tmpfs=/scratch:rw,mode=1777,size=160m",
+      `--volume=${socket}:/socket:Z`,
+      "--entrypoint=sleep",
+      image,
+      "120"
+    );
+    docker(
+      "exec",
+      container,
+      "initdb",
+      "-D",
+      "/scratch/data",
+      "--no-sync",
+      "--locale=C",
+      "-E",
+      "UTF8"
+    );
+    docker(
+      "exec",
+      container,
+      "pg_ctl",
+      "-D",
+      "/scratch/data",
+      "-l",
+      "/scratch/server.log",
+      "-w",
+      "-o",
+      "-h '' -k /socket -F -c shared_buffers=8MB -c max_connections=12",
+      "start"
+    );
+    sql = postgres({
+      host: socket,
+      port: 5432,
+      database: "postgres",
+      username: "postgres",
+      ssl: false,
+      max: 8,
+      onnotice: () => {},
+    });
+    const db = drizzle(sql);
+    await migrate(db, { migrationsFolder: "drizzle" });
+    await sql`
+      INSERT INTO users (id, name) VALUES (1, 'one'), (2, 'two')`;
+    await sql`
+      INSERT INTO keys (id, user_id, key, name)
+      VALUES (1, 1, 'first', 'one'), (2, 1, 'second', 'two'), (3, 2, 'third', 'three')`;
+    await sql`
+      INSERT INTO provider_vendors (id, website_domain) VALUES (1, 'example.invalid')`;
+    await sql`
+      INSERT INTO providers (id, name, url, key, provider_vendor_id)
+      VALUES (1, 'test', 'https://example.invalid', 'test', 1)`;
+    await sql`
+      INSERT INTO model_prices (model_name, price_data, source)
+      VALUES (${owner.model}, '{"video_cost_per_second":{"small":0.5}}', 'manual')`;
+    // Load the repository only after replacing the app's pool with the temporary socket.
+    vi.doMock("@/drizzle/db", () => ({ db }));
+    jobs = await import("@/app/v1/_lib/video/jobs");
+  }, 30000);
+
+  afterAll(async () => {
+    try {
+      await sql?.end({ timeout: 2 });
+      if (container) docker("rm", "--force", container);
+    } finally {
+      if (dir) await rm(dir, { recursive: true, force: true });
+      vi.doUnmock("@/drizzle/db");
+    }
+  });
+
+  beforeEach(async () => {
+    await sql`TRUNCATE video_jobs, message_request, usage_ledger`;
+  });
+
+  async function bind(id: string, actor = owner, upstreamId = id) {
+    const reservation = await jobs.reserveJob(actor, id, quote);
+    await jobs.updateJob(reservation, { ...queued, id: upstreamId });
+    await jobs.releaseSubmission(reservation);
+    return (await jobs.findJob(actor, id))!;
+  }
+
+  test("rejects overlap and attribute conflicts, preserving an ambiguous hold and its original quote", async () => {
+    const attempts = await Promise.allSettled([
+      jobs.reserveJob(owner, "same", quote),
+      jobs.reserveJob(owner, "same", quote),
+    ]);
+    const first = attempts.find((r) => r.status === "fulfilled")!;
+    expect(attempts).toContainEqual(
+      expect.objectContaining({ reason: expect.objectContaining({ status: 409 }) })
+    );
+    expect(await jobs.findJob(owner, "same")).toBeNull();
+    expect(await jobs.listJobs(owner, null, 2, "desc")).toEqual([]);
+    expect(await jobs.pendingJobs(2)).toEqual([]);
+    await jobs.releaseSubmission(first.value);
+    for (const actor of [
+      otherKey,
+      otherUser,
+      { ...owner, model: "another" },
+      { ...owner, provider: { ...owner.provider, id: 2 } },
+    ]) {
+      await expect(jobs.reserveJob(actor, "same", quote)).rejects.toMatchObject({ status: 409 });
+    }
+    for (const changes of [{ size: "480x640" }, { seconds: 6 }]) {
+      await expect(jobs.reserveJob(owner, "same", { ...quote, ...changes })).rejects.toMatchObject({
+        status: 409,
+      });
+    }
+    const retry = await jobs.reserveJob(owner, "same", {
+      ...quote,
+      costUsd: "1",
+      costMultiplier: 1,
+    });
+    await jobs.rejectSubmission(first.value);
+    await jobs.rejectSubmission(retry);
+    await jobs.releaseSubmission(retry);
+    const final = await jobs.reserveJob(owner, "same", { ...quote, costUsd: "3" });
+    expect(final).toMatchObject({
+      costUsd: quote.costUsd,
+      costMultiplier: 2,
+      groupCostMultiplier: 1.25,
+    });
+    await jobs.updateJob(final, queued);
+    await jobs.rejectSubmission(final);
+    expect(await jobs.findJob(owner, "same")).toMatchObject({ upstreamId: queued.id });
+  });
+
+  test("expires a crashed POST lease without letting a stale request bind or release its successor", async () => {
+    const stale = await jobs.reserveJob(owner, "crash", quote);
+    await sql`UPDATE video_jobs SET submission_until = now() - interval '1 second'`;
+    const retry = await jobs.reserveJob(owner, "crash", quote);
+    await jobs.releaseSubmission(stale);
+    await expect(jobs.updateJob(stale, queued)).rejects.toMatchObject({ status: 409 });
+    await expect(jobs.reserveJob(owner, "crash", quote)).rejects.toMatchObject({ status: 409 });
+    await jobs.updateJob(retry, queued);
+    await expect(jobs.updateJob(retry, { ...queued, id: "wrong" })).rejects.toMatchObject({
+      status: 409,
+    });
+  });
+
+  test("enforces four outstanding jobs across keys and releases only a definitively rejected new hold", async () => {
+    const attempts = await Promise.allSettled(
+      Array.from({ length: 8 }, (_, i) =>
+        jobs.reserveJob(i % 2 ? owner : otherKey, `job-${i}`, quote)
+      )
+    );
+    const admitted = attempts.filter((r) => r.status === "fulfilled");
+    expect(admitted).toHaveLength(4);
+    for (const result of attempts) {
+      if (result.status === "rejected")
+        expect(result.reason).toMatchObject({ status: 429, code: "queue_full" });
+    }
+    await jobs.rejectSubmission(admitted[0].value);
+    expect(await jobs.reserveJob(owner, "another", quote)).toMatchObject({ id: "another" });
+    expect(await jobs.reserveJob(otherUser, "different", quote)).toMatchObject({ id: "different" });
+  });
+
+  test("serializes provider spend across users, including through hold-to-ledger conversion", async () => {
+    const actors = [owner, otherUser].map((actor) => ({
+      ...actor,
+      provider: { ...actor.provider, limitTotalUsd: 2.5 },
+    }));
+    const attempts = await Promise.allSettled(
+      actors.map((actor) => jobs.reserveJob(actor, `job-${actor.user.id}`, quote))
+    );
+    const winner = attempts.findIndex((r) => r.status === "fulfilled");
+    expect(attempts[1 - winner]).toMatchObject({ reason: { code: "video_quota_exceeded" } });
+    const admitted = attempts.find((r) => r.status === "fulfilled")!.value;
+    await Promise.all([
+      jobs.updateJob(admitted, completed),
+      expect(jobs.reserveJob(actors[1 - winner], "race", quote)).rejects.toMatchObject({
+        status: 429,
+      }),
+    ]);
+    await expect(jobs.reserveJob(actors[1 - winner], "later", quote)).rejects.toMatchObject({
+      status: 429,
+    });
+    for (const scope of ["key", "user"] as const) {
+      const actor = actors[winner];
+      await expect(
+        jobs.reserveJob(
+          {
+            ...actor,
+            provider: owner.provider,
+            [scope]: { ...actor[scope], limitTotalUsd: 2.5 },
+          },
+          `limit-${scope}`,
+          quote
+        )
+      ).rejects.toMatchObject({ status: 429 });
+    }
+  });
+
+  test("ordinary traffic sees video holds and charges even after video and log deletion", async () => {
+    // Resolve against the isolated pool, not the configured application database.
+    const { sharedVideoLimit } = await import("@/app/v1/_lib/video/costs");
+    const actor = { ...owner, key: { ...owner.key, limitTotalUsd: 2.5 } };
+    const other = { ...otherKey, key: { ...otherKey.key, limitTotalUsd: 2.5 } };
+    expect(await sharedVideoLimit(actor)).toBeNull();
+    const job = await bind("shared", actor, queued.id);
+    expect(await sharedVideoLimit(actor)).not.toBeNull();
+    expect(await sharedVideoLimit(other)).toBeNull();
+    expect(
+      await sharedVideoLimit({ ...other, user: { ...other.user, limitTotalUsd: 2.5 } })
+    ).not.toBeNull();
+    await jobs.updateJob(job, completed);
+    const lock = await jobs.beginDelete(job);
+    await jobs.removeJob(lock);
+    await sql`DELETE FROM message_request`;
+    expect(await sharedVideoLimit(actor)).not.toBeNull();
+  });
+
+  test("enforces an active fixed window after a lost cache update and frees it at reset", async () => {
+    const actor: VideoActor = {
+      ...owner,
+      key: { ...owner.key, limit5hResetMode: "fixed", limit5hUsd: 2.5 },
+    };
+    await sql`UPDATE keys SET limit_5h_reset_mode = 'fixed' WHERE id = 1`;
+    try {
+      const job = await bind("fixed", actor, queued.id);
+      trackCost.mockRejectedValueOnce(new Error("unavailable"));
+      await jobs.updateJob(job, completed);
+      expect(await sql`SELECT key_5h_until > now() AS active FROM video_jobs`).toEqual([
+        { active: true },
+      ]);
+      await expect(jobs.reserveJob(actor, "same-window", quote)).rejects.toMatchObject({
+        status: 429,
+      });
+      await sql`UPDATE video_jobs SET key_5h_until = now() - interval '1 minute'`;
+      expect(await jobs.reserveJob(actor, "new-window", quote)).toMatchObject({ id: "new-window" });
+    } finally {
+      await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling' WHERE id = 1`;
+    }
+  });
+
+  test("scopes both cursor and results, including timestamp ties, expiry and both directions", async () => {
+    for (const id of ["a", "c", "b"]) await bind(id);
+    const expired = await bind("expired");
+    await jobs.updateJob(expired, { ...queued, id: "expired", status: "failed", expiresAt: 1 });
+    await bind("other", otherKey);
+    await sql`UPDATE video_jobs SET created_at = now()`;
+    expect(await jobs.findJob(owner, "expired")).toBeNull();
+    expect(await jobs.findJob(otherKey, "b")).toBeNull();
+    expect(await jobs.findJob(otherUser, "c")).toBeNull();
+    expect(await jobs.listJobs(owner, "other", 2, "asc")).toEqual([]);
+    expect(await jobs.listJobs(owner, "missing", 2, "desc")).toEqual([]);
+    for (const order of ["asc", "desc"] as const) {
+      const ids = order === "asc" ? ["a", "b", "c"] : ["c", "b", "a"];
+      expect((await jobs.listJobs(owner, null, 2, order)).map((j) => j.id)).toEqual(
+        ids.slice(0, 2)
+      );
+      expect((await jobs.listJobs(owner, "b", 2, order)).map((j) => j.id)).toEqual(ids.slice(2));
+    }
+  });
+
+  test("claims disjoint worker pages, rotates failures fairly and skips locked rows", async () => {
+    for (const id of ["a", "b", "c", "d"]) await bind(id);
+    await jobs.reserveJob(otherUser, "unbound", quote);
+    await sql`UPDATE video_jobs SET next_poll_at = now()`;
+    await sql.begin(async (tx) => {
+      await tx`SELECT id FROM video_jobs WHERE id = 'a' FOR UPDATE`;
+      const pages = await Promise.all([jobs.pendingJobs(1), jobs.pendingJobs(1)]);
+      expect(
+        pages
+          .flat()
+          .map((j) => j.id)
+          .sort()
+      ).toEqual(["b", "c"]);
+    });
+    expect((await jobs.pendingJobs(8)).map((j) => j.id)).toEqual(["a", "d"]);
+    expect(await jobs.pendingJobs(8)).toEqual([]);
+    await sql`UPDATE video_jobs SET next_poll_at = next_poll_at - interval '3 minutes'`;
+    expect((await jobs.pendingJobs(2)).map((j) => j.id).sort()).toEqual(["b", "c"]);
+  });
+
+  test("retires abandoned jobs without reviving their keys or dropping active leases", async () => {
+    const lost = await jobs.reserveJob(owner, "lost", quote);
+    await jobs.releaseSubmission(lost);
+    await jobs.reserveJob(owner, "upload", quote);
+    const recent = await bind("recent");
+    const missing = await bind("missing");
+    await sql`UPDATE video_jobs SET last_observed_at = now() - interval '25 hours'`;
+    await sql`UPDATE video_jobs SET last_observed_at = now() - interval '49 hours' WHERE id = 'missing'`;
+    await expect(jobs.reserveJob(owner, "recent", quote)).rejects.toMatchObject({ status: 409 });
+    expect((await jobs.pendingJobs(8)).map((j) => j.id).sort()).toEqual(["missing", "recent"]);
+    expect(await jobs.findJob(owner, missing.id)).toMatchObject({ status: "queued" });
+    await jobs.retireMissingJob(recent);
+    await jobs.retireMissingJob(missing);
+    expect(await sql`SELECT id FROM video_jobs WHERE deleted_at IS NOT NULL ORDER BY id`).toEqual([
+      { id: "lost" },
+      { id: "missing" },
+    ]);
+    await expect(jobs.reserveJob(owner, "lost", quote)).rejects.toMatchObject({ status: 409 });
+    await expect(jobs.updateJob(missing, completed)).rejects.toMatchObject({ status: 404 });
+    expect(await jobs.reserveJob(owner, "replacement", quote)).toMatchObject({ id: "replacement" });
+  });
+
+  test("preserves an old bound job across outages and ignores a late not_found after recovery", async () => {
+    const job = await bind("late", owner, queued.id);
+    await sql`UPDATE video_jobs SET last_observed_at = now() - interval '3 days'`;
+    const [claim] = await jobs.pendingJobs(8);
+    expect(claim.id).toBe(job.id);
+    await sql`UPDATE video_jobs SET next_poll_at = now()`;
+    const [retry] = await jobs.pendingJobs(8);
+    await jobs.updateJob(retry, { ...queued, status: "in_progress", progress: 5 });
+    await jobs.retireMissingJob(claim);
+    expect(await jobs.findJob(owner, job.id)).toMatchObject({ status: "in_progress" });
+    await jobs.updateJob(job, completed);
+    expect(await sql`SELECT cost_usd FROM usage_ledger`).toEqual([{ cost_usd: quote.costUsd }]);
+  });
+
+  test("keeps cancellation terminal under repeated updates and releases the hold without charging", async () => {
+    const job = await bind("cancelled", owner, queued.id);
+    await expect(sql`UPDATE video_jobs SET cancelled = true`).rejects.toMatchObject({
+      constraint_name: "video_jobs_cancellation",
+    });
+    const cancellation = { ...queued, status: "failed", cancelled: true } as const;
+    await Promise.all([jobs.updateJob(job, cancellation), jobs.updateJob(job, cancellation)]);
+    expect(await jobs.updateJob(job, completed)).toMatchObject({
+      status: "failed",
+      cancelled: true,
+    });
+    expect(await jobs.findJob(owner, job.id)).toMatchObject({ status: "failed", cancelled: true });
+    expect(await jobs.pendingJobs(8)).toEqual([]);
+    expect(await sql`SELECT id FROM usage_ledger`).toEqual([]);
+    const actor = { ...owner, key: { ...owner.key, limitTotalUsd: 2.5 } };
+    expect(await jobs.reserveJob(actor, "replacement", quote)).toMatchObject({ id: "replacement" });
+  });
+
+  test("preserves forward progress and final failure, releases holds without billing failed work", async () => {
+    const job = await bind("failed", owner, queued.id);
+    await jobs.updateJob(job, { ...queued, status: "in_progress", progress: 60 });
+    expect(await jobs.updateJob(job, queued)).toMatchObject({
+      status: "in_progress",
+      progress: 60,
+    });
+    await jobs.updateJob(job, { ...queued, status: "failed" });
+    expect(await jobs.updateJob(job, completed)).toMatchObject({ status: "failed" });
+    expect(await jobs.pendingJobs(2)).toEqual([]);
+    expect(await sql`SELECT id FROM usage_ledger`).toEqual([]);
+    expect(
+      await jobs.reserveJob({ ...owner, user: { ...owner.user, limitTotalUsd: 2.5 } }, "new", quote)
+    ).toMatchObject({ id: "new" });
+  });
+
+  test("settles concurrent completion exactly once and keeps the linked ledger after log and job deletion", async () => {
+    const job = await bind("bill", owner, queued.id);
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => jobs.updateJob(job, completed))
+    );
+    expect(results.every((result) => result.status === "completed")).toBe(true);
+    expect(trackCost).toHaveBeenCalledOnce();
+    expect(settleLeaseBudgets).toHaveBeenCalledOnce();
+    expect(await jobs.updateJob(job, queued)).toMatchObject({ status: "completed", progress: 100 });
+    const [request] = await sql`SELECT id FROM message_request`;
+    await sql`DELETE FROM message_request WHERE id = ${request.id}`;
+    const lock = await jobs.beginDelete(job);
+    await jobs.removeJob(lock);
+    await jobs.releaseSubmission(lock);
+    expect(await jobs.findJob(owner, job.id)).toBeNull();
+    await expect(jobs.reserveJob(owner, job.id, quote)).rejects.toMatchObject({ status: 409 });
+    await expect(jobs.updateJob(job, completed)).rejects.toMatchObject({ status: 404 });
+    expect(
+      await sql`
+      SELECT j.request_id, l.cost_usd, l.cost_multiplier, l.group_cost_multiplier, l.endpoint
+      FROM video_jobs j JOIN usage_ledger l USING (request_id)
+      WHERE j.deleted_at IS NOT NULL AND j.status = 'completed'`
+    ).toEqual([
+      {
+        request_id: request.id,
+        cost_usd: quote.costUsd,
+        cost_multiplier: "2.0000",
+        group_cost_multiplier: "1.2500",
+        endpoint: "/v1/videos",
+      },
+    ]);
+  });
+
+  test("refuses to complete without the usage ledger projection", async () => {
+    const job = await bind("projection", owner, queued.id);
+    await sql`ALTER TABLE message_request DISABLE TRIGGER USER`;
+    try {
+      await expect(jobs.updateJob(job, completed)).rejects.toMatchObject({ status: 503 });
+      expect(await jobs.findJob(owner, job.id)).toMatchObject({ status: "queued" });
+      expect(await sql`SELECT id FROM message_request`).toEqual([]);
+      expect(trackCost).not.toHaveBeenCalled();
+    } finally {
+      await sql`ALTER TABLE message_request ENABLE TRIGGER USER`;
+    }
+  });
+
+  test("rolls back settlement and its trigger effects if the state transition fails, then retries cleanly", async () => {
+    const job = await bind("rollback", owner, queued.id);
+    await sql`ALTER TABLE video_jobs ADD CONSTRAINT fail_charge CHECK (request_id IS NULL)`;
+    try {
+      await expect(jobs.updateJob(job, completed)).rejects.toThrow();
+      expect(await jobs.findJob(owner, job.id)).toMatchObject({ status: "queued" });
+      expect(await sql`SELECT id FROM message_request`).toEqual([]);
+      expect(await sql`SELECT id FROM usage_ledger`).toEqual([]);
+      expect(trackCost).not.toHaveBeenCalled();
+    } finally {
+      await sql`ALTER TABLE video_jobs DROP CONSTRAINT fail_charge`;
+    }
+    expect(await jobs.updateJob(job, completed)).toMatchObject({ status: "completed" });
+    expect(trackCost).toHaveBeenCalledOnce();
+  });
+
+  test("restores replays after definite refusal but fences a previous ambiguous DELETE", async () => {
+    const job = await bind("cancel");
+    const retry = await jobs.reserveJob(owner, job.id, quote);
+    await expect(jobs.beginDelete(job)).rejects.toMatchObject({ status: 409 });
+    await jobs.releaseSubmission(retry);
+    const lock = await jobs.beginDelete(job);
+    await expect(jobs.beginDelete(job)).rejects.toMatchObject({ status: 409 });
+    await expect(jobs.removeJob(lock)).rejects.toMatchObject({ status: 409 });
+    await jobs.restoreDelete(lock);
+    await jobs.releaseSubmission(lock);
+    const replay = await jobs.reserveJob(owner, job.id, quote);
+    await jobs.releaseSubmission(replay);
+    const ambiguous = await jobs.beginDelete(job);
+    await jobs.restoreDelete(lock);
+    await jobs.releaseSubmission(ambiguous);
+    const refused = await jobs.beginDelete(job);
+    await jobs.restoreDelete(refused);
+    await jobs.releaseSubmission(refused);
+    await expect(jobs.reserveJob(owner, job.id, quote)).rejects.toMatchObject({ status: 409 });
+    await jobs.updateJob(job, { ...queued, id: job.upstreamId!, status: "failed" });
+    const second = await jobs.beginDelete(job);
+    await expect(jobs.removeJob(lock)).rejects.toMatchObject({ status: 409 });
+    await jobs.removeJob(second);
+    expect(await jobs.listJobs(owner, null, 5, "asc")).toEqual([]);
+    expect(await jobs.pendingJobs(5)).toEqual([]);
+    expect(await sql`SELECT id FROM usage_ledger`).toEqual([]);
+    expect(
+      await jobs.reserveJob(
+        { ...owner, user: { ...owner.user, limitTotalUsd: 2.5 } },
+        "next",
+        quote
+      )
+    ).toMatchObject({ id: "next" });
+  });
+
+  test("HTTP upload, replay, poll and list use one local ID and charge through the real ledger trigger", async () => {
+    const received: string[] = [];
+    const deletions: string[] = [];
+    let status = "queued";
+    let refuseDelete = false;
+    let acceptCancellation = false;
+    let cancelled = false;
+    const cancelRequests: number[] = [];
+    const server = createServer((req, res) => {
+      let bodyBytes = 0;
+      req.on("data", (chunk: Buffer) => {
+        bodyBytes += chunk.length;
+      });
+      req.on("end", () => {
+        res.setHeader("content-type", "application/json");
+        if (req.url === `/v1/models/${owner.model}`) {
+          res.end(
+            JSON.stringify({
+              id: owner.model,
+              object: "model",
+              video: {
+                seconds: { min: 1, default: quote.seconds },
+                default_size: quote.size,
+                tiers: [{ name: quote.tier, sizes: [quote.size], max_seconds: 10 }],
+              },
+            })
+          );
+          return;
+        }
+        if (req.url === "/v1/videos/missing" || req.url === "/v1/videos/unavailable") {
+          res.statusCode = 404;
+          const code = req.url.endsWith("missing") ? "not_found" : "route_not_found";
+          res.end(JSON.stringify({ error: { code } }));
+          return;
+        }
+        if (req.url === "/v1/videos/upstream/content?variant=video") {
+          res.setHeader("content-type", "video/mp4");
+          res.end(Buffer.from([0, 1, 2]));
+          return;
+        }
+        if (req.method === "DELETE") {
+          const id = req.url!.split("/").at(-1)!;
+          deletions.push(id);
+          if (refuseDelete) {
+            res.statusCode = 409;
+            res.end(JSON.stringify({ error: { code: "video_in_progress" } }));
+          } else {
+            res.end(JSON.stringify({ id, deleted: true }));
+          }
+          return;
+        }
+        const submit = req.method === "POST" && req.url === "/v1/videos";
+        const key = String(req.headers["idempotency-key"]);
+        if (submit) received.push(key);
+        const cancel = req.method === "POST" && req.url === "/v1/videos/cancellable/cancel";
+        if (req.method === "POST" && req.url === "/v1/videos/upstream/cancel") {
+          cancelRequests.push(bodyBytes);
+          res.statusCode = 409;
+          res.end(JSON.stringify({ error: { code: "video_not_cancellable" } }));
+          return;
+        }
+        if (cancel || (submit && acceptCancellation) || req.url === "/v1/videos/cancellable") {
+          if (cancel) {
+            cancelRequests.push(bodyBytes);
+            cancelled = true;
+          }
+          res.end(
+            JSON.stringify({
+              id: "cancellable",
+              object: "video",
+              model: owner.model,
+              size: quote.size,
+              seconds: String(quote.seconds),
+              status: cancelled ? "failed" : "queued",
+              progress: 0,
+              error: cancelled ? { code: "video_cancelled", message: "Cancelled" } : null,
+            })
+          );
+          return;
+        }
+        const failed = req.url === "/v1/videos/failed";
+        if (!submit && !failed && req.url !== "/v1/videos/upstream") res.statusCode = 404;
+        res.end(
+          JSON.stringify({
+            id: failed ? "failed" : queued.id,
+            object: "video",
+            model: owner.model,
+            size: quote.size,
+            seconds: String(quote.seconds),
+            status: failed ? "failed" : status,
+            progress: failed || status !== "completed" ? 0 : 100,
+            error: failed ? { code: "upstream_failure" } : null,
+          })
+        );
+      });
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing test port");
+      const provider = { ...owner.provider, key: "test", url: `http://127.0.0.1:${address.port}` };
+      let actor = owner;
+      vi.doMock("@/app/v1/_lib/video/access", () => ({
+        authorizeVideo: async () => ({ ...actor, provider }),
+        checkVideoPrompt: async () => {},
+        videoProvider: async () => provider,
+      }));
+      // The access boundary must resolve to this test's ephemeral HTTP port before import.
+      const { handleVideo } = await import("@/app/v1/_lib/video/handler");
+      const app = new Hono().all("*", handleVideo);
+      const body = JSON.stringify({ model: owner.model, prompt: "test" });
+      const headers = {
+        "content-length": String(Buffer.byteLength(body)),
+        "content-type": "application/json",
+        "idempotency-key": "example",
+      };
+      for (let i = 0; i < 2; i++) {
+        const response = await app.request("/v1/videos", { method: "POST", body, headers });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({ status: "queued", id: received[0] });
+      }
+      const [id] = received;
+      expect(id).toMatch(/^video_[0-9a-f]{32}$/);
+      expect(received).toEqual([id, id]);
+      actor = otherUser;
+      expect((await app.request(`/v1/videos/${id}`)).status).toBe(404);
+      expect((await app.request(`/v1/videos/${id}/content`)).status).toBe(404);
+      expect((await app.request(`/v1/videos/${id}/cancel`, { method: "POST" })).status).toBe(404);
+      expect(cancelRequests).toEqual([]);
+      expect(await (await app.request("/v1/videos")).json()).toMatchObject({ data: [] });
+      actor = owner;
+      for (const active of ["queued", "in_progress"]) {
+        status = active;
+        const refusal = await app.request(`/v1/videos/${id}`, { method: "DELETE" });
+        expect(refusal.status).toBe(409);
+        expect(deletions).toEqual([]);
+        const replay = await app.request("/v1/videos", { method: "POST", body, headers });
+        expect(await replay.json()).toMatchObject({ id, status });
+        const refused = await app.request(`/v1/videos/${id}/cancel`, { method: "POST" });
+        expect(refused.status).toBe(409);
+        expect(await refused.json()).toMatchObject({ error: { code: "video_not_cancellable" } });
+        // Queued reaches the provider; once in progress the local preflight refuses.
+        expect(cancelRequests).toEqual([0]);
+      }
+      await expect(
+        jobs.reserveJob({ ...owner, key: { ...owner.key, limitTotalUsd: 2.5 } }, "blocked", quote)
+      ).rejects.toMatchObject({ status: 429 });
+      status = "completed";
+      await sql`UPDATE video_jobs SET last_observed_at = now() - interval '3 days'`;
+      // Same isolated provider resolution as the handler. No client polls before reconciliation.
+      const { reconcileVideos } = await import("@/app/v1/_lib/video/reconciler");
+      await reconcileVideos(new AbortController().signal);
+      expect(await jobs.findJob(owner, id)).toMatchObject({ status: "completed" });
+      expect(trackCost).toHaveBeenCalledOnce();
+      const poll = await app.request(`/v1/videos/${id}`);
+      expect(await poll.json()).toMatchObject({ id, status: "completed" });
+      const list = await app.request("/v1/videos");
+      expect(await list.json()).toMatchObject({
+        has_more: false,
+        data: [{ id, status: "completed" }],
+      });
+      expect(
+        await sql`
+        SELECT j.id, j.upstream_id, l.cost_usd, l.is_success
+        FROM video_jobs j JOIN usage_ledger l USING (request_id)`
+      ).toEqual([{ id, upstream_id: queued.id, cost_usd: quote.costUsd, is_success: true }]);
+      const media = await app.request(`/v1/videos/${id}/content`);
+      expect(media.status).toBe(200);
+      expect(media.headers.get("content-type")).toBe("video/mp4");
+      expect(Array.from(new Uint8Array(await media.arrayBuffer()))).toEqual([0, 1, 2]);
+      refuseDelete = true;
+      expect((await app.request(`/v1/videos/${id}`, { method: "DELETE" })).status).toBe(409);
+      const replay = await app.request("/v1/videos", { method: "POST", body, headers });
+      expect(await replay.json()).toMatchObject({ id, status: "completed" });
+      refuseDelete = false;
+      const deletion = await app.request(`/v1/videos/${id}`, { method: "DELETE" });
+      expect(await deletion.json()).toMatchObject({ deleted: true, id });
+      expect((await app.request(`/v1/videos/${id}`)).status).toBe(404);
+      const failedId = `video_${"f".repeat(32)}`;
+      await bind(failedId, owner, "failed");
+      const failed = await app.request(`/v1/videos/${failedId}`);
+      expect(failed.status).toBe(200);
+      expect(await failed.json()).toMatchObject({
+        id: failedId,
+        status: "failed",
+        error: { code: "generation_failed" },
+      });
+      const failedDeletion = await app.request(`/v1/videos/${failedId}`, { method: "DELETE" });
+      expect(await failedDeletion.json()).toMatchObject({ deleted: true, id: failedId });
+      acceptCancellation = true;
+      const cancelHeaders = { ...headers, "idempotency-key": "cancellable" };
+      const cancelBody = { method: "POST", body, headers: cancelHeaders };
+      const cancellable = await app.request("/v1/videos", cancelBody);
+      expect(cancellable.status).toBe(200);
+      const submitted = (await cancellable.json()) as { id: string };
+      const cancelledVideo = {
+        id: submitted.id,
+        status: "failed",
+        object: "video",
+        error: { code: "video_cancelled" },
+      };
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await app.request(`/v1/videos/${submitted.id}/cancel`, { method: "POST" });
+        expect(result.status).toBe(200);
+        expect(await result.json()).toMatchObject(cancelledVideo);
+      }
+      expect(cancelRequests.length).toBeGreaterThan(1);
+      expect(cancelRequests.every((bytes) => bytes === 0)).toBe(true);
+      expect(await (await app.request("/v1/videos")).json()).toMatchObject({
+        data: [cancelledVideo],
+      });
+      expect(await (await app.request("/v1/videos", cancelBody)).json()).toMatchObject(
+        cancelledVideo
+      );
+      expect(await jobs.pendingJobs(8)).toEqual([]);
+      await bind("missing");
+      await bind("unavailable");
+      await sql`UPDATE video_jobs SET last_observed_at = now() - interval '3 days'`;
+      await reconcileVideos(new AbortController().signal);
+      expect(await jobs.findJob(owner, "missing")).toBeNull();
+      expect(await jobs.findJob(owner, "unavailable")).toMatchObject({ status: "queued" });
+      expect(await sql`SELECT cost_usd FROM usage_ledger`).toEqual([{ cost_usd: quote.costUsd }]);
+      expect(trackCost).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock("@/app/v1/_lib/video/access");
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+});

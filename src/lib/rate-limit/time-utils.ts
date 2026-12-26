@@ -49,9 +49,11 @@ export function getResetAtFromTtlSeconds(ttlSeconds: number | null | undefined):
  */
 export async function getTimeRangeForPeriod(
   period: TimePeriod,
-  resetTime = "00:00"
+  resetTime = "00:00",
+  resolvedTimezone?: string
 ): Promise<TimeRange> {
-  const timezone = await resolveSystemTimezone();
+  // Transactional callers resolve the timezone before acquiring a pooled connection.
+  const timezone = resolvedTimezone ?? (await resolveSystemTimezone());
   const normalizedResetTime = normalizeResetTime(resetTime);
   const now = new Date();
   const endTime = now;
@@ -98,7 +100,8 @@ export async function getTimeRangeForPeriod(
 export async function getTimeRangeForPeriodWithMode(
   period: TimePeriod,
   resetTime = "00:00",
-  mode: DailyResetMode = "fixed"
+  mode: DailyResetMode = "fixed",
+  resolvedTimezone?: string
 ): Promise<TimeRange> {
   if (period === "5h" && mode === "rolling") {
     const now = new Date();
@@ -118,7 +121,7 @@ export async function getTimeRangeForPeriodWithMode(
   }
 
   // 其他情况使用原有逻辑
-  return getTimeRangeForPeriod(period, resetTime);
+  return getTimeRangeForPeriod(period, resetTime, resolvedTimezone);
 }
 
 /**

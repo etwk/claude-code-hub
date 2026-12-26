@@ -41,6 +41,7 @@ export type VideoStatus = "queued" | "in_progress" | "completed" | "failed";
 /** Times in the video API are Unix seconds, not JS milliseconds. */
 export interface VideoUpdate {
   id: string;
+  cancelled?: boolean;
   status: VideoStatus;
   progress: number;
   completedAt: number | null;

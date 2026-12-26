@@ -91,6 +91,8 @@ function buildManualPriceDataFromProviderPricing(
 
   return {
     ...basePriceData,
+    // Never inherit another provider's video tiers when pinning a node.
+    video_cost_per_second: undefined,
     ...pricingNode,
     pricing: undefined,
     litellm_provider: pricingProviderKey,

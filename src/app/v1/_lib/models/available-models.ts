@@ -7,17 +7,22 @@ import { isProviderActiveNow } from "@/lib/utils/provider-schedule";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import { resolveApiKeyAuthOutcome } from "@/repository/key";
 import { findAllProviders } from "@/repository/provider";
+import type { Key } from "@/types/key";
 import type {
   AnthropicModelsResponse,
   GeminiModelsResponse,
   OpenAIModelsResponse,
 } from "@/types/models";
 import type { Provider } from "@/types/provider";
+import type { User } from "@/types/user";
 import { extractApiKeyFromHeaders, PROXY_AUTH_MESSAGES } from "../proxy/auth-guard";
 import type { ClientFormat } from "../proxy/format-mapper";
 import { checkProviderGroupMatch } from "../proxy/provider-selector";
+import { canListVideo } from "../video/access";
+import { isVideoModel, videoModelId, videoProviderId } from "../video/config";
 
 type ResponseFormat = "openai" | "anthropic" | "gemini" | "codex";
+type CatalogAuth = { user: User; key: Key };
 
 export interface FetchedModel {
   id: string;
@@ -64,10 +69,7 @@ function extractApiKey(c: Context): string | null {
  *
  * @throws {Response} 401 错误响应（未提供凭据、无效 key、用户禁用、用户过期）
  */
-async function authenticateRequest(c: Context): Promise<{
-  user: { id: number; providerGroup: string | null; isEnabled: boolean; expiresAt?: Date | null };
-  key: { providerGroup: string | null; name: string };
-}> {
+async function authenticateRequest(c: Context): Promise<CatalogAuth> {
   const apiKey = extractApiKey(c);
   if (!apiKey) {
     throw c.json(
@@ -366,14 +368,12 @@ export function getProviderTypesForFormat(clientFormat: ClientFormat): Provider[
  * 4. 聚合这些 provider 的模型列表（去重）
  */
 async function getAvailableModels(
-  authState: {
-    user: { id: number; providerGroup: string | null };
-    key: { providerGroup: string | null };
-  },
-  clientFormat: ClientFormat
+  authState: CatalogAuth,
+  clientFormat: ClientFormat,
+  videoContext?: Context
 ): Promise<{ models: FetchedModel[]; providerName?: string }> {
   const providerTypes = getProviderTypesForFormat(clientFormat);
-  return getAvailableModelsByProviderTypes(authState, providerTypes);
+  return getAvailableModelsByProviderTypes(authState, providerTypes, videoContext);
 }
 
 /**
@@ -443,11 +443,9 @@ export function formatGeminiResponse(models: FetchedModel[]): GeminiModelsRespon
  * Fix: #956 — 之前复用 selectProviderByType() 导致每种类型只选 1 个 provider
  */
 async function getAvailableModelsByProviderTypes(
-  authState: {
-    user: { id: number; providerGroup: string | null };
-    key: { providerGroup: string | null };
-  },
-  providerTypes: Provider["providerType"][]
+  authState: CatalogAuth,
+  providerTypes: Provider["providerType"][],
+  videoContext?: Context
 ): Promise<{ models: FetchedModel[]; providerName?: string }> {
   const allProviders = await findAllProviders();
 
@@ -456,13 +454,29 @@ async function getAvailableModelsByProviderTypes(
   const providerTypeSet = new Set(providerTypes);
   const systemTimezone = await resolveSystemTimezone();
 
+  const reservedId = videoProviderId();
+  const reservedModel = videoModelId();
   const matchedProviders = allProviders.filter(
     (p) =>
+      p.id !== reservedId &&
       p.isEnabled &&
       providerTypeSet.has(p.providerType) &&
       isProviderActiveNow(p.activeTimeStart, p.activeTimeEnd, systemTimezone) &&
       (!effectiveGroup || checkProviderGroupMatch(p.groupTag, effectiveGroup))
   );
+
+  // Only the generic authenticated OpenAI catalog advertises the dedicated provider.
+  // Require an explicit exact rule so the catalog never probes its upstream.
+  if (videoContext && reservedId && reservedModel && providerTypeSet.has("openai-compatible")) {
+    const provider = allProviders.find((p) => p.id === reservedId);
+    if (
+      provider?.isEnabled &&
+      isProviderActiveNow(provider.activeTimeStart, provider.activeTimeEnd, systemTimezone) &&
+      (await canListVideo(videoContext, { ...authState, provider, model: reservedModel }))
+    ) {
+      matchedProviders.push(provider);
+    }
+  }
 
   if (matchedProviders.length === 0) {
     logger.warn("[AvailableModels] No available provider", {
@@ -485,8 +499,10 @@ async function getAvailableModelsByProviderTypes(
     matchedProviders.map((provider) => fetchModelsFromProvider(provider))
   );
 
-  for (const models of fetchResults) {
+  for (const [index, models] of fetchResults.entries()) {
+    const dedicated = matchedProviders[index].id === reservedId;
     for (const model of models) {
+      if (dedicated ? model.id !== reservedModel : isVideoModel(model.id, reservedModel)) continue;
       if (!seenIds.has(model.id)) {
         seenIds.add(model.id);
         allModels.push(model);
@@ -590,7 +606,13 @@ export async function handleAvailableModels(c: Context): Promise<Response> {
       clientFormatOverride: clientFormatOverride || undefined,
     });
 
-    const { models, providerName } = await getAvailableModels({ user, key }, clientFormat);
+    const { models, providerName } = await getAvailableModels(
+      { user, key },
+      clientFormat,
+      c.req.path === "/v1/models" && responseFormat === "openai" && !clientFormatOverride
+        ? c
+        : undefined
+    );
 
     logger.debug("[AvailableModels] Response ready", {
       userId: user.id,

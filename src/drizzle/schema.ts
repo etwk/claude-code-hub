@@ -1211,6 +1211,63 @@ export const notificationTargetBindings = pgTable(
   })
 );
 
+// A job doubles as the quota hold, then points to its immutable ledger entry. Like
+// the ledger it survives log cleanup and deletion of users, keys and providers.
+export const videoJobs = pgTable('video_jobs', {
+  id: varchar('id', { length: 64 }).primaryKey(),
+  userId: integer('user_id').notNull(),
+  keyId: integer('key_id').notNull(),
+  providerId: integer('provider_id').notNull(),
+  model: varchar('model', { length: 128 }).notNull(),
+  upstreamId: varchar('upstream_id', { length: 128 }),
+  status: varchar('status', { length: 16, enum: ['queued', 'in_progress', 'completed', 'failed'] })
+    .notNull().default('queued'),
+  progress: integer('progress').notNull().default(0),
+  cancelled: boolean('cancelled').notNull().default(false),
+  seconds: integer('seconds').notNull(),
+  size: varchar('size', { length: 32 }).notNull(),
+  costUsd: numeric('cost_usd', { precision: 21, scale: 15 }).notNull(),
+  costMultiplier: numeric('cost_multiplier', { precision: 10, scale: 4 }).notNull(),
+  groupCostMultiplier: numeric('group_cost_multiplier', { precision: 10, scale: 4 }).notNull(),
+  requestId: integer('request_id'),
+  createdAt: timestamp('created_at', { withTimezone: true, precision: 3 }).notNull().default(sql`clock_timestamp()`),
+  completedAt: timestamp('completed_at', { withTimezone: true }),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  deletedAt: timestamp('deleted_at', { withTimezone: true }),
+  nextPollAt: timestamp('next_poll_at', { withTimezone: true }).notNull().defaultNow(),
+  lastObservedAt: timestamp('last_observed_at', { withTimezone: true }).notNull().defaultNow(),
+  key5hUntil: timestamp('key_5h_until', { withTimezone: true }),
+  user5hUntil: timestamp('user_5h_until', { withTimezone: true }),
+  provider5hUntil: timestamp('provider_5h_until', { withTimezone: true }),
+  submissionToken: varchar('submission_token', { length: 36 }),
+  submissionUntil: timestamp('submission_until', { withTimezone: true }),
+  retried: boolean('retried').notNull().default(false),
+  deleteRequested: boolean('delete_requested').notNull().default(false),
+}, (table) => ({
+  upstreamIdx: uniqueIndex('idx_video_jobs_upstream').on(table.providerId, table.upstreamId)
+    .where(sql`${table.upstreamId} IS NOT NULL`),
+  requestIdx: uniqueIndex('idx_video_jobs_request').on(table.requestId)
+    .where(sql`${table.requestId} IS NOT NULL`),
+  ownerIdx: index('idx_video_jobs_owner')
+    .on(table.userId, table.keyId, table.providerId, table.model, table.createdAt, table.id)
+    .where(sql`${table.upstreamId} IS NOT NULL AND ${table.deletedAt} IS NULL`),
+  pollIdx: index('idx_video_jobs_poll').on(table.nextPollAt, table.id)
+    .where(sql`${table.upstreamId} IS NOT NULL AND ${table.status} IN ('queued', 'in_progress')`),
+  staleIdx: index('idx_video_jobs_stale').on(table.lastObservedAt)
+    .where(sql`${table.status} IN ('queued', 'in_progress')`),
+  committedUserIdx: index('idx_video_jobs_committed_user').on(table.userId, table.keyId)
+    .where(sql`${table.status} IN ('queued', 'in_progress', 'completed')`),
+  heldUserIdx: index('idx_video_jobs_held_user').on(table.userId, table.keyId)
+    .where(sql`${table.status} IN ('queued', 'in_progress')`),
+  heldProviderIdx: index('idx_video_jobs_held_provider').on(table.providerId)
+    .where(sql`${table.status} IN ('queued', 'in_progress')`),
+  validStatus: check('video_jobs_status', sql`${table.status} IN ('queued', 'in_progress', 'completed', 'failed')`),
+  validProgress: check('video_jobs_progress', sql`${table.progress} BETWEEN 0 AND 100`),
+  validCancellation: check('video_jobs_cancellation', sql`NOT ${table.cancelled} OR ${table.status} = 'failed'`),
+  validSettlement: check('video_jobs_settlement', sql`(${table.status} = 'completed') = (${table.requestId} IS NOT NULL)`),
+  validDeletion: check('video_jobs_deletion', sql`${table.deletedAt} IS NULL OR ${table.status} IN ('completed', 'failed')`),
+}));
+
 // Usage Ledger table - immutable audit log, no FK constraints, no deletedAt/updatedAt
 export const usageLedger = pgTable('usage_ledger', {
   id: serial('id').primaryKey(),

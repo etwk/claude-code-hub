@@ -22,6 +22,7 @@ import { findAllProviders, findProviderById } from "@/repository/provider";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
 import type { ProviderChainItem } from "@/types/message";
 import type { Provider } from "@/types/provider";
+import { isVideoModel, videoModelId, videoProviderId } from "../video/config";
 import { type AffinityLookupResult, getAffinityStore } from "./affinity/affinity-store";
 import { isAffinityRoutingEnabledWith } from "./affinity/config";
 import {
@@ -183,11 +184,30 @@ function checkFormatProviderTypeCompatibility(
   }
 }
 
+/** Exclude both sides of the dedicated route, including model-less requests and filter rewrites. */
+function isVideoRequest(session: ProxySession): boolean {
+  const reserved = videoModelId();
+  return (
+    !!reserved &&
+    (isVideoModel(session.getRoutingModel(), reserved) ||
+      isVideoModel(session.getOriginalModel(), reserved))
+  );
+}
+
+function ordinaryProviders(providers: Provider[]): Provider[] {
+  const reserved = videoProviderId();
+  return reserved ? providers.filter((p) => p.id !== reserved) : providers;
+}
+
 export class ProxyProviderResolver {
   static async ensure(
     session: ProxySession,
     _deprecatedTargetProviderType?: "claude" | "codex" // 废弃参数，保留向后兼容
   ): Promise<Response | null> {
+    if (isVideoRequest(session) || session.provider?.id === videoProviderId()) {
+      return ProxyResponses.buildError(400, "Video models require the videos endpoint.");
+    }
+
     // 忽略废弃的 targetProviderType 参数
     if (_deprecatedTargetProviderType) {
       logger.warn(
@@ -730,7 +750,7 @@ export class ProxyProviderResolver {
     providerId: number
   ): Promise<Provider | null> {
     const provider = await findProviderById(providerId);
-    if (!provider?.isEnabled) return null;
+    if (!provider?.isEnabled || provider.id === videoProviderId()) return null;
     // 尊重供应商的会话粘性 opt-out：亲和与会话复用同属粘性机制
     if (provider.disableSessionReuse) return null;
 
@@ -869,7 +889,7 @@ export class ProxyProviderResolver {
 
     // 验证 provider 可用性
     const provider = await findProviderById(providerId);
-    if (!provider?.isEnabled) {
+    if (!provider?.isEnabled || provider.id === videoProviderId()) {
       logger.debug("ProviderSelector: Session provider unavailable", {
         sessionId: session.sessionId,
         providerId,
@@ -1112,7 +1132,12 @@ export class ProxyProviderResolver {
   }> {
     // 使用 Session 快照保证故障迁移期间数据一致性
     // 如果没有 session，回退到 findAllProviders（内部已使用缓存）
-    const allProviders = session ? await session.getProvidersSnapshot() : await findAllProviders();
+    const allProviders =
+      session && isVideoRequest(session)
+        ? []
+        : ordinaryProviders(
+            session ? await session.getProvidersSnapshot() : await findAllProviders()
+          );
     const requestedModel = session?.getRoutingModel() || "";
 
     // === Step 1: 分组预过滤（静默，用户只能看到自己分组内的供应商）===
@@ -1609,7 +1634,7 @@ export class ProxyProviderResolver {
     provider: Provider | null;
     context: NonNullable<ProviderChainItem["decisionContext"]>;
   }> {
-    const allProviders = await findAllProviders();
+    const allProviders = ordinaryProviders(await findAllProviders());
 
     // 分组预过滤
     const effectiveGroupPick =

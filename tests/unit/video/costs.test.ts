@@ -1,0 +1,290 @@
+import { DatabaseSync } from "node:sqlite";
+import type { SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ProxyRateLimitGuard } from "@/app/v1/_lib/proxy/rate-limit-guard";
+import type { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { checkVideoQuota, quoteVideo, sharedVideoLimit } from "@/app/v1/_lib/video/costs";
+import type { VideoActor, VideoQuote } from "@/app/v1/_lib/video/types";
+import { RateLimitService } from "@/lib/rate-limit";
+import { collectModelPriceFieldEntries } from "@/lib/utils/model-price-fields";
+import { findLatestPriceByModel } from "@/repository/model-price";
+import { getGroupCostMultiplier } from "@/repository/provider-groups";
+import type { ModelPrice, ModelPriceData } from "@/types/model-price";
+
+const reader = vi.hoisted(() => ({ execute: vi.fn() }));
+vi.mock("@/drizzle/db", () => ({ db: reader }));
+vi.mock("@/lib/session-manager", () => ({ SessionManager: {} }));
+vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: async () => "UTC" }));
+vi.mock("@/repository/model-price", () => ({ findLatestPriceByModel: vi.fn() }));
+vi.mock("@/repository/provider-groups", () => ({ getGroupCostMultiplier: vi.fn() }));
+vi.mock("@/lib/rate-limit", () => ({
+  RateLimitService: {
+    get5hWindowResetAt: vi.fn(),
+    checkTotalCostLimit: vi.fn(async () => ({ allowed: true })),
+    checkCostLimitsWithLease: vi.fn(async () => ({ allowed: true })),
+    checkAndTrackKeyUserSession: vi.fn(async () => ({ allowed: true })),
+    trackCost: vi.fn(),
+    settleLeaseBudgets: vi.fn(),
+  },
+}));
+vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn() } }));
+
+const now = new Date("2026-03-19T12:00:00Z");
+const resets = { dailyResetTime: "00:00", dailyResetMode: "fixed", limit5hResetMode: "rolling" };
+const quote: VideoQuote = { seconds: 4, size: "640x360", tier: "small", costUsd: "1" };
+type Transaction = Parameters<typeof checkVideoQuota>[0];
+let actor: VideoActor;
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  actor = {
+    key: { id: 2, providerGroup: "green,blue", ...resets },
+    user: { id: 3, providerGroup: "orange", ...resets },
+    provider: { id: 5, costMultiplier: 1, groupTag: "blue,green,orange", ...resets },
+    model: "video-example",
+  } as VideoActor;
+  vi.mocked(getGroupCostMultiplier).mockResolvedValue(1);
+});
+
+function price(priceData: ModelPriceData, source: ModelPrice["source"] = "manual") {
+  vi.mocked(findLatestPriceByModel).mockResolvedValue({
+    id: 7,
+    modelName: actor.model,
+    priceData,
+    source,
+    createdAt: now,
+    updatedAt: now,
+  });
+}
+
+describe("video price per generated second", () => {
+  it("uses the requested tier, duration and both multipliers without fixed request charges", async () => {
+    actor.provider.costMultiplier = 1.25;
+    vi.mocked(getGroupCostMultiplier).mockResolvedValue(1.5);
+    price({
+      mode: "video_generation",
+      video_cost_per_second: { small: 0.123, large: 2 },
+      input_cost_per_request: 10,
+    });
+    const result = await quoteVideo(actor, 7, "640x360", "small");
+    expect(result).toEqual({
+      seconds: 7,
+      size: "640x360",
+      tier: "small",
+      costUsd: "1.614375000000000",
+      costMultiplier: 1.25,
+      groupCostMultiplier: 1.5,
+    });
+    expect(getGroupCostMultiplier).toHaveBeenCalledWith("green,blue");
+  });
+
+  it("uses official provider pricing and marks its tier as a supported field", async () => {
+    const pricing = { regional: { video_cost_per_second: { wide: 0.2 } } };
+    price(
+      { pricing, official_pricing_provider: "regional", video_cost_per_second: { wide: 4 } },
+      "cloud"
+    );
+    const result = await quoteVideo(actor, 3, "960x540", "wide");
+    expect(result.costUsd).toBe("0.600000000000000");
+    expect(collectModelPriceFieldEntries({ pricing })).toContainEqual(
+      expect.objectContaining({
+        path: "pricing.regional.video_cost_per_second.wide",
+        kind: "supported",
+      })
+    );
+  });
+
+  it("does not inherit another provider's tier or substitute an image/request price", async () => {
+    price(
+      {
+        video_cost_per_second: { small: 1 },
+        official_pricing_provider: "regional",
+        pricing: { regional: { input_cost_per_request: 1, output_cost_per_image: 0.2 } },
+      },
+      "cloud"
+    );
+    await expect(quoteVideo(actor, 4, quote.size, quote.tier)).rejects.toMatchObject({
+      status: 503,
+    });
+  });
+
+  it.each([undefined, null, "1", -1, 0, Number.NaN, Number.POSITIVE_INFINITY, 1e-20, 1e6])(
+    "fails closed on a missing, invalid or unrepresentable price: %s",
+    async (rate) => {
+      price({ video_cost_per_second: { small: rate as number, other: 1 } });
+      await expect(quoteVideo(actor, 4, quote.size, quote.tier)).rejects.toMatchObject({
+        status: 503,
+        code: "video_price_unavailable",
+      });
+    }
+  );
+});
+
+// Run the actual Drizzle aggregate and billing predicates against an isolated
+// relational fixture; no service, credentials, or persistent database required.
+describe("video reservation budgets", () => {
+  let db: DatabaseSync;
+  const dialect = new PgDialect();
+  const tx = {
+    execute(query: SQL) {
+      const { sql, params } = dialect.sqlToQuery(query);
+      return db.prepare(sql.replace(/\$\d+/g, "?")).all(...(params as (string | number)[]));
+    },
+  } as unknown as Transaction;
+  const admit = (costUsd = "1") => checkVideoQuota(tx, actor, { ...quote, costUsd }, "UTC");
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(now);
+    db = new DatabaseSync(":memory:");
+    reader.execute.mockImplementation(tx.execute);
+    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(null);
+    db.function("regexp_replace", (value, pattern, replacement) =>
+      String(value).replace(new RegExp(String(pattern)), String(replacement))
+    );
+    db.exec(`
+      CREATE TABLE keys(id, user_id, key);
+      INSERT INTO keys VALUES (2, 3, 'first');
+      CREATE TABLE video_jobs(key_id, user_id, provider_id, status, cost_usd, created_at);
+      INSERT INTO video_jobs VALUES
+        (2, 3, 5, 'queued', 1, '2024-01-01'),
+        (2, 3, 5, 'in_progress', 2, '2026-03-19'),
+        (2, 3, 5, 'completed', 10, '2026-03-19'),
+        (2, 3, 5, 'failed', 10, '2026-03-19'),
+        (4, 3, 5, 'queued', 4, '2026-03-19'),
+        (8, 6, 5, 'queued', 8, '2026-03-19'),
+        (8, 6, 7, 'in_progress', 16, '2026-03-19');
+      ALTER TABLE video_jobs ADD COLUMN key_5h_until;
+      ALTER TABLE video_jobs ADD COLUMN user_5h_until;
+      ALTER TABLE video_jobs ADD COLUMN provider_5h_until;
+      CREATE TABLE usage_ledger(key, user_id, final_provider_id, cost_usd, created_at, blocked_by, is_replay, endpoint);
+      INSERT INTO usage_ledger VALUES
+        ('first', 3, 5, 2, '2026-03-19T11:00:00.000Z', NULL, false, '/v1/videos'),
+        ('first', 3, 5, 4, '2026-03-02', NULL, false, '/v1/messages'),
+        ('first', 3, 5, 8, '2023-02-01', NULL, false, '/v1/messages'),
+        ('first', 3, 5, 32, '2026-03-19', NULL, true, '/v1/messages'),
+        ('first', 3, 5, 32, '2026-03-19', 'blocked', false, '/v1/messages'),
+        ('first', 3, 5, 32, '2026-03-19', NULL, false, '/v1/messages/count_tokens/'),
+        ('other', 7, 9, 64, '2026-03-19', NULL, false, '/v1/videos');
+    `);
+  });
+
+  afterEach(() => {
+    db.close();
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["key", 3],
+    ["user", 7],
+    ["provider", 15],
+  ] as const)(
+    "counts only the %s's live holds across monthly and all-time budgets",
+    async (scope, held) => {
+      const owner = actor[scope];
+      owner.limitMonthlyUsd = held + 6 + 1;
+      owner.limitTotalUsd = held + 14 + 2;
+      await expect(admit()).resolves.toBeUndefined();
+      await expect(admit("1.000000000000001")).rejects.toMatchObject({ status: 429 });
+      owner.limitMonthlyUsd += 10;
+      await expect(admit("2")).resolves.toBeUndefined();
+      await expect(admit("2.01")).rejects.toMatchObject({ status: 429 });
+    }
+  );
+
+  it("applies the later key/user reset to ledger spend but never to outstanding holds", async () => {
+    actor.key.limitTotalUsd = 4;
+    actor.user.costResetAt = new Date("2026-03-19T11:30:00Z");
+    actor.key.costResetAt = new Date("2026-03-01T00:00:00Z");
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    actor.user.costResetAt = null;
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+  });
+
+  it("keeps provider total resets separate from recurring periods", async () => {
+    actor.provider.totalCostResetAt = new Date("2026-03-19T11:30:00Z");
+    actor.provider.limitTotalUsd = 16;
+    await expect(admit()).resolves.toBeUndefined();
+    actor.provider.limitWeeklyUsd = 16;
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+  });
+
+  it("counts holds but not spend from an expired fixed window with no anchor", async () => {
+    actor.key.limit5hUsd = 4;
+    actor.key.limit5hResetMode = "fixed";
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+  });
+
+  it("honors a committed fixed window when the Redis update was lost", async () => {
+    actor.key.limit5hUsd = 5;
+    actor.key.limit5hResetMode = "fixed";
+    db.exec(
+      `UPDATE video_jobs SET key_5h_until = '2026-03-19T16:00:00.000Z' WHERE status = 'completed'`
+    );
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 5 });
+    vi.setSystemTime(new Date("2026-03-19T16:00:00Z"));
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+  });
+
+  it("guards ordinary user and key budgets only when video is enabled", async () => {
+    const session = { authState: actor, sessionId: "test" } as unknown as ProxySession;
+    actor.key.limitMonthlyUsd = 9;
+    actor.user.limitTotalUsd = 21;
+    vi.stubEnv("VIDEO_PROVIDER_ID", "5");
+    vi.stubEnv("VIDEO_MODEL_ID", "");
+    await ProxyRateLimitGuard.ensure(session);
+    expect(reader.execute).not.toHaveBeenCalled();
+    vi.stubEnv("VIDEO_MODEL_ID", actor.model);
+    await expect(ProxyRateLimitGuard.ensure(session)).rejects.toMatchObject({
+      limitType: "usd_monthly",
+      currentUsage: 9,
+    });
+    actor.key.limitMonthlyUsd = 10;
+    await expect(ProxyRateLimitGuard.ensure(session)).rejects.toMatchObject({
+      limitType: "usd_total",
+      currentUsage: 21,
+    });
+  });
+
+  it("uses the ledger once after settlement even with cold or stale Redis counters", async () => {
+    actor.key.limitTotalUsd = 17;
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ current: 17, period: "total" });
+    db.exec(`
+      UPDATE video_jobs SET status = 'completed' WHERE key_id = 2 AND status IN ('queued', 'in_progress');
+      INSERT INTO usage_ledger VALUES ('first', 3, 5, 3, '2026-03-19T12:00:00.000Z', NULL, false, '/v1/videos');
+    `);
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ current: 17, period: "total" });
+    actor.key.limitTotalUsd = 18;
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+  });
+
+  it("respects a fixed five-hour window anchored after earlier spend", async () => {
+    actor.key.limit5hUsd = 4;
+    actor.key.limit5hResetMode = "fixed";
+    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
+      new Date("2026-03-19T16:30:00Z")
+    );
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    actor.key.limit5hResetMode = "rolling";
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+  });
+
+  it("does not apply the rolling five-hour reset to the user's daily quota", async () => {
+    actor.user.limit5hUsd = 8;
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+    actor.user.limit5hCostResetAt = new Date("2026-03-19T11:30:00Z");
+    await expect(admit()).resolves.toBeUndefined();
+    actor.user.dailyQuota = 8;
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+    actor.user.dailyResetTime = "11:30";
+    await expect(admit()).resolves.toBeUndefined();
+    actor.user.dailyResetMode = "rolling";
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+  });
+});

@@ -96,6 +96,7 @@ import { RESERVED_INTERNAL_HEADERS } from "../responses-ws/internal-secret";
 import { markResponsesWsUnsupported } from "../responses-ws/unsupported-cache";
 import { tryResponsesWebsocketUpstream } from "../responses-ws/upstream-adapter";
 import { buildProxyUrl } from "../url";
+import { isVideoModel, videoProviderId } from "../video/config";
 import { recordAffinityWinner, tombstoneAffinityOnFailure } from "./affinity/affinity-recorder";
 import { serializeAudioMultipartBody } from "./audio-compat";
 import { rectifyBillingHeader } from "./billing-header-rectifier";
@@ -3996,6 +3997,11 @@ export class ProxyForwarder {
           );
         }
       }
+    }
+
+    // Provider redirects and final request filters can change the model after selection.
+    if (provider.id === videoProviderId() || isVideoModel(session.request.model)) {
+      throw new ProxyError("Video models require the videos endpoint.", 400);
     }
 
     if (

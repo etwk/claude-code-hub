@@ -63,8 +63,8 @@ class Metadata {
     this.field = undefined;
   }
 
-  finish(): VideoMetadata {
-    const { model, prompt } = this.data;
+  finish(defaultModel?: string): VideoMetadata {
+    const { model = defaultModel, prompt } = this.data;
     if (!model || !prompt) throw new VideoError(400, "Video model and prompt are required.");
     return { ...this.data, model, prompt };
   }
@@ -119,12 +119,12 @@ class JsonInspector {
     }
   }
 
-  finish() {
+  finish(defaultModel?: string) {
     this.decoder.decode();
     // The root must be a closed object, not a scalar needing an EOF token. The tokenizer
     // rejects non-whitespace after its closing brace, including a second document.
     if (this.depth !== 0) invalid();
-    return this.metadata.finish();
+    return this.metadata.finish(defaultModel);
   }
 }
 
@@ -241,14 +241,14 @@ class MultipartInspector {
     if (this.used) this.window.set(data.subarray(pos));
   }
 
-  finish() {
+  finish(defaultModel?: string) {
     if (
       this.state !== "end" ||
       (this.used && (this.used !== 2 || this.window.readUInt16BE() !== CRLF))
     ) {
       invalid();
     }
-    return this.metadata.finish();
+    return this.metadata.finish(defaultModel);
   }
 }
 
@@ -284,7 +284,8 @@ function inspectHeaders(headers: Headers): UploadInspection {
 export async function createUpload(
   request: Request,
   beforeCommit: (metadata: VideoMetadata) => Promise<void>,
-  upstream?: AbortSignal
+  upstream?: AbortSignal,
+  defaultModel?: string
 ): Promise<ReadableStream<Uint8Array>> {
   const signal = upstream ? AbortSignal.any([request.signal, upstream]) : request.signal;
   let parsed: UploadInspection;
@@ -338,7 +339,7 @@ export async function createUpload(
             controller.enqueue(bytes);
             return;
           }
-          const metadata = inspector.finish();
+          const metadata = inspector.finish(defaultModel);
           for (;;) {
             const { done, value } = await reader.read();
             if (stopped) return;

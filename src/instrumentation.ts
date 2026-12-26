@@ -787,6 +787,11 @@ export async function register() {
 
       await startCacheEffectivenessScheduler();
       await startReplayCleanupScheduler();
+      if (process.env.VIDEO_PROVIDER_ID && process.env.VIDEO_MODEL_ID) {
+        // The Node transport and PostgreSQL are unavailable in the edge instrumentation bundle.
+        const { startVideoReconciler } = await import("@/app/v1/_lib/video/reconciler");
+        startVideoReconciler();
+      }
 
       // F1/F3a：预热代理运行时设置快照（stream gate / affinity 的同步读取路径）
       await warmupProxyRuntimeSettings();
@@ -956,6 +961,11 @@ export async function register() {
 
         await startCacheEffectivenessScheduler();
         await startReplayCleanupScheduler();
+        if (process.env.VIDEO_PROVIDER_ID && process.env.VIDEO_MODEL_ID) {
+          // Keep the Node-only worker out of edge instrumentation.
+          const { startVideoReconciler } = await import("@/app/v1/_lib/video/reconciler");
+          startVideoReconciler();
+        }
 
         // F1/F3a：预热代理运行时设置快照（stream gate / affinity 的同步读取路径）
         await warmupProxyRuntimeSettings();

@@ -1,0 +1,289 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { Context } from "hono";
+import { authorizeVideo, checkVideoPrompt } from "./access";
+import { fetchVideo, invalidVideoResponse, readVideoJson } from "./client";
+import { quoteVideo } from "./costs";
+import {
+  beginDelete,
+  findJob,
+  listJobs,
+  rejectSubmission,
+  releaseSubmission,
+  removeJob,
+  reserveJob,
+  restoreDelete,
+} from "./jobs";
+import { resolveVideoSpec, videoRules } from "./rules";
+import { publicVideo, refreshVideo, syncVideo } from "./sync";
+import { type VideoActor, VideoError, type VideoJob } from "./types";
+import { createUpload } from "./upload";
+
+// No waiting bodies. The DB owns outstanding job limits across processes; this cap
+// protects the worker doing the actual streaming, independent of status requests.
+const uploading = new Set<number>();
+const privateHeaders = { "cache-control": "private, no-store" };
+
+function json(value: unknown, status = 200) {
+  return Response.json(value, { status, headers: privateHeaders });
+}
+
+function submissionId(actor: VideoActor, request: Request) {
+  const key = request.headers.get("idempotency-key") ?? randomUUID();
+  if (!/^[!-~]{1,255}$/.test(key) || key.includes(",")) {
+    throw new VideoError(400, "Expected one valid Idempotency-Key.");
+  }
+  // Different databases can issue identical sequence IDs. The namespace must
+  // be stable across replicas, and distinct for hubs sharing a provider account.
+  const scope = process.env.VIDEO_IDEMPOTENCY_NAMESPACE || actor.key.createdAt;
+  const hash = createHash("sha256")
+    .update(JSON.stringify([scope, actor.user.id, actor.key.id, key]))
+    .digest("hex");
+  return `video_${hash.slice(0, 32)}`;
+}
+
+async function submit(actor: VideoActor, request: Request) {
+  const id = submissionId(actor, request);
+  if (uploading.size >= 2 || uploading.has(actor.user.id)) {
+    throw new VideoError(429, "Video upload capacity reached. Try again later.", "upload_busy");
+  }
+  uploading.add(actor.user.id);
+  const stop = new AbortController();
+  const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(330_000)]);
+  let reservation: Promise<VideoJob> | undefined;
+  try {
+    // Pin the destination before reading any bytes. The provider requires the
+    // exact Content-Length before enqueueing; the last block stays here until
+    // the *entire* metadata, prompt policy and quota reservation have passed.
+    const body = await createUpload(
+      request,
+      async (metadata) => {
+        if (metadata.model !== actor.model) throw new VideoError(400, "Unsupported video model.");
+        await checkVideoPrompt(actor, metadata.prompt);
+        const spec = resolveVideoSpec(await videoRules(actor, signal), metadata);
+        const quote = await quoteVideo(actor, spec.seconds, spec.size, spec.tier);
+        signal.throwIfAborted();
+        reservation = reserveJob(actor, id, quote);
+        await reservation;
+        signal.throwIfAborted();
+      },
+      signal,
+      actor.model
+    );
+    const response = await fetchVideo(actor.provider, "/v1/videos", {
+      method: "POST",
+      body,
+      signal,
+      headers: {
+        "content-type": request.headers.get("content-type")!,
+        "content-length": request.headers.get("content-length")!,
+        "idempotency-key": id,
+      },
+    });
+    const data = await readVideoJson(response).catch(async (error: unknown) => {
+      if (
+        reservation &&
+        error instanceof VideoError &&
+        ([400, 411, 413, 415, 422, 429].includes(error.status) ||
+          (error.status === 503 && error.code === "not_accepting"))
+      ) {
+        // rejectSubmission only releases the first unbound attempt. A refusal
+        // on a later retry cannot cancel an earlier ambiguous dispatch.
+        await rejectSubmission(await reservation);
+      }
+      throw error;
+    });
+    if (!reservation) throw invalidVideoResponse();
+    return json(await syncVideo(await reservation, data));
+  } finally {
+    stop.abort();
+    uploading.delete(actor.user.id);
+    // A disconnected client may have left after admission. Keep the durable
+    // hold on ambiguous dispatch; only a same-key replay can safely recover it.
+    const job = await reservation?.catch(() => undefined);
+    if (job) await releaseSubmission(job);
+  }
+}
+
+async function list(actor: VideoActor, params: URLSearchParams) {
+  const order = params.get("order") ?? "desc";
+  const limit = Number(params.get("limit") ?? 20);
+  if (
+    (order !== "desc" && order !== "asc") ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 100
+  ) {
+    throw new VideoError(400, "Expected order asc or desc and a limit from 1 to 100.");
+  }
+  const jobs = await listJobs(actor, params.get("after"), limit + 1, order);
+  const data = jobs.slice(0, limit).map((job) => publicVideo(job));
+  return json({
+    object: "list",
+    data,
+    first_id: data[0]?.id ?? null,
+    last_id: data.at(-1)?.id ?? null,
+    has_more: jobs.length > limit,
+  });
+}
+
+async function download(
+  actor: VideoActor,
+  job: VideoJob,
+  request: Request,
+  params: URLSearchParams
+) {
+  const variant = params.get("variant") ?? "video";
+  if (variant !== "video" && variant !== "thumbnail") {
+    throw new VideoError(400, "Expected variant video or thumbnail.");
+  }
+  const headers = new Headers();
+  const range = request.headers.get("range");
+  if (range) {
+    if (!/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) throw new VideoError(416, "Invalid byte range.");
+    headers.set("range", range);
+  }
+  const response = await fetchVideo(
+    actor.provider,
+    `/v1/videos/${job.upstreamId}/content?variant=${variant}`,
+    {
+      headers,
+      signal: request.signal,
+    }
+  );
+  if (response.status === 416) {
+    await response.body?.cancel();
+    const result = new Headers(privateHeaders);
+    const contentRange = response.headers.get("content-range");
+    if (contentRange) result.set("content-range", contentRange);
+    return new Response(null, { status: 416, headers: result });
+  }
+  if (!response.ok) await readVideoJson(response);
+  const mime = variant === "video" ? "video/mp4" : "image/webp";
+  if (
+    ![200, 206].includes(response.status) ||
+    response.headers.get("content-type")?.split(";")[0] !== mime
+  ) {
+    await response.body?.cancel();
+    throw invalidVideoResponse();
+  }
+  response.headers.set(
+    "content-disposition",
+    `attachment; filename="${job.id}.${variant === "video" ? "mp4" : "webp"}"`
+  );
+  return response;
+}
+
+async function cancelVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal) {
+  if (job.cancelled) return json(publicVideo(job));
+  if (job.status !== "queued") {
+    throw new VideoError(409, "Only queued videos can be cancelled.", "video_not_cancellable");
+  }
+  // The provider decides atomically whether a worker already claimed the job.
+  // A refusal, timeout or lost reply must never release the reservation here.
+  const response = await fetchVideo(actor.provider, `/v1/videos/${job.upstreamId}/cancel`, {
+    method: "POST",
+    signal,
+  });
+  const data = await readVideoJson(response);
+  if (
+    data.status !== "failed" ||
+    (data.error as { code?: unknown } | null)?.code !== "video_cancelled"
+  ) {
+    throw invalidVideoResponse();
+  }
+  return json(await syncVideo(job, data));
+}
+
+async function deleteVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal) {
+  // The upstream DELETE only returns a boolean. Deleting a queued job could
+  // erase a concurrent completion without ever recording the charge.
+  if (job.status === "queued" || job.status === "in_progress") {
+    const current = await refreshVideo(actor.provider, job, signal);
+    if (current.status !== "completed" && current.status !== "failed") {
+      throw new VideoError(
+        409,
+        "Wait for the video to finish before deleting it.",
+        "video_in_progress"
+      );
+    }
+  }
+  const locked = await beginDelete(job);
+  try {
+    const result = await fetchVideo(actor.provider, `/v1/videos/${locked.upstreamId}`, {
+      method: "DELETE",
+      signal,
+    });
+    const deleted = await readVideoJson(result);
+    if (deleted.id !== locked.upstreamId || deleted.deleted !== true) throw invalidVideoResponse();
+    await removeJob(locked);
+    return json({ id: job.id, object: "video.deleted", deleted: true });
+  } catch (error) {
+    if (error instanceof VideoError && error.status === 409) await restoreDelete(locked);
+    throw error;
+  } finally {
+    await releaseSubmission(locked);
+  }
+}
+
+async function dispatch(c: Context) {
+  const req = c.req.raw;
+  const url = new URL(req.url);
+  const path = url.pathname.replace(/\/$/, "");
+  const create = path === "/v1/videos" && req.method === "POST";
+  const actor = await authorizeVideo(c, create);
+  if (actor instanceof Response) return actor;
+  if (create) return submit(actor, req);
+  const signal = AbortSignal.any([req.signal, AbortSignal.timeout(30_000)]);
+  if (req.method === "GET") {
+    if (path === `/v1/models/${encodeURIComponent(actor.model)}`) {
+      return json({ id: actor.model, object: "model", video: await videoRules(actor, signal) });
+    }
+    if (path === "/v1/videos") return list(actor, url.searchParams);
+  }
+  const match = /^\/v1\/videos\/(video_[0-9a-f]{32})(?:\/(content|cancel))?$/.exec(path);
+  const operation = match?.[2];
+  const allowed =
+    operation === "cancel"
+      ? req.method === "POST"
+      : req.method === "GET" || (!operation && req.method === "DELETE");
+  if (!match || !allowed) {
+    throw new VideoError(404, "Video not found.", "not_found");
+  }
+  const job = await findJob(actor, match[1]);
+  if (!job?.upstreamId || job.providerId !== actor.provider.id || job.model !== actor.model) {
+    throw new VideoError(404, "Video not found.", "not_found");
+  }
+  if (operation === "cancel") return cancelVideo(actor, job, signal);
+  if (operation === "content") return download(actor, job, req, url.searchParams);
+  if (req.method === "DELETE") return deleteVideo(actor, job, signal);
+  return json(await refreshVideo(actor.provider, job, signal));
+}
+
+export async function handleVideo(c: Context): Promise<Response> {
+  try {
+    return await dispatch(c);
+  } catch (error) {
+    // No raw transport errors: these can include a signed URI or an input fragment.
+    const failure =
+      error instanceof VideoError
+        ? error
+        : error instanceof Error && error.cause instanceof VideoError
+          ? error.cause
+          : new VideoError(502, "Video request failed.", "video_request_failed");
+    return json(
+      {
+        error: {
+          message: failure.message,
+          code: failure.code ?? null,
+          type:
+            failure.status >= 500
+              ? "server_error"
+              : failure.status === 429
+                ? "rate_limit_error"
+                : "invalid_request_error",
+        },
+      },
+      failure.status
+    );
+  }
+}

@@ -4,6 +4,7 @@ import { createUpload } from "@/app/v1/_lib/video/upload";
 
 // Model-specific media semantics (decoding, media duration, frame indices) belong to the renderer.
 // The two gateway layers must not reinterpret, reorder or transcode any of these inputs.
+
 const image = "data:image/png;base64,AJn/NA==";
 const audio = "data:audio/wav;base64,AABB/w==";
 const video = "data:video/mp4;base64,AAECAw==";
@@ -64,3 +65,21 @@ for (const [name, fields] of Object.entries(cases)) {
     expect(committed).toEqual(["outer", "inner"]);
   });
 }
+
+test("uses the pinned model for a prompt-only submission without rewriting its bytes", async () => {
+  const body = JSON.stringify({ prompt: "Snow" });
+  const req = new Request("http://localhost/v1/videos", {
+    body,
+    method: "POST",
+    headers: { "content-type": "application/json", "content-length": String(body.length) },
+  });
+  const stream = await createUpload(
+    req,
+    async (meta) => {
+      expect(meta).toEqual({ model: "motion", prompt: "Snow" });
+    },
+    req.signal,
+    "motion"
+  );
+  expect(await new Response(stream).text()).toBe(body);
+});
