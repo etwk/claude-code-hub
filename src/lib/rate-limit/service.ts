@@ -91,7 +91,7 @@ import {
   sumUserTotalCost,
 } from "@/repository/statistics";
 import { clipStartByResetAt, resolveUser5hCostResetAt } from "./cost-reset-utils";
-import type { LeaseWindowType } from "./lease";
+import { fixed5hResetFenceKey, type LeaseWindowType } from "./lease";
 import {
   type DecrementLeaseBudgetResult,
   LeaseService,
@@ -141,6 +141,8 @@ export class RateLimitService {
     local clock = redis.call('TIME')
     local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
     if tonumber(ARGV[2]) <= now then return 0 end
+    local reset = tonumber(redis.call('GET', KEYS[2]) or '0')
+    if tonumber(ARGV[2]) <= reset then return 0 end
     local current = redis.call('GET', KEYS[1]) or '0'
     local ordinary, video = string.match(current, '^([^|]+)|(.+)$')
     if not video or tonumber(video) < tonumber(ARGV[1]) then
@@ -231,10 +233,12 @@ export class RateLimitService {
     const redis = RateLimitService.redis;
     if (redis?.status !== "ready") return;
     try {
+      const key = RateLimitService.get5hCostKey(scope, id, "fixed");
       await redis.eval(
         RateLimitService.RESTORE_FIXED_COST_WINDOW_LUA,
-        1,
-        RateLimitService.get5hCostKey(scope, id, "fixed"),
+        2,
+        key,
+        fixed5hResetFenceKey(key),
         snapshot.usageUsd,
         snapshot.expiresAtMs
       );
@@ -253,8 +257,9 @@ export class RateLimitService {
     if (snapshot) {
       pipeline.eval(
         RateLimitService.RESTORE_FIXED_COST_WINDOW_LUA,
-        1,
+        2,
         key,
+        fixed5hResetFenceKey(key),
         snapshot.usageUsd,
         snapshot.expiresAtMs
       );

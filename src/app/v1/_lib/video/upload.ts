@@ -7,6 +7,8 @@ const BLOCK = 64 * 1024;
 const FIRST_BYTE_MS = 5_000;
 const IDLE_MS = 10_000;
 const PROGRESS_MS = 15_000;
+// At most 270s for data, plus 5s for the first byte and 10s for EOF, below 300s.
+const PROGRESS_WINDOWS = 18;
 const PROGRESS_BYTES = 256 * 1024;
 const MAX_HEADERS = 16 * 1024;
 const MAX_PROMPT = 20_000;
@@ -313,7 +315,8 @@ export async function createUpload(
   let output: ReadableStreamDefaultController<Uint8Array> | undefined;
   let idle = setTimeout(timeout, FIRST_BYTE_MS);
   let progress: NodeJS.Timeout | undefined;
-  let received = 0;
+  const stride = Math.max(PROGRESS_BYTES, Math.ceil(parsed.length / PROGRESS_WINDOWS));
+  let nextRemaining = Math.max(0, parsed.length - stride);
 
   function stop(error?: VideoError) {
     if (stopped) return;
@@ -375,18 +378,19 @@ export async function createUpload(
           if (!pending) {
             pending = await nextChunk();
             if (!pending) return; // cancelled during read
-            idle.refresh();
-            // A trickle of bytes can reset idle but cannot renew the progress window.
-            received += pending.byteLength;
-            if (received >= PROGRESS_BYTES) {
-              progress.refresh();
-              received = 0;
-            }
           }
           const bytes = pending.byteLength > BLOCK ? pending.subarray(0, BLOCK) : pending;
           pending = pending === bytes ? undefined : pending.subarray(BLOCK);
           inspector.write(bytes);
           remaining -= bytes.byteLength;
+          idle.refresh();
+          // Advance fixed milestones, not a fraction of the shrinking remainder. Each
+          // block is smaller than one stride, so crossing a milestone retains any excess
+          // without letting a large chunk bank future renewals for a trickle.
+          if (remaining <= nextRemaining) {
+            progress.refresh();
+            nextRemaining = Math.max(0, nextRemaining - stride);
+          }
           if (remaining > 0) {
             controller.enqueue(bytes);
             return;

@@ -64,7 +64,11 @@ export async function resetUser5hLimitOnly(
       }
     }
 
-    const cleanupResult = redisReady ? await clearUser5hCostCache({ userId, resetMode }) : null;
+    const fixedResetAt =
+      resetMode === "fixed" && videoProviderId() && videoModelId() ? resetAt : undefined;
+    const cleanupResult = redisReady
+      ? await clearUser5hCostCache({ userId, resetMode, fixedResetAt })
+      : null;
     if (!cleanupResult || cleanupResult.cleanupFailed) {
       if (resetMode === "rolling") {
         logger.warn("Rolling user 5h reset requires Redis cleanup follow-up", {
@@ -111,7 +115,7 @@ export async function resetUser5hLimitOnly(
     // Fixed windows are normally Redis-only. When video is enabled, prevent
     // recovery from reopening the cleared user window from completed jobs.
     // Never advance this marker if the required Redis cleanup failed.
-    if (resetMode === "fixed" && videoProviderId() && videoModelId()) {
+    if (fixedResetAt) {
       const updated = await updateUserCostResetMarkers(userId, {
         limit5hCostResetAt: resetAt,
         enforceLimit5hMonotonic: true,

@@ -13,8 +13,10 @@ import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { checkVideoQuota, quoteVideo, sharedVideoLimit } from "@/app/v1/_lib/video/costs";
 import type { VideoActor, VideoQuote } from "@/app/v1/_lib/video/types";
 import { RateLimitService } from "@/lib/rate-limit";
+import { buildLeaseKey } from "@/lib/rate-limit/lease";
 import { LeaseService } from "@/lib/rate-limit/lease-service";
 import { RateLimitService as RedisRateLimits } from "@/lib/rate-limit/service";
+import { clearUser5hCostCache } from "@/lib/redis/cost-cache-cleanup";
 import { collectModelPriceFieldEntries } from "@/lib/utils/model-price-fields";
 import { findLatestPriceByModel } from "@/repository/model-price";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
@@ -225,6 +227,48 @@ it.skipIf(!hasRedis)(
         });
         expect(lease?.currentUsage).toBe(6.75);
       }
+
+      // The first window was committed in SQL but its callback was delayed
+      // across an administrative reset. Neither restore path may reopen it.
+      const fixedResetAt = new Date();
+      const cleanup = await clearUser5hCostCache({ userId: 3, resetMode: "fixed", fixedResetAt });
+      expect(cleanup).toMatchObject({ costKeysDeleted: 1, leaseKeysDeleted: 1 });
+      const userKey = "user:3:cost_5h_fixed";
+      await settle("7.5");
+      await RedisRateLimits.restoreFixed5hCost("user", 3, { expiresAtMs, usageUsd: "7.5" });
+      expect(await redis.get(userKey)).toBeNull();
+      expect(await RedisRateLimits.getCurrentCost(2, "key", "5h", "00:00", "fixed")).toBe(9.75);
+      const nextExpiry = fixedResetAt.getTime() + 5 * 60 * 60 * 1000 + 1;
+      await RedisRateLimits.restoreFixed5hCost("user", 3, {
+        expiresAtMs: nextExpiry,
+        usageUsd: "0.5",
+      });
+      await settle("8");
+      expect(await RedisRateLimits.getCurrentCost(3, "user", "5h", "00:00", "fixed")).toBe(0.5);
+      expect(await redis.pexpiretime(userKey)).toBe(nextExpiry);
+      const userLease = buildLeaseKey("user", 3, "5h", "fixed");
+      const keyLease = buildLeaseKey("key", 2, "5h", "fixed");
+      for (const lease of [userLease, keyLease]) {
+        await redis.set(lease, JSON.stringify({ remainingBudget: 10 }), "EX", 60);
+      }
+      const delayed = {
+        requestId: "pre-reset",
+        cost: 1,
+        fixedUser5hUntilMs: expiresAtMs,
+        entities: {
+          key: { id: 2, resetModes: { "5h": "fixed" } },
+          user: { id: 3, resetModes: { "5h": "fixed" } },
+          provider: { id: 5 },
+        },
+      } as const;
+      const first = await RedisRateLimits.settleLeaseBudgets(delayed);
+      expect(first.status).toBe("settled");
+      expect(await RedisRateLimits.settleLeaseBudgets(delayed)).toEqual({
+        ...first,
+        status: "duplicate",
+      });
+      expect(JSON.parse((await redis.get(userLease)) ?? "{}").remainingBudget).toBe(10);
+      expect(JSON.parse((await redis.get(keyLease)) ?? "{}").remainingBudget).toBe(9);
     } finally {
       redisClient.mockReset();
       redis?.disconnect();
