@@ -375,6 +375,8 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     await sql`UPDATE users SET limit_5h_reset_mode = 'fixed'`;
     await sql`UPDATE providers SET limit_5h_reset_mode = 'fixed'`;
     try {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(Date.now() - 30 * 60 * 1000);
       const { executeUserStatisticsReset } = await import(
         "@/lib/user-statistics-reset/reset-service"
       );
@@ -387,6 +389,14 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       }
       const pending = await bind("pending");
       const [{ cutoff }] = await sql`SELECT max(created_at) AS cutoff FROM usage_ledger`;
+      vi.useRealTimers();
+      // The first paid chat on another key starts the user window. The
+      // first paid chat on this key starts its window; free rows start neither.
+      await sql`
+        INSERT INTO message_request (user_id, provider_id, key, endpoint, cost_usd, created_at)
+        VALUES (1, 1, 'first', '/v1/chat/completions', 0, ${cutoff}::timestamptz + interval '1 minute'),
+               (1, 1, 'second', '/v1/chat/completions', 2, ${cutoff}::timestamptz + interval '2 minutes'),
+               (1, 1, 'first', '/v1/chat/completions', 1, ${cutoff}::timestamptz + interval '3 minutes')`;
       // A completion during the queued reset still belongs to the new window.
       await jobs.updateJob(await bind("new"), { ...completed, id: "new" });
       await executeUserStatisticsReset({ userId: 1, requestedAt: new Date(cutoff).toISOString() });
@@ -418,17 +428,54 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         WHERE j.key_5h_until = l.created_at + interval '5 hours'
           AND j.user_5h_until = j.key_5h_until ORDER BY j.id
       `
-      ).toEqual([{ id: "new" }, { id: "unrelated" }]);
+      ).toEqual([{ id: "unrelated" }]);
+      expect(
+        await sql`
+        SELECT key_5h_until = ${cutoff}::timestamptz + interval '5 hours 3 minutes' AS key_window,
+               user_5h_until = ${cutoff}::timestamptz + interval '5 hours 2 minutes' AS user_window
+        FROM video_jobs WHERE id = 'new'`
+      ).toEqual([{ key_window: true, user_window: true }]);
       const actor: VideoActor = {
         ...owner,
         key: { ...owner.key, limit5hResetMode: "fixed", limit5hUsd: 5 },
       };
-      await expect(jobs.reserveJob(actor, "over-budget", quote)).rejects.toMatchObject({
+      const withHold = { ...actor, key: { ...actor.key, limit5hUsd: 6 } };
+      await expect(jobs.reserveJob(withHold, "over-budget", quote)).rejects.toMatchObject({
         status: 429,
       });
       await jobs.updateJob(pending, { ...queued, id: "pending", status: "failed" });
-      expect(await jobs.reserveJob(actor, "available", quote)).toMatchObject({ id: "available" });
+      // Key spend is 3.5, user spend is 5.5, and the next video costs 2.5.
+      await expect(jobs.reserveJob(actor, "key-over", quote)).rejects.toMatchObject({
+        status: 429,
+      });
+      const userLimited: VideoActor = {
+        ...owner,
+        user: { ...owner.user, limit5hResetMode: "fixed", limit5hUsd: 7 },
+      };
+      await expect(jobs.reserveJob(userLimited, "user-over", quote)).rejects.toMatchObject({
+        status: 429,
+      });
+      const exact = {
+        ...actor,
+        key: { ...actor.key, limit5hUsd: 6 },
+        user: { ...userLimited.user, limit5hUsd: 8 },
+      };
+      const available = await jobs.reserveJob(exact, "available", quote);
+      expect(available).toMatchObject({ id: "available" });
+      await jobs.rejectSubmission(available);
+      // Both shared windows expire before five hours from the video charge.
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(new Date(cutoff).getTime() + (5 * 60 + 4) * 60_000);
+      const expired: VideoActor = {
+        ...actor,
+        key: { ...actor.key, limit5hUsd: 2.5 },
+        user: { ...userLimited.user, limit5hUsd: 2.5 },
+      };
+      expect(await jobs.reserveJob(expired, "expired-window", quote)).toMatchObject({
+        id: "expired-window",
+      });
     } finally {
+      vi.useRealTimers();
       await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling'`;
       await sql`UPDATE users SET limit_5h_reset_mode = 'rolling'`;
       await sql`UPDATE providers SET limit_5h_reset_mode = 'rolling'`;

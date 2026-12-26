@@ -6,6 +6,7 @@ import { db } from "@/drizzle/db";
 import { keys, users } from "@/drizzle/schema";
 import { clearUserCostCache } from "@/lib/redis/cost-cache-cleanup";
 import { invalidateCachedUser } from "@/lib/security/api-key-auth-cache";
+import { LEDGER_BILLING_CONDITION } from "@/repository/_shared/ledger-conditions";
 
 const RESET_BATCH_SIZE = 1000;
 
@@ -150,25 +151,31 @@ async function drainTable(input: {
 
 // A job's submission time and upstream completion time aren't its billing time.
 // A settlement during the queued reset can inherit a pre-reset expiry. Re-anchor
-// surviving ledger charges to their first post-cutoff settlement per scope.
+// surviving jobs to the first billable charge (ordinary or video) in each
+// scope. Only the first five hours can overlap a pre-reset fixed window.
 function resetVideoWindows(userId: number, start: string, end: string) {
   return sql`
-    WITH affected AS (
-      SELECT j.id, l.created_at AS charged_at,
-        min(l.created_at) FILTER (WHERE j.user_5h_until IS NOT NULL) OVER () AS first_user,
-        min(l.created_at) FILTER (WHERE j.key_5h_until IS NOT NULL) OVER (PARTITION BY j.key_id) AS first_key
+    WITH charges AS (
+      SELECT request_id,
+        min(created_at) OVER () AS first_user,
+        min(created_at) OVER (PARTITION BY key) AS first_key
+      FROM usage_ledger
+      WHERE user_id = ${userId} AND created_at > ${start} AND created_at <= ${end}
+        AND cost_usd > 0 AND ${LEDGER_BILLING_CONDITION}
+    ), affected AS (
+      SELECT j.id, c.first_user, c.first_key
       FROM video_jobs j
-      LEFT JOIN usage_ledger l ON l.request_id = j.request_id AND l.created_at > ${start}
+      LEFT JOIN charges c ON c.request_id = j.request_id
       WHERE j.user_id = ${userId} AND j.status = 'completed'
         AND (j.user_5h_until BETWEEN ${start} AND ${end}
           OR j.key_5h_until BETWEEN ${start} AND ${end})
     )
     UPDATE video_jobs j SET
       user_5h_until = CASE WHEN j.user_5h_until BETWEEN ${start} AND ${end}
-        THEN CASE WHEN a.charged_at IS NOT NULL THEN a.first_user + interval '5 hours' END
+        THEN a.first_user + interval '5 hours'
         ELSE j.user_5h_until END,
       key_5h_until = CASE WHEN j.key_5h_until BETWEEN ${start} AND ${end}
-        THEN CASE WHEN a.charged_at IS NOT NULL THEN a.first_key + interval '5 hours' END
+        THEN a.first_key + interval '5 hours'
         ELSE j.key_5h_until END
     FROM affected a WHERE j.id = a.id
   `;
