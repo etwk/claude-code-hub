@@ -201,6 +201,155 @@ describe("openai-image-compat - generations constraints", () => {
   });
 });
 
+describe("openai-image-compat - Ming Image 0.2 Design", () => {
+  const model = "ming-image-0.2-design";
+  const prompt = "a kingfisher";
+  const generate = (options: Record<string, unknown>) =>
+    validateOpenAIImageRequest({
+      pathname: "/v1/images/generations",
+      body: { model, prompt, ...options },
+    });
+
+  async function edit(fields: Array<[string, string]>, files: Array<[string, File]>) {
+    const pathname = "/v1/images/edits";
+    const metadata = await createMultipartMetadata({
+      pathname,
+      fields: [["model", model], ["prompt", prompt], ...fields],
+      files,
+    });
+    return validateOpenAIImageRequest({ pathname, body: {}, imageRequestMetadata: metadata });
+  }
+
+  it.each([
+    "auto",
+    "1024x1024",
+    "1152x864",
+    "864x1152",
+    "1248x832",
+    "832x1248",
+    "1280x720",
+    "720x1280",
+    "1536x1024",
+    "1024x1536",
+    "2048x2048",
+    "2432x1824",
+    "1824x2432",
+    "2496x1664",
+    "1664x2496",
+    "2560x1440",
+    "1440x2560",
+  ])("accepts %s with transparent WebP and a reproducible seed", async (size) => {
+    const result = await generate({
+      size,
+      background: "transparent",
+      output_format: "webp",
+      output_compression: 90,
+      response_format: "b64_json",
+      seed: 4294967295,
+      n: 1,
+      stream: false,
+    });
+    expect(result.ok).toBe(true);
+  });
+
+  it("counts prompt characters as code points, not UTF-16 units", async () => {
+    const boundary = "𠮷".repeat(32768);
+    expect((await generate({ prompt: boundary })).ok).toBe(true);
+    expect((await generate({ prompt: `${boundary}a` })).ok).toBe(false);
+  });
+
+  it.each([
+    { size: "1792x1024" },
+    { n: 2 },
+    { stream: true },
+    { partial_images: 1 },
+    { response_format: "url" },
+    { output_format: "gif" },
+    { background: "blue" },
+    { output_compression: -1 },
+    { size: "constructor" },
+    { output_format: "jpeg", background: "transparent" },
+    { output_compression: 90.5 },
+    { seed: -1 },
+    { seed: 4294967296 },
+    { prompt: "   " },
+  ])("rejects unsupported generation options %j", async (options) => {
+    expect((await generate(options)).ok).toBe(false);
+  });
+
+  it.each(["ming-image-0.2-design-extra", "vendor/ming-image-0.2-design", "gpt-image-1"])(
+    "does not extend Ming sizes to %s",
+    async (otherModel) => {
+      expect((await generate({ model: otherModel, size: "1280x720" })).ok).toBe(false);
+    }
+  );
+
+  it("rejects JSON edits even when an image reference is present", async () => {
+    const result = await validateOpenAIImageRequest({
+      pathname: "/v1/images/edits",
+      body: { model, prompt, images: [{ file_id: "file-1" }] },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.message).toContain("multipart/form-data");
+  });
+
+  const source = createPngFile("source.png", 48, 32);
+  it.each(["image", "image[]"])("accepts one %s file and auto-sized JPEG output", async (name) => {
+    const result = await edit(
+      [
+        ["size", "auto"],
+        ["output_format", "jpeg"],
+        ["output_compression", "0"],
+        ["seed", "0"],
+        ["stream", "false"],
+        ["quality", "high"],
+        ["response_format", "b64_json"],
+      ],
+      [[name, source]]
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("accepts PNG edits with compatibility hints but no explicit size", async () => {
+    const result = await edit(
+      [
+        ["input_fidelity", "high"],
+        ["output_format", "png"],
+        ["background", "transparent"],
+      ],
+      [["image", source]]
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("rejects missing and empty edit uploads", async () => {
+    expect((await edit([], [])).ok).toBe(false);
+    expect((await edit([], [["image", new File([], "empty.png")]])).ok).toBe(false);
+  });
+
+  it.each(["image[]", "mask", "attachment"])("rejects an extra %s file", async (name) => {
+    const result = await edit(
+      [],
+      [
+        ["image", source],
+        [name, source],
+      ]
+    );
+    expect(result.ok).toBe(false);
+  });
+
+  it.each([
+    ["size", "1024x1024"],
+    ["output_compression", "101"],
+    ["seed", "0xff"],
+    ["stream", "true"],
+    ["mask", "file-id"],
+    ["prompt", "duplicate"],
+  ])("rejects invalid multipart %s", async (field, value) => {
+    expect((await edit([[field, value]], [["image", source]])).ok).toBe(false);
+  });
+});
+
 describe("openai-image-compat - edits constraints", () => {
   it("accepts JSON edits rendering options for a new GPT image version", async () => {
     const result = await validateOpenAIImageRequest({
@@ -417,7 +566,7 @@ describe("openai-image-compat - variations constraints", () => {
     expect(result.message).toContain("multipart/form-data");
   });
 
-  it.each(["gpt-image-1.5", "gpt-image-2.6-flare"])(
+  it.each(["gpt-image-1.5", "gpt-image-2.6-flare", "ming-image-0.2-design"])(
     "rejects %s on the dall-e-2-only variations endpoint",
     async (model) => {
       const metadata = await createMultipartMetadata({

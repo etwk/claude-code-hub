@@ -228,6 +228,66 @@ describe("ProxyForwarder - openai image constraints", () => {
     expect(bodyText).toContain("target-model");
   });
 
+  it("forwards 1280x720 Ming generation with compressed WebP output", async () => {
+    const provider = createProvider({ name: "Images", url: "https://images.example.com" });
+    const body = {
+      model: "ming-image-0.2-design",
+      prompt: "a kingfisher",
+      size: "1280x720",
+      output_format: "webp",
+      output_compression: 85,
+      response_format: "b64_json",
+      seed: 0,
+    };
+    const session = createSession({ pathname: "/v1/images/generations", model: body.model, body });
+    const fetch = vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode");
+    fetch.mockResolvedValueOnce(new Response("ok"));
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    await doForward(session, provider, provider.url);
+    const init = fetch.mock.calls[0][1] as RequestInit;
+    expect(JSON.parse(String(init.body))).toEqual(body);
+  });
+
+  it("forwards Ming rendering fields and the original upload after an edit model redirect", async () => {
+    const target = "ming-image-0.2-design";
+    const provider = createProvider({
+      name: "Images",
+      url: "https://images.example.com",
+      modelRedirects: [{ matchType: "exact", source: "source-model", target }],
+    });
+    const metadata = await createImageMetadata();
+    const session = createSession({
+      pathname: "/v1/images/edits",
+      model: "source-model",
+      body: {
+        ...buildOpenAIImageLogicalBody(metadata),
+        output_format: "webp",
+        output_compression: 90,
+        seed: "4294967295",
+        response_format: "b64_json",
+      },
+      imageRequestMetadata: metadata,
+    });
+    const fetch = vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode");
+    fetch.mockResolvedValueOnce(new Response("ok"));
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    await doForward(session, provider, provider.url);
+
+    const init = fetch.mock.calls[0][1] as RequestInit;
+    const form = await new Request(provider.url, { method: "POST", ...init }).formData();
+    expect(form.get("model")).toBe(target);
+    expect(form.get("output_format")).toBe("webp");
+    expect(form.get("output_compression")).toBe("90");
+    expect(form.get("seed")).toBe("4294967295");
+    expect(form.get("response_format")).toBe("b64_json");
+    const image = form.get("image[]") as File;
+    expect(new Uint8Array(await image.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
   it("strips response_format for YunAI Azure generations compatibility", async () => {
     const provider = createProvider({
       name: "YunAI Azure",
