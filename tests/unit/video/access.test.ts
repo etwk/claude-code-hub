@@ -211,12 +211,28 @@ describe("video authorization", () => {
     expect(mocks.upstream).not.toHaveBeenCalled();
   });
 
-  it("authenticates capability requests without spending a submission RPM", async () => {
-    actor.user.rpm = 1;
-    expect((await app.request(`/v1/models/${model}`, { headers })).status).toBe(200);
-    expect(mocks.rpm).not.toHaveBeenCalled();
-    actor.user.allowedModels = ["chat"];
-    expect((await app.request(`/v1/models/${model}`, { headers })).status).toBe(403);
+  it("limits capability requests per user without starving an RPM-1 submission", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const discover = () => app.request(`/v1/models/${model}`, { headers });
+      actor.user.rpm = 1;
+      actor.user.allowedModels = ["chat"];
+      expect((await discover()).status).toBe(403);
+      actor.user.allowedModels = [model];
+      expect((await discover()).status).toBe(200);
+      actor.key.id++;
+      vi.setSystemTime(Date.now() + 59_999);
+      expect((await discover()).status).toBe(429);
+      expect((await create()).status).toBe(200);
+      expect(mocks.rpm).toHaveBeenCalledTimes(1);
+      actor.user.id++;
+      expect((await discover()).status).toBe(200);
+      actor.user.id--;
+      vi.setSystemTime(Date.now() + 1);
+      expect((await discover()).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("throttles submission and polling through the user RPM counter", async () => {

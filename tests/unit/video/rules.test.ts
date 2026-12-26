@@ -32,7 +32,12 @@ let providerId = 0;
 
 function actor(model = metadata.model) {
   return {
-    provider: { id: ++providerId, url: "https://video.example", updatedAt: new Date(0) },
+    provider: {
+      id: ++providerId,
+      url: "https://video.example",
+      key: "unit",
+      updatedAt: new Date(0),
+    },
     model,
   } as VideoActor;
 }
@@ -133,7 +138,7 @@ describe("video capability discovery", () => {
     const rules = await videoRules(owner, signal);
     expect(fetch).toHaveBeenCalledWith(owner.provider, "/v1/models/studio%2Fmovie%3A1", {
       method: "GET",
-      signal,
+      signal: expect.any(AbortSignal),
     });
     expect(rules).toEqual(alternate);
     expect(resolveVideoSpec(rules, { ...metadata, model: owner.model })).toEqual({
@@ -144,6 +149,52 @@ describe("video capability discovery", () => {
     expect(() => resolveVideoSpec(rules, { ...metadata, model: owner.model, seconds: 4 })).toThrow(
       expect.objectContaining({ status: 400, code: "invalid_seconds" })
     );
+  });
+
+  it("shares concurrent misses across users without letting a cancelled leader abort a follower", async () => {
+    const owner = actor();
+    const other = { ...owner, user: { ...owner.user, id: 2 }, key: { ...owner.key, id: 2 } };
+    const controller = new AbortController();
+    const response = Promise.withResolvers<Response>();
+    const fetch = vi.spyOn(client, "fetchVideo").mockReturnValue(response.promise);
+    const leader = videoRules(owner, controller.signal);
+    const follower = videoRules(other, signal);
+    controller.abort();
+    await expect(leader).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetch.mock.calls[0][2].signal?.aborted).toBe(false);
+    response.resolve(discovery(capabilities));
+    expect(await follower).toEqual(capabilities);
+    expect(await videoRules(owner, signal)).toEqual(capabilities);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("releases all waiters at the shared deadline without caching a late response", async () => {
+    const owner = actor();
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    const late = Promise.withResolvers<Response>();
+    vi.spyOn(client, "fetchVideo")
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(discovery(alternate));
+    const results = Promise.allSettled([videoRules(owner, signal), videoRules(owner, signal)]);
+    deadline.abort();
+    expect(await results).toMatchObject([{ status: "rejected" }, { status: "rejected" }]);
+    expect(await videoRules(owner, signal)).toEqual(alternate);
+    late.resolve(discovery(capabilities));
+    expect(await videoRules(owner, signal)).toEqual(alternate);
+  });
+
+  it("never joins a concurrent discovery across a provider credential rotation", async () => {
+    const owner = actor();
+    const rotated = { ...owner, provider: { ...owner.provider, key: "rotated" } };
+    vi.spyOn(client, "fetchVideo")
+      .mockResolvedValueOnce(discovery(capabilities))
+      .mockResolvedValueOnce(discovery(alternate));
+    expect(await Promise.all([videoRules(owner, signal), videoRules(rotated, signal)])).toEqual([
+      capabilities,
+      alternate,
+    ]);
+    expect(await videoRules(rotated, signal)).toEqual(alternate);
   });
 
   it("isolates model, provider and endpoint changes while reusing fresh rules", async () => {
