@@ -600,9 +600,11 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
               model: owner.model,
               size: quote.size,
               seconds: String(quote.seconds),
-              status: cancelled ? "failed" : "queued",
+              // Native cancellation on POST, downstream hub format on replay.
+              status: cancel ? "cancelled" : cancelled ? "failed" : "queued",
               progress: 0,
-              error: cancelled ? { code: "video_cancelled", message: "Cancelled" } : null,
+              error:
+                !cancel && cancelled ? { code: "video_cancelled", message: "Cancelled" } : null,
             })
           );
           return;

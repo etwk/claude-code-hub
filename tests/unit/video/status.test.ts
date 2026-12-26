@@ -1,7 +1,16 @@
 // @vitest-environment node
 import { expect, test } from "vitest";
-import { publicVideo } from "@/app/v1/_lib/video/sync";
+import { isCancelledVideo, publicVideo } from "@/app/v1/_lib/video/sync";
 import type { VideoJob } from "@/app/v1/_lib/video/types";
+
+test("a failed generation or a stale error on a live job does not confirm cancellation", () => {
+  expect(isCancelledVideo({ status: "failed", error: { code: "generation_failed" } })).toBe(false);
+  expect(isCancelledVideo({ status: "in_progress", error: { code: "video_cancelled" } })).toBe(
+    false
+  );
+  expect(isCancelledVideo({ status: "failed", error: { code: "video_cancelled" } })).toBe(true);
+  expect(isCancelledVideo({ status: "cancelled", error: null })).toBe(true);
+});
 
 const job: VideoJob = {
   id: "video_public",
