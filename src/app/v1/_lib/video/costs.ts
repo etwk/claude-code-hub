@@ -372,7 +372,7 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
         RateLimitService.settleLeaseBudgets({
           requestId,
           cost,
-          fixedUser5hUntilMs: fixed5h.user?.expiresAtMs,
+          fixed5h,
           entities: { key: lease(key), user: lease(user), provider: lease(provider) },
         }),
       ]);

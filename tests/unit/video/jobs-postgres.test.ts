@@ -364,6 +364,81 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     }
   });
 
+  test("full statistics reset invalidates only pre-cutoff user and key video charges", async () => {
+    vi.stubEnv("VIDEO_PROVIDER_ID", "1");
+    vi.stubEnv("VIDEO_MODEL_ID", owner.model);
+    vi.doMock("@/lib/redis/cost-cache-cleanup", () => ({
+      clearUserCostCache: async () => ({ cleanupFailed: false }),
+    }));
+    vi.doMock("@/lib/security/api-key-auth-cache", () => ({ invalidateCachedUser: vi.fn() }));
+    await sql`UPDATE keys SET limit_5h_reset_mode = 'fixed'`;
+    await sql`UPDATE users SET limit_5h_reset_mode = 'fixed'`;
+    await sql`UPDATE providers SET limit_5h_reset_mode = 'fixed'`;
+    try {
+      const { executeUserStatisticsReset } = await import(
+        "@/lib/user-statistics-reset/reset-service"
+      );
+      for (const [id, actor] of [
+        ["old", owner],
+        ["second", otherKey],
+        ["unrelated", otherUser],
+      ] as const) {
+        await jobs.updateJob(await bind(id, actor), { ...completed, id });
+      }
+      const pending = await bind("pending");
+      const [{ cutoff }] = await sql`SELECT max(created_at) AS cutoff FROM usage_ledger`;
+      // A completion during the queued reset still belongs to the new window.
+      await jobs.updateJob(await bind("new"), { ...completed, id: "new" });
+      await executeUserStatisticsReset({ userId: 1, requestedAt: new Date(cutoff).toISOString() });
+      expect(
+        await sql`
+        SELECT id, status, key_5h_until, user_5h_until, provider_5h_until IS NOT NULL AS provider
+        FROM video_jobs WHERE id IN ('old', 'second', 'pending') ORDER BY id
+      `
+      ).toEqual([
+        { id: "old", status: "completed", key_5h_until: null, user_5h_until: null, provider: true },
+        {
+          id: "pending",
+          status: "queued",
+          key_5h_until: null,
+          user_5h_until: null,
+          provider: false,
+        },
+        {
+          id: "second",
+          status: "completed",
+          key_5h_until: null,
+          user_5h_until: null,
+          provider: true,
+        },
+      ]);
+      expect(
+        await sql`
+        SELECT j.id FROM video_jobs j JOIN usage_ledger l ON j.request_id = l.request_id
+        WHERE j.key_5h_until = l.created_at + interval '5 hours'
+          AND j.user_5h_until = j.key_5h_until ORDER BY j.id
+      `
+      ).toEqual([{ id: "new" }, { id: "unrelated" }]);
+      const actor: VideoActor = {
+        ...owner,
+        key: { ...owner.key, limit5hResetMode: "fixed", limit5hUsd: 5 },
+      };
+      await expect(jobs.reserveJob(actor, "over-budget", quote)).rejects.toMatchObject({
+        status: 429,
+      });
+      await jobs.updateJob(pending, { ...queued, id: "pending", status: "failed" });
+      expect(await jobs.reserveJob(actor, "available", quote)).toMatchObject({ id: "available" });
+    } finally {
+      await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling'`;
+      await sql`UPDATE users SET limit_5h_reset_mode = 'rolling'`;
+      await sql`UPDATE providers SET limit_5h_reset_mode = 'rolling'`;
+      vi.doUnmock("@/lib/redis/cost-cache-cleanup");
+      vi.doUnmock("@/lib/security/api-key-auth-cache");
+      vi.stubEnv("VIDEO_PROVIDER_ID", "");
+      vi.stubEnv("VIDEO_MODEL_ID", "");
+    }
+  });
+
   test("scopes both cursor and results, including timestamp ties, expiry and both directions", async () => {
     for (const id of ["a", "c", "b"]) await bind(id);
     const expired = await bind("expired");

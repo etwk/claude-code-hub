@@ -1,5 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Context } from "hono";
+import {
+  normalizeConcurrentSessionLimit,
+  resolveKeyUserConcurrentSessionLimits,
+} from "@/lib/rate-limit/concurrent-session-limit";
 import { authorizeVideo, checkVideoPrompt } from "./access";
 import { fetchVideo, invalidVideoResponse, readVideoJson } from "./client";
 import { quoteVideo } from "./costs";
@@ -24,6 +28,14 @@ const preflighting = new Set<number>();
 const uploading = new Set<number>();
 const MAX_PREFLIGHT = 8;
 const MAX_UPLOADING = 2;
+
+// Worker-local bounds on transport resources, independent of job and chat session counts.
+const downloads = new Set<{ userId: number; keyId: number }>();
+const MAX_DOWNLOADS = 8;
+const MAX_USER_DOWNLOADS = 4;
+const MAX_KEY_DOWNLOADS = 2;
+const DOWNLOAD_MS = 300_000;
+const DOWNLOAD_IDLE_MS = 30_000;
 
 const privateHeaders = { "cache-control": "private, no-store" };
 
@@ -169,6 +181,31 @@ async function list(actor: VideoActor, params: URLSearchParams) {
   });
 }
 
+function acquireDownload({ user, key, provider }: VideoActor) {
+  const { effectiveKeyLimit, normalizedUserLimit } = resolveKeyUserConcurrentSessionLimits(
+    key.limitConcurrentSessions,
+    user.limitConcurrentSessions
+  );
+  // One dedicated provider serves all content. Configured limits can only tighten the caps.
+  const providerLimit = normalizeConcurrentSessionLimit(provider.limitConcurrentSessions);
+  let byUser = 0;
+  let byKey = 0;
+  for (const active of downloads) {
+    if (active.userId === user.id) byUser++;
+    if (active.keyId === key.id) byKey++;
+  }
+  if (
+    downloads.size >= Math.min(MAX_DOWNLOADS, providerLimit || MAX_DOWNLOADS) ||
+    byUser >= Math.min(MAX_USER_DOWNLOADS, normalizedUserLimit || MAX_USER_DOWNLOADS) ||
+    byKey >= Math.min(MAX_KEY_DOWNLOADS, effectiveKeyLimit || MAX_KEY_DOWNLOADS)
+  ) {
+    throw new VideoError(429, "Video download capacity reached. Try again later.", "download_busy");
+  }
+  const slot = { userId: user.id, keyId: key.id };
+  downloads.add(slot);
+  return slot;
+}
+
 async function download(
   actor: VideoActor,
   job: VideoJob,
@@ -185,35 +222,103 @@ async function download(
     if (!/^bytes=(?:\d+-\d*|-\d+)$/.test(range)) throw new VideoError(416, "Invalid byte range.");
     headers.set("range", range);
   }
-  const response = await fetchVideo(
-    actor.provider,
-    `/v1/videos/${job.upstreamId}/content?variant=${variant}`,
-    {
-      headers,
-      signal: request.signal,
+  if (request.signal.aborted) throw new VideoError(400, "Video download cancelled.");
+  const slot = acquireDownload(actor);
+  const transport = new AbortController();
+  const deadline = setTimeout(timeout, DOWNLOAD_MS);
+  let idle: NodeJS.Timeout | undefined;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let output: ReadableStreamDefaultController<Uint8Array> | undefined;
+
+  function finish(error?: VideoError) {
+    if (!downloads.delete(slot)) return;
+    clearTimeout(deadline);
+    clearTimeout(idle);
+    request.signal.removeEventListener("abort", cancel);
+    if (error) {
+      output?.error(error);
+      void reader?.cancel().catch(() => undefined);
+      transport.abort(error);
     }
-  );
-  if (response.status === 416) {
-    await response.body?.cancel();
-    const result = new Headers(privateHeaders);
-    const contentRange = response.headers.get("content-range");
-    if (contentRange) result.set("content-range", contentRange);
-    return new Response(null, { status: 416, headers: result });
+    reader?.releaseLock();
   }
-  if (!response.ok) await readVideoJson(response);
-  const mime = variant === "video" ? "video/mp4" : "image/webp";
-  if (
-    ![200, 206].includes(response.status) ||
-    response.headers.get("content-type")?.split(";")[0] !== mime
-  ) {
-    await response.body?.cancel();
-    throw invalidVideoResponse();
+
+  function cancel() {
+    finish(new VideoError(400, "Video download cancelled."));
   }
-  response.headers.set(
-    "content-disposition",
-    `attachment; filename="${job.id}.${variant === "video" ? "mp4" : "webp"}"`
-  );
-  return response;
+
+  function timeout() {
+    finish(new VideoError(504, "Video download timed out.", "download_timeout"));
+  }
+
+  request.signal.addEventListener("abort", cancel, { once: true });
+  try {
+    const response = await fetchVideo(
+      actor.provider,
+      `/v1/videos/${job.upstreamId}/content?variant=${variant}`,
+      { headers, signal: transport.signal }
+    );
+    if (transport.signal.aborted || response.status === 416) {
+      void response.body?.cancel().catch(() => undefined);
+      transport.signal.throwIfAborted();
+      finish();
+      const result = new Headers(privateHeaders);
+      const contentRange = response.headers.get("content-range");
+      if (contentRange) result.set("content-range", contentRange);
+      return new Response(null, { status: 416, headers: result });
+    }
+    if (!response.ok) await readVideoJson(response);
+    const mime = variant === "video" ? "video/mp4" : "image/webp";
+    if (
+      !response.body ||
+      ![200, 206].includes(response.status) ||
+      response.headers.get("content-type")?.split(";")[0] !== mime
+    ) {
+      void response.body?.cancel().catch(() => undefined);
+      throw invalidVideoResponse();
+    }
+    response.headers.set(
+      "content-disposition",
+      `attachment; filename="${job.id}.${variant === "video" ? "mp4" : "webp"}"`
+    );
+
+    // Hold the slot past headers, even if the caller never pulls. No tee, prefetch or
+    // second media queue. Upstream errors must also release an idle consumer's slot.
+    const source = response.body.getReader();
+    reader = source;
+    void source.closed.catch(() => finish(invalidVideoResponse()));
+    const idleDeadline = setTimeout(timeout, DOWNLOAD_IDLE_MS);
+    idle = idleDeadline;
+    const body = new ReadableStream<Uint8Array>(
+      {
+        start(controller) {
+          output = controller;
+        },
+        async pull(controller) {
+          try {
+            const { done, value } = await source.read();
+            if (transport.signal.aborted) return;
+            if (done) {
+              controller.close();
+              finish();
+              return;
+            }
+            idleDeadline.refresh();
+            controller.enqueue(value);
+          } catch {
+            finish(invalidVideoResponse());
+          }
+        },
+        cancel,
+      },
+      { highWaterMark: 0 }
+    );
+    return new Response(body, { status: response.status, headers: response.headers });
+  } catch (error) {
+    transport.signal.throwIfAborted();
+    finish(error instanceof VideoError ? error : invalidVideoResponse());
+    throw error;
+  }
 }
 
 async function cancelVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal) {

@@ -75,7 +75,7 @@ export interface LeaseSettlementEntity {
 export interface SettleLeaseBudgetsParams {
   requestId: string | number;
   cost: number;
-  fixedUser5hUntilMs?: number;
+  fixed5h?: Partial<Record<"key" | "user", { expiresAtMs: number }>>;
   entities: {
     key: LeaseSettlementEntity;
     user: LeaseSettlementEntity;
@@ -464,18 +464,21 @@ export class LeaseService {
     local settlements = {}
     local pendingWrites = {}
 
-    -- Don't let a delayed video settlement consume a newly issued user lease.
-    -- Other scopes and periods still need to account for the original charge.
+    -- Fences follow the lease keys, one per (window expiry, lease index) pair.
+    -- Only skip invalidated fixed windows, not the other scopes or periods.
     local lastLease = #KEYS
-    local skipLease = nil
+    local skipped = nil
     if ARGV[3] then
-      local fence = tonumber(redis.call('GET', KEYS[lastLease]) or '0')
-      if tonumber(ARGV[3]) <= fence then skipLease = tonumber(ARGV[4]) end
-      lastLease = lastLease - 1
+      skipped = {}
+      for i = #ARGV, 4, -2 do
+        local fence = tonumber(redis.call('GET', KEYS[lastLease]) or '0')
+        if tonumber(ARGV[i-1]) <= fence then skipped[tonumber(ARGV[i])] = true end
+        lastLease = lastLease - 1
+      end
     end
     for keyIndex = 2, lastLease do
       local leaseKey = KEYS[keyIndex]
-      local leaseReply = keyIndex ~= skipLease and redis.pcall("GET", leaseKey)
+      local leaseReply = (not skipped or not skipped[keyIndex]) and redis.pcall("GET", leaseKey)
       local leaseReadFailed = type(leaseReply) == "table" and leaseReply.err
 
       if leaseReadFailed or not leaseReply then
@@ -631,17 +634,21 @@ export class LeaseService {
       const args = targets.map((target) =>
         buildLeaseKey(target.entityType, target.entityId, target.window, target.resetMode)
       );
-      const { fixedUser5hUntilMs } = params;
-      if (fixedUser5hUntilMs != null) {
-        args.push(fixed5hResetFenceKey(`user:${params.entities.user.id}:cost_5h_fixed`));
+      const { fixed5h } = params;
+      const fences: string[] | undefined = fixed5h ? [] : undefined;
+      if (fixed5h && fences) {
+        targets.forEach(({ entityType, entityId, window }, index) => {
+          if (window !== "5h" || entityType === "provider") return;
+          const snapshot = fixed5h[entityType];
+          if (!snapshot) return;
+          args.push(fixed5hResetFenceKey(`${entityType}:${entityId}:cost_5h_fixed`));
+          // Lua KEYS is one-indexed and starts with the deduplication marker.
+          fences.push(snapshot.expiresAtMs.toString(), String(index + 2));
+        });
       }
       const keyCount = 1 + args.length;
       args.push(params.cost.toString(), LeaseService.SETTLEMENT_MARKER_TTL_SECONDS.toString());
-      if (fixedUser5hUntilMs != null) {
-        // Lua KEYS is one-indexed and starts with the deduplication marker.
-        const index = targets.findIndex((t) => t.entityType === "user" && t.window === "5h");
-        args.push(fixedUser5hUntilMs.toString(), String(index + 2));
-      }
+      if (fences) args.push(...fences);
       const rawResult = (await redis.eval(
         LeaseService.SETTLE_LEASE_BUDGETS_LUA_SCRIPT,
         keyCount,
