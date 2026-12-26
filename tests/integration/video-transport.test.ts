@@ -12,7 +12,14 @@ import type { Provider } from "@/types/provider";
 const MiB = 1024 * 1024;
 const maxBytes = 200 * MiB;
 const provider = { id: 8, key: "test-video-provider" } as Provider;
+// Vitest may run unrelated files in sibling threads. RSS covers the entire
+// process; heap and external memory (including Buffer storage) are per worker.
+function allocated() {
+  const { heapUsed, external } = process.memoryUsage();
+  return heapUsed + external;
+}
 let peak = 0;
+let peakRss = 0;
 const server = createServer(async (req, res) => {
   const hash = createHash("sha256");
   let length = 0;
@@ -20,7 +27,8 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) {
       hash.update(chunk);
       length += chunk.byteLength;
-      peak = Math.max(peak, process.memoryUsage.rss());
+      peak = Math.max(peak, allocated());
+      peakRss = Math.max(peakRss, process.memoryUsage.rss());
     }
   } catch {
     return;
@@ -150,12 +158,14 @@ async function sendMaximum(multipart: boolean) {
 }
 
 test("two simultaneous 200 MiB requests retain bytes and extract late metadata without full-body copies", async () => {
-  const baseline = process.memoryUsage.rss();
+  const baseline = allocated();
+  const rss = process.memoryUsage.rss();
+  peakRss = rss;
   peak = baseline;
   await Promise.all([sendMaximum(false), sendMaximum(true)]);
   // Includes both senders, the CCH upload + HTTP transports, and both receivers.
   console.info(
-    `Concurrent 200 MiB uploads: process RSS delta ${((peak - baseline) / MiB).toFixed(1)} MiB`
+    `Concurrent 200 MiB uploads: worker heap + external delta ${((peak - baseline) / MiB).toFixed(1)} MiB, process RSS delta ${((peakRss - rss) / MiB).toFixed(1)} MiB`
   );
   expect(peak - baseline).toBeLessThan(maxBytes);
 }, 60_000);
