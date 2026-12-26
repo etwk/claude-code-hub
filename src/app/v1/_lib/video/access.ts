@@ -18,11 +18,26 @@ import { ProxyVersionGuard } from "../proxy/version-guard";
 import { videoModelId, videoProviderId } from "./config";
 import { type VideoActor, VideoError } from "./types";
 
-/** Pinned jobs must remain reconcilable while new submissions are disabled or off schedule. */
-export async function videoProvider(id: number, model: string): Promise<Provider | null> {
-  if (id !== videoProviderId() || model !== videoModelId()) return null;
+async function openAIProvider(id: number): Promise<Provider | null> {
   const provider = await findProviderById(id);
   return provider?.providerType === "openai-compatible" ? provider : null;
+}
+
+// Require the same explicit identity the catalog displays. Never expand a wildcard
+// or apply a chat model redirect to either new requests or persisted jobs.
+function explicitlyAllows(provider: Provider, model: string): boolean {
+  return (
+    provider.allowedModels?.some((input) => {
+      const rule = normalizeAllowedModelRule(input);
+      return rule?.matchType === "exact" && rule.pattern === model;
+    }) ?? false
+  );
+}
+
+/** Resolve only a persisted job's original binding, independent of today's submission route. */
+export async function videoProvider(id: number, model: string): Promise<Provider | null> {
+  const provider = await openAIProvider(id);
+  return provider && explicitlyAllows(provider, model) ? provider : null;
 }
 
 async function allowsVideo(
@@ -42,14 +57,7 @@ async function allowsVideo(
   if (!isClientAllowed(session, provider.allowedClients ?? [], provider.blockedClients)) {
     return false;
   }
-  // Require the same explicit identity the catalog displays. Never probe an unrestricted
-  // provider, expand a wildcard, or apply a chat model redirect to video requests.
-  return (
-    provider.allowedModels?.some((input) => {
-      const rule = normalizeAllowedModelRule(input);
-      return rule?.matchType === "exact" && rule.pattern === model;
-    }) ?? false
-  );
+  return explicitlyAllows(provider, model);
 }
 
 /** The catalog has already authenticated and checked enabled/scheduled state. */
@@ -72,7 +80,7 @@ export async function authorizeVideo(c: Context, create: boolean): Promise<Video
   const { user, key } = session.authState ?? {};
   if (!user || !key) return ProxyResponses.buildError(401, "Authentication failed.");
 
-  const provider = await videoProvider(id, model);
+  const provider = await openAIProvider(id);
   if (!provider) return ProxyResponses.buildError(503, "Video provider is unavailable.");
   if (!(await allowsVideo(session, provider, model))) {
     return ProxyResponses.buildError(403, "Video access is not allowed.");

@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import { Hono } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -5,7 +6,8 @@ import {
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
 import { authorizeVideo, checkVideoPrompt, videoProvider } from "@/app/v1/_lib/video/access";
-import type { VideoActor } from "@/app/v1/_lib/video/types";
+import { reconcileVideos } from "@/app/v1/_lib/video/reconciler";
+import type { VideoActor, VideoJob } from "@/app/v1/_lib/video/types";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
@@ -16,6 +18,9 @@ const mocks = vi.hoisted(() => ({
   all: vi.fn(),
   rpm: vi.fn(),
   upstream: vi.fn(),
+  pending: vi.fn(),
+  update: vi.fn(),
+  retire: vi.fn(),
   detect: vi.fn(),
   getStats: vi.fn(),
   reload: vi.fn(),
@@ -41,6 +46,11 @@ vi.mock("@/repository/system-config", () => ({
 }));
 vi.mock("@/lib/proxy-agent", () => ({ createProxyAgentForProvider: () => undefined }));
 vi.mock("undici", () => ({ request: mocks.upstream }));
+vi.mock("@/app/v1/_lib/video/jobs", () => ({
+  pendingJobs: mocks.pending,
+  updateJob: mocks.update,
+  retireMissingJob: mocks.retire,
+}));
 
 const app = new Hono();
 app.get("/v1/models", handleAvailableModels);
@@ -230,10 +240,7 @@ describe("video authorization", () => {
     }
   );
 
-  it("never moves pinned jobs to a different provider, model or protocol", async () => {
-    expect(await videoProvider(7, model)).toBeNull();
-    expect(await videoProvider(8, "other")).toBeNull();
-    expect(mocks.find).not.toHaveBeenCalled();
+  it("refuses a provider whose protocol changed", async () => {
     actor.provider.providerType = "codex";
     expect(await videoProvider(8, model)).toBeNull();
     expect((await create()).status).toBe(503);
@@ -250,6 +257,98 @@ describe("video authorization", () => {
     expect(await list()).not.toContain(model);
     expect(mocks.find).not.toHaveBeenCalled();
   });
+});
+
+describe("persisted job reconciliation", () => {
+  const job: VideoJob = {
+    id: "local-job",
+    userId: 2,
+    keyId: 3,
+    providerId: 8,
+    model,
+    upstreamId: "original-job",
+    status: "queued",
+    progress: 0,
+    seconds: 4,
+    size: "720x1280",
+    costUsd: "1",
+    createdAt: 1,
+    completedAt: null,
+    expiresAt: null,
+  };
+
+  beforeEach(() => {
+    mocks.pending.mockResolvedValue([job]);
+    mocks.update.mockResolvedValue({ ...job, status: "completed", progress: 100 });
+  });
+
+  it("settles with the original provider and model after rotation, even during drain", async () => {
+    const replacement = {
+      ...actor.provider,
+      id: 9,
+      url: "https://replacement.invalid",
+      allowedModels: ["new-video", model],
+    };
+    actor.provider.isEnabled = false;
+    mocks.find.mockImplementation(async (id: number) => (id === 8 ? actor.provider : replacement));
+    vi.stubEnv("VIDEO_PROVIDER_ID", "9");
+    vi.stubEnv("VIDEO_MODEL_ID", "new-video");
+    const data = {
+      object: "video",
+      id: job.upstreamId,
+      model,
+      seconds: job.seconds,
+      size: job.size,
+      status: "completed",
+      progress: 100,
+    };
+    mocks.upstream.mockResolvedValueOnce({
+      statusCode: 200,
+      headers: {},
+      body: Readable.from([Buffer.from(JSON.stringify(data))]),
+    });
+    await reconcileVideos(new AbortController().signal);
+    expect(mocks.upstream).toHaveBeenCalledOnce();
+    expect(mocks.upstream.mock.calls[0][0].href).toBe(
+      "https://example.invalid/v1/videos/original-job"
+    );
+    expect(mocks.update).toHaveBeenCalledWith(
+      job,
+      expect.objectContaining({ status: "completed" })
+    );
+    expect(await (await create()).json()).toMatchObject({ provider: 9, model: "new-video" });
+    actor.user.allowedModels = [model];
+    expect((await read()).status).toBe(403);
+  });
+
+  it("allows the previous explicit model after a model-only rotation", async () => {
+    vi.stubEnv("VIDEO_MODEL_ID", "new-video");
+    actor.provider.allowedModels = [model, "new-video"];
+    expect(await videoProvider(job.providerId, job.model)).toBe(actor.provider);
+    expect(await (await create()).json()).toMatchObject({ provider: 8, model: "new-video" });
+  });
+
+  it.each(["deleted", "different model", "wildcard", "unrestricted", "changed protocol"])(
+    "defers rather than redirecting or releasing a hold: %s",
+    async (reason) => {
+      vi.stubEnv("VIDEO_PROVIDER_ID", "9");
+      const replacement = { ...actor.provider, id: 9 };
+      if (reason === "different model") actor.provider.allowedModels = ["new-video"];
+      if (reason === "wildcard") {
+        actor.provider.allowedModels = [{ matchType: "prefix", pattern: "example-" }];
+      }
+      if (reason === "unrestricted") actor.provider.allowedModels = null;
+      if (reason === "changed protocol") actor.provider.providerType = "codex";
+      mocks.find.mockImplementation(async (id: number) => {
+        if (id === replacement.id) return replacement;
+        return reason === "deleted" ? null : actor.provider;
+      });
+      await reconcileVideos(new AbortController().signal);
+      expect(mocks.upstream).not.toHaveBeenCalled();
+      expect(mocks.update).not.toHaveBeenCalled();
+      expect(mocks.retire).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe("video model discovery", () => {

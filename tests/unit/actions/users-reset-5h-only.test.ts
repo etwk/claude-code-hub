@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { ERROR_CODES } from "@/lib/utils/error-messages";
 
 const getSessionMock = vi.fn();
@@ -99,6 +99,8 @@ vi.mock("@/lib/logger", () => ({
 }));
 
 describe("resetUser5hLimitOnly", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
   beforeEach(() => {
     vi.clearAllMocks();
     redisMock.status = "ready";
@@ -241,7 +243,33 @@ describe("resetUser5hLimitOnly", () => {
     );
   });
 
+  test.each([true, false])(
+    "fixed reset respects video opt-in (%s) and touches only user 5h",
+    async (enabled) => {
+      vi.stubEnv("VIDEO_PROVIDER_ID", "5");
+      vi.stubEnv("VIDEO_MODEL_ID", enabled ? "video-example" : "");
+      getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
+      findUserByIdMock.mockResolvedValue({ id: 123, limit5hUsd: 5, limit5hResetMode: "fixed" });
+      // Exercise the same mocked server-action module boundary as the other reset cases.
+      const { resetUser5hLimitOnly } = await import(
+        "@/app/[locale]/dashboard/_components/user/actions/reset-user-5h-limit"
+      );
+      expect(await resetUser5hLimitOnly(123)).toEqual({ ok: true, data: { resetMode: "fixed" } });
+      expect(clearUser5hCostCacheMock).toHaveBeenCalledWith({ userId: 123, resetMode: "fixed" });
+      if (enabled) {
+        expect(updateUserCostResetMarkersMock).toHaveBeenCalledWith(123, {
+          limit5hCostResetAt: expect.any(Date),
+          enforceLimit5hMonotonic: true,
+        });
+      } else {
+        expect(updateUserCostResetMarkersMock).not.toHaveBeenCalled();
+      }
+    }
+  );
+
   test("fixed mode returns a dedicated cleanup failure error when Redis cleanup fails", async () => {
+    vi.stubEnv("VIDEO_PROVIDER_ID", "5");
+    vi.stubEnv("VIDEO_MODEL_ID", "video-example");
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
     findUserByIdMock.mockResolvedValue({
       id: 123,

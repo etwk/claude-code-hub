@@ -349,6 +349,24 @@ describe("video reservation budgets", () => {
     await expect(sharedVideoLimit(actor)).resolves.toBeNull();
   });
 
+  it("a user-only fixed reset retires the old user anchor but not holds or other limits", async () => {
+    actor.user.limit5hResetMode = "fixed";
+    actor.user.limit5hUsd = 8;
+    db.exec(`UPDATE video_jobs SET user_5h_until = '2026-03-19T16:00:00.000Z',
+      key_5h_until = '2026-03-19T16:00:00.000Z', cost_usd = 2 WHERE status = 'completed'`);
+    await expect(admit()).rejects.toMatchObject({ status: 429 });
+    actor.user.limit5hCostResetAt = new Date("2026-03-19T11:30:00Z");
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+    expect(RateLimitService.restoreFixed5hCost).not.toHaveBeenCalled();
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    actor.user.dailyQuota = 8;
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "daily", current: 9 });
+    actor.key.limit5hResetMode = "fixed";
+    actor.key.limit5hUsd = 5;
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 5 });
+  });
+
   it("never preloads a committed ordinary charge while its Redis increment is pending", async () => {
     actor.key.limit5hUsd = 6;
     actor.key.limit5hResetMode = "fixed";
