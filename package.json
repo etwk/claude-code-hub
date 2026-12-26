@@ -128,6 +128,7 @@
     "safe-regex": "^2.1.1",
     "server-only": "^0.0.1",
     "sonner": "^2.0.8",
+    "stream-json": "3.9.1",
     "swr": "^2.5.1",
     "tailwind-merge": "^3.7.0",
     "timeago.js": "^4.0.2",
