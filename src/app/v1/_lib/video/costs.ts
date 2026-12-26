@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, lt, type SQL, sql } from "drizzle-orm";
+import { and, eq, gte, inArray, type SQL, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
 import { keys, messageRequest, providers, usageLedger, users, videoJobs } from "@/drizzle/schema";
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
@@ -82,7 +82,6 @@ interface BudgetWindow {
   period: TimePeriod | "total";
   limit: number;
   start: Date | null;
-  restore?: { scope: Scope; id: number; expiresAtMs: number };
 }
 
 interface BudgetHit {
@@ -122,15 +121,8 @@ async function checkBudget(
     WHERE ${ledgerFilter}
   `);
   const held = new Decimal(row.held);
-  for (const [i, { period, limit, restore }] of windows.entries()) {
-    const usageUsd = row[`spent${i}`];
-    if (restore) {
-      await RateLimitService.restoreFixed5hCost(restore.scope, restore.id, {
-        usageUsd,
-        expiresAtMs: restore.expiresAtMs,
-      });
-    }
-    const current = held.plus(usageUsd);
+  for (const [i, { period, limit }] of windows.entries()) {
+    const current = held.plus(row[`spent${i}`]);
     // Ordinary requests need remaining headroom; a known quote may use it exactly.
     if (costUsd === null ? current.gte(limit) : current.plus(costUsd).gt(limit)) {
       return { period, current: current.toNumber(), limit };
@@ -150,18 +142,21 @@ async function fixedWindowEnd(
   id: number,
   now: Date,
   resetAt?: Date | null
-): Promise<{ end: Date; durable: boolean } | null> {
+): Promise<{ end: Date; videoUsd: string | null } | null> {
   const until = videoJobs[`${scope}5hUntil`];
   const cutoff = Math.max(now.getTime(), resetAt ? resetAt.getTime() + FIXED_WINDOW_MS : 0);
-  const [row] = await tx.execute<{ expiry: string | null }>(sql`
-    SELECT MAX(${until}) AS expiry FROM ${videoJobs}
+  // Ordinary ledger costs may still be awaiting their independent INCRBYFLOAT.
+  // Reconcile only the absolute video component, never the combined ledger sum.
+  const [row] = await tx.execute<{ expiry: string | null; videos: string }>(sql`
+    SELECT MAX(${until}) AS expiry, COALESCE(SUM(${videoJobs.costUsd}), 0) AS videos
+    FROM ${videoJobs}
     WHERE ${eq(videoJobs[`${scope}Id`], id)} AND ${videoJobs.status} = 'completed'
       AND ${until} > ${new Date(cutoff).toISOString()}
   `);
-  if (row.expiry) return { end: new Date(row.expiry), durable: true };
+  if (row.expiry) return { end: new Date(row.expiry), videoUsd: String(row.videos) };
   try {
     const cached = await RateLimitService.get5hWindowResetAt(id, scope, "fixed");
-    return cached && cached.getTime() >= cutoff ? { end: cached, durable: false } : null;
+    return cached && cached.getTime() >= cutoff ? { end: cached, videoUsd: null } : null;
   } catch {
     // Redis is optional. Committed video charges have durable anchors above.
     logger.warn("[Video] Fixed window cache unavailable", { scope, id });
@@ -198,15 +193,13 @@ async function budgetHit(
         // Redis rounds TTLs to seconds. A missing anchor means no prior spend;
         // the holds query remains unbounded in both cases.
         const firstCharge = anchor ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS - 1000) : now;
-        windows.push({
-          period,
-          start: clipStartByResetAt(firstCharge, resetAt),
-          limit,
-          restore:
-            costUsd === null && anchor?.durable
-              ? { scope, id: owner.id, expiresAtMs: anchor.end.getTime() }
-              : undefined,
-        });
+        if (costUsd === null && anchor?.videoUsd != null) {
+          await RateLimitService.restoreFixed5hCost(scope, owner.id, {
+            usageUsd: anchor.videoUsd,
+            expiresAtMs: anchor.end.getTime(),
+          });
+        }
+        windows.push({ period, start: clipStartByResetAt(firstCharge, resetAt), limit });
         continue;
       }
       const { startTime } = await getTimeRangeForPeriodWithMode(
@@ -326,8 +319,8 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
     .where(and(eq(usageLedger.requestId, requestId), eq(usageLedger.costUsd, job.costUsd)));
   if (!projected) throw new VideoError(503, "Video accounting unavailable");
 
-  // Read the complete window after projecting this charge. Redis can recover
-  // from any missed increment without replaying it.
+  // The job is still pending under the settlement lock. Add it exactly once
+  // to the already-completed video component for each owner.
   const { key, user, provider } = settings;
   const anchors: Partial<Pick<typeof videoJobs.$inferInsert, `${Scope}5hUntil`>> = {};
   const fixed5h: Partial<Record<Scope, Fixed5hSnapshot>> = {};
@@ -340,27 +333,13 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
         : scope === "user"
           ? settings.userReset
           : null;
-    const until =
-      (await fixedWindowEnd(tx, scope, owner.id, createdAt, resetAt))?.end ??
-      new Date(createdAt.getTime() + FIXED_WINDOW_MS);
+    const anchor = await fixedWindowEnd(tx, scope, owner.id, createdAt, resetAt);
+    const until = anchor?.end ?? new Date(createdAt.getTime() + FIXED_WINDOW_MS);
     anchors[`${scope}5hUntil`] = until;
-    const start = clipStartByResetAt(new Date(until.getTime() - FIXED_WINDOW_MS - 1000), resetAt);
-    const ledgerOwner =
-      scope === "key"
-        ? eq(usageLedger.key, ledgerKey(key.id, user.id))
-        : eq(scope === "user" ? usageLedger.userId : usageLedger.finalProviderId, owner.id);
-    const [{ usageUsd }] = await tx
-      .select({ usageUsd: sql<string>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-      .from(usageLedger)
-      .where(
-        and(
-          ledgerOwner,
-          LEDGER_BILLING_CONDITION,
-          gte(usageLedger.createdAt, start),
-          lt(usageLedger.createdAt, until)
-        )
-      );
-    fixed5h[scope] = { expiresAtMs: until.getTime(), usageUsd };
+    fixed5h[scope] = {
+      expiresAtMs: until.getTime(),
+      usageUsd: new Decimal(anchor?.videoUsd ?? 0).plus(job.costUsd).toFixed(COST_SCALE),
+    };
   }
   if (Object.keys(anchors).length) {
     await tx.update(videoJobs).set(anchors).where(eq(videoJobs.id, job.id));

@@ -95,6 +95,7 @@ import type { LeaseWindowType } from "./lease";
 import {
   type DecrementLeaseBudgetResult,
   LeaseService,
+  parseFixed5hUsage,
   type SettleLeaseBudgetsParams,
   type SettleLeaseBudgetsResult,
 } from "./lease-service";
@@ -115,6 +116,7 @@ const SESSION_TTL_MS = SESSION_TTL_SECONDS * 1000;
 
 export interface Fixed5hSnapshot {
   expiresAtMs: number;
+  /** Cumulative video spend only. Ordinary charges increment independently. */
   usageUsd: string;
 }
 
@@ -133,16 +135,16 @@ interface CostLimit {
  * - Redis 不可用时默认 Fail Open，避免误伤正常请求（仍会在日志中记录）。
  */
 export class RateLimitService {
-  // SQL already includes this charge. Merge rather than increment: callbacks
-  // can finish out of order or race ordinary increments. Never let a delayed
-  // callback write to a new window, or reopen a fresh five-hour TTL.
+  // Mixed counters store ordinary|video. Ordinary increments and monotonic
+  // video snapshots commute, even when callbacks finish out of order.
   private static readonly RESTORE_FIXED_COST_WINDOW_LUA = `
     local clock = redis.call('TIME')
     local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
     if tonumber(ARGV[2]) <= now then return 0 end
-    local current = redis.call('GET', KEYS[1])
-    if not current or tonumber(current) < tonumber(ARGV[1]) then
-      redis.call('SET', KEYS[1], ARGV[1])
+    local current = redis.call('GET', KEYS[1]) or '0'
+    local ordinary, video = string.match(current, '^([^|]+)|(.+)$')
+    if not video or tonumber(video) < tonumber(ARGV[1]) then
+      redis.call('SET', KEYS[1], (ordinary or current) .. '|' .. ARGV[1])
     end
     return redis.call('PEXPIREAT', KEYS[1], ARGV[2])
   `;
@@ -150,7 +152,14 @@ export class RateLimitService {
   private static readonly TRACK_FIXED_COST_WINDOW_LUA = `
     local existing = redis.call("GET", KEYS[1])
     if existing then
-      return redis.call("INCRBYFLOAT", KEYS[1], ARGV[1])
+      local ordinary, video = string.match(existing, '^([^|]+)|(.+)$')
+      if not video then return redis.call("INCRBYFLOAT", KEYS[1], ARGV[1]) end
+      -- Keep Redis decimal arithmetic, the original deadline and the video
+      -- contribution in one atomic operation.
+      redis.call('SET', KEYS[1], ordinary, 'KEEPTTL')
+      local updated = redis.call('INCRBYFLOAT', KEYS[1], ARGV[1])
+      redis.call('SET', KEYS[1], updated .. '|' .. video, 'KEEPTTL')
+      return updated
     end
 
     redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
@@ -191,7 +200,7 @@ export class RateLimitService {
       return { current: 0, resetAt: null, exists: false };
     }
 
-    const parsed = Number.parseFloat(value || "0");
+    const parsed = parseFixed5hUsage(value);
     const ttlSeconds = typeof ttlSecondsRaw === "number" ? ttlSecondsRaw : Number(ttlSecondsRaw);
     return {
       current: Number.isFinite(parsed) ? parsed : 0,

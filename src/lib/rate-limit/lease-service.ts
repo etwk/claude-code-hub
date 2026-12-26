@@ -105,6 +105,14 @@ interface LeaseSettlementTarget {
   resetMode?: DailyResetMode;
 }
 
+/** Ordinary-only counters remain decimal strings. Mixed windows keep both
+ * amounts in one key so expiry, eviction and manual resets stay atomic. */
+export function parseFixed5hUsage(value: string): number {
+  const separator = value.indexOf("|");
+  const ordinary = Number.parseFloat(value);
+  return separator < 0 ? ordinary : ordinary + Number.parseFloat(value.slice(separator + 1));
+}
+
 /**
  * Lease Service - manages budget leases for rate limiting
  */
@@ -139,7 +147,7 @@ export class LeaseService {
       return { currentUsage: 0, windowResetAtMs: null };
     }
 
-    const currentUsage = Number.parseFloat(value || "0");
+    const currentUsage = parseFixed5hUsage(value);
     const ttlSeconds = typeof ttlSecondsRaw === "number" ? ttlSecondsRaw : Number(ttlSecondsRaw);
     const windowResetAtMs =
       Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? Date.now() + ttlSeconds * 1000 : null;
