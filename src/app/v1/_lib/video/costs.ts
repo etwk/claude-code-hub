@@ -9,6 +9,7 @@ import {
   resolveKeyCostResetAt,
   resolveUser5hCostResetAt,
 } from "@/lib/rate-limit/cost-reset-utils";
+import type { Fixed5hSnapshot } from "@/lib/rate-limit/service";
 import { getTimeRangeForPeriodWithMode, type TimePeriod } from "@/lib/rate-limit/time-utils";
 import { sanitizeMultiplier } from "@/lib/utils/cost-calculation";
 import { COST_SCALE, Decimal } from "@/lib/utils/currency";
@@ -141,18 +142,21 @@ async function fixedWindowEnd(
   id: number,
   now: Date,
   resetAt?: Date | null
-): Promise<Date | null> {
+): Promise<{ end: Date; videoUsd: string | null } | null> {
   const until = videoJobs[`${scope}5hUntil`];
   const cutoff = Math.max(now.getTime(), resetAt ? resetAt.getTime() + FIXED_WINDOW_MS : 0);
-  const [row] = await tx.execute<{ expiry: string | null }>(sql`
-    SELECT MAX(${until}) AS expiry FROM ${videoJobs}
+  // Ordinary ledger costs may still be awaiting their independent INCRBYFLOAT.
+  // Reconcile only the absolute video component, never the combined ledger sum.
+  const [row] = await tx.execute<{ expiry: string | null; videos: string }>(sql`
+    SELECT MAX(${until}) AS expiry, COALESCE(SUM(${videoJobs.costUsd}), 0) AS videos
+    FROM ${videoJobs}
     WHERE ${eq(videoJobs[`${scope}Id`], id)} AND ${videoJobs.status} = 'completed'
       AND ${until} > ${new Date(cutoff).toISOString()}
   `);
-  if (row.expiry) return new Date(row.expiry);
+  if (row.expiry) return { end: new Date(row.expiry), videoUsd: String(row.videos) };
   try {
     const cached = await RateLimitService.get5hWindowResetAt(id, scope, "fixed");
-    return cached && cached.getTime() >= cutoff ? cached : null;
+    return cached && cached.getTime() >= cutoff ? { end: cached, videoUsd: null } : null;
   } catch {
     // Redis is optional. Committed video charges have durable anchors above.
     logger.warn("[Video] Fixed window cache unavailable", { scope, id });
@@ -185,10 +189,16 @@ async function budgetHit(
       const mode = period === "5h" ? owner.limit5hResetMode : owner.dailyResetMode;
       if (period === "5h" && mode === "fixed") {
         const now = new Date();
-        const end = await fixedWindowEnd(tx, scope, owner.id, now, resetAt);
+        const anchor = await fixedWindowEnd(tx, scope, owner.id, now, resetAt);
         // Redis rounds TTLs to seconds. A missing anchor means no prior spend;
         // the holds query remains unbounded in both cases.
-        const firstCharge = end ? new Date(end.getTime() - FIXED_WINDOW_MS - 1000) : now;
+        const firstCharge = anchor ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS - 1000) : now;
+        if (costUsd === null && anchor?.videoUsd != null) {
+          await RateLimitService.restoreFixed5hCost(scope, owner.id, {
+            usageUsd: anchor.videoUsd,
+            expiresAtMs: anchor.end.getTime(),
+          });
+        }
         windows.push({ period, start: clipStartByResetAt(firstCharge, resetAt), limit });
         continue;
       }
@@ -285,23 +295,6 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
   if (!settings) throw new VideoError(503, "Video accounting unavailable");
 
   const createdAt = new Date();
-  const anchors: Partial<Pick<typeof videoJobs.$inferInsert, `${Scope}5hUntil`>> = {};
-  for (const scope of ["key", "user", "provider"] as const) {
-    const owner = settings[scope];
-    if (owner.limit5hResetMode !== "fixed") continue;
-    const resetAt =
-      scope === "key"
-        ? resolveKeyCostResetAt(settings.keyReset, settings.userReset)
-        : scope === "user"
-          ? settings.userReset
-          : null;
-    anchors[`${scope}5hUntil`] =
-      (await fixedWindowEnd(tx, scope, owner.id, createdAt, resetAt)) ??
-      new Date(createdAt.getTime() + FIXED_WINDOW_MS);
-  }
-  if (Object.keys(anchors).length) {
-    await tx.update(videoJobs).set(anchors).where(eq(videoJobs.id, job.id));
-  }
   const [{ requestId }] = await tx
     .insert(messageRequest)
     .values({
@@ -326,7 +319,31 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
     .where(and(eq(usageLedger.requestId, requestId), eq(usageLedger.costUsd, job.costUsd)));
   if (!projected) throw new VideoError(503, "Video accounting unavailable");
 
+  // The job is still pending under the settlement lock. Add it exactly once
+  // to the already-completed video component for each owner.
   const { key, user, provider } = settings;
+  const anchors: Partial<Pick<typeof videoJobs.$inferInsert, `${Scope}5hUntil`>> = {};
+  const fixed5h: Partial<Record<Scope, Fixed5hSnapshot>> = {};
+  for (const scope of ["key", "user", "provider"] as const) {
+    const owner = settings[scope];
+    if (owner.limit5hResetMode !== "fixed") continue;
+    const resetAt =
+      scope === "key"
+        ? resolveKeyCostResetAt(settings.keyReset, settings.userReset)
+        : scope === "user"
+          ? settings.userReset
+          : null;
+    const anchor = await fixedWindowEnd(tx, scope, owner.id, createdAt, resetAt);
+    const until = anchor?.end ?? new Date(createdAt.getTime() + FIXED_WINDOW_MS);
+    anchors[`${scope}5hUntil`] = until;
+    fixed5h[scope] = {
+      expiresAtMs: until.getTime(),
+      usageUsd: new Decimal(anchor?.videoUsd ?? 0).plus(job.costUsd).toFixed(COST_SCALE),
+    };
+  }
+  if (Object.keys(anchors).length) {
+    await tx.update(videoJobs).set(anchors).where(eq(videoJobs.id, job.id));
+  }
   const cost = Number(job.costUsd);
   const lease = (owner: typeof key) => ({
     id: owner.id,
@@ -339,6 +356,7 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
         RateLimitService.trackCost(key.id, provider.id, job.id, cost, {
           requestId,
           createdAtMs: createdAt.getTime(),
+          fixed5h,
           userId: user.id,
           key5hResetMode: key.limit5hResetMode,
           keyResetTime: key.dailyResetTime,

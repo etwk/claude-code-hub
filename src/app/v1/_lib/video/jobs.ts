@@ -10,6 +10,7 @@ import {
   type VideoActor,
   VideoError,
   type VideoJob,
+  type VideoMetadata,
   type VideoQuote,
   type VideoUpdate,
 } from "./types";
@@ -65,51 +66,81 @@ async function lockBudget(tx: Transaction, providerId: number, userId: number) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext('video:user'), ${userId})`);
 }
 
+type RequestedSpec = Required<Pick<VideoMetadata, "seconds" | "size">>;
+
+// Includes reservations where POST succeeded upstream but we never received its ID.
+// Check the effective dimensions of the outgoing request before releasing its last bytes.
+async function leaseExisting(
+  tx: Transaction,
+  actor: VideoActor,
+  id: string,
+  requested: RequestedSpec,
+  submissionToken: string
+) {
+  const [existing] = await tx
+    .select({
+      row: videoJobs,
+      available,
+      // The provider may have released the idempotency key before our next poll.
+      expiring: sql<boolean>`${videoJobs.expiresAt} <= ${leaseEnd} OR
+        ${videoJobs.lastObservedAt} <= now() - interval '23 hours'`,
+    })
+    .from(videoJobs)
+    .where(eq(videoJobs.id, id))
+    .for("update");
+  if (!existing) return null;
+  const { row } = existing;
+  const raw = requested.seconds;
+  const duration = typeof raw === "string" && /^\+?\d+$/.test(raw.trim()) ? Number(raw) : raw;
+  if (
+    row.userId !== actor.user.id ||
+    row.keyId !== actor.key.id ||
+    row.providerId !== actor.provider.id ||
+    row.model !== actor.model ||
+    row.deletedAt ||
+    row.deleteRequested ||
+    existing.expiring
+  ) {
+    conflict();
+  }
+  if (row.seconds !== duration || row.size !== requested.size.trim().toLowerCase()) {
+    throw new VideoError(
+      409,
+      `Retry with the original seconds=${row.seconds} and size=${row.size} explicitly, or use a new Idempotency-Key.`,
+      "idempotency_conflict"
+    );
+  }
+  if (!existing.available) busy();
+  await tx
+    .update(videoJobs)
+    .set({ submissionToken, submissionUntil: leaseEnd, retried: true })
+    .where(eq(videoJobs.id, id));
+  return toJob(row, submissionToken);
+}
+
 export async function reserveJob(
   actor: VideoActor,
   id: string,
-  quote: VideoQuote
+  admission: VideoQuote | (RequestedSpec & { quote: () => Promise<VideoQuote> })
 ): Promise<VideoJob> {
   const userId = actor.user.id;
   const keyId = actor.key.id;
   const providerId = actor.provider.id;
-  const timezone = await resolveSystemTimezone();
   const submissionToken = randomUUID();
+  if ("quote" in admission) {
+    const replay = await db.transaction((tx) =>
+      leaseExisting(tx, actor, id, admission, submissionToken)
+    );
+    if (replay) return replay;
+  }
+  // No transaction spans the rules or price fetch. A concurrent submit can win
+  // during that fetch, so re-check under the normal admission locks before insert.
+  const quote = "quote" in admission ? await admission.quote() : admission;
+  const timezone = await resolveSystemTimezone();
   return db.transaction(async (tx) => {
     await lockBudget(tx, providerId, userId);
-    const [existing] = await tx
-      .select({
-        row: videoJobs,
-        available,
-        // The provider may have released the idempotency key before our next poll.
-        expiring: sql<boolean>`${videoJobs.expiresAt} <= ${leaseEnd} OR
-          ${videoJobs.lastObservedAt} <= now() - interval '23 hours'`,
-      })
-      .from(videoJobs)
-      .where(eq(videoJobs.id, id))
-      .for("update");
-    if (existing) {
-      const { row } = existing;
-      if (
-        row.userId !== userId ||
-        row.keyId !== keyId ||
-        row.providerId !== providerId ||
-        row.model !== actor.model ||
-        row.seconds !== quote.seconds ||
-        row.size !== quote.size ||
-        row.deletedAt ||
-        row.deleteRequested ||
-        existing.expiring
-      ) {
-        conflict();
-      }
-      if (!existing.available) busy();
-      await tx
-        .update(videoJobs)
-        .set({ submissionToken, submissionUntil: leaseEnd, retried: true })
-        .where(eq(videoJobs.id, id));
-      return toJob(row, submissionToken);
-    }
+    const replay = await leaseExisting(tx, actor, id, quote, submissionToken);
+    if (replay) return replay;
 
     const [held] = await tx
       .select({ count: count() })

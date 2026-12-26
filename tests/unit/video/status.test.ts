@@ -46,7 +46,7 @@ test("lists expose only the local identity, never provider metadata or download 
   }
 });
 
-test("authorized retrieval shows actual dimensions after a default change without changing the quote", () => {
+test("authorized retrieval exposes only the admitted spec and allowed download links", () => {
   const download = "https://example.invalid/video.mp4?expires=60";
   const data = {
     id: "internal",
@@ -59,8 +59,8 @@ test("authorized retrieval shows actual dimensions after a default change withou
   const result = publicVideo(job, data);
   expect(result).toMatchObject({
     id: "video_public",
-    seconds: "6",
-    size: "768x768",
+    seconds: "5",
+    size: "1344x768",
     url: download,
   });
   expect(result).not.toHaveProperty("thumbnail_url");
