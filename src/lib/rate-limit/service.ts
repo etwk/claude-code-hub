@@ -219,8 +219,12 @@ export class RateLimitService {
     if (resetMode === "rolling") {
       return null;
     }
-    const state = await RateLimitService.getFixed5hWindowState(type, id);
-    return state.resetAt;
+    const redis = RateLimitService.redis;
+    if (redis?.status !== "ready") return null;
+    // Video settlements persist this shared deadline. Reconstructing it from
+    // a rounded TTL can move the lower ledger bound past the opening charge.
+    const expiry = await redis.pexpiretime(RateLimitService.get5hCostKey(type, id, "fixed"));
+    return expiry > 0 ? new Date(expiry) : null;
   }
 
   /** A shared budget check can be the first Redis operation after a video

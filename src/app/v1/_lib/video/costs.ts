@@ -156,7 +156,7 @@ async function fixedWindowEnd(
   if (row.expiry) return { end: new Date(row.expiry), videoUsd: String(row.videos) };
   try {
     const cached = await RateLimitService.get5hWindowResetAt(id, scope, "fixed");
-    return cached && cached.getTime() >= cutoff ? { end: cached, videoUsd: null } : null;
+    return cached && cached.getTime() > cutoff ? { end: cached, videoUsd: null } : null;
   } catch {
     // Redis is optional. Committed video charges have durable anchors above.
     logger.warn("[Video] Fixed window cache unavailable", { scope, id });
@@ -194,12 +194,8 @@ async function budgetHit(
       if (period === "5h" && mode === "fixed") {
         const now = new Date();
         const anchor = await fixedWindowEnd(tx, scope, owner.id, now, reset);
-        // Only a Redis-only anchor has a rounded TTL. A durable video window
-        // starts exactly at its first charge, not in the previous window.
-        const roundingMs = anchor?.videoUsd === null ? 1000 : 0;
-        const firstCharge = anchor
-          ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS - roundingMs)
-          : now;
+        // Redis and SQL both supply absolute millisecond deadlines.
+        const firstCharge = anchor ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS) : now;
         if (costUsd === null && anchor?.videoUsd != null) {
           await RateLimitService.restoreFixed5hCost(scope, owner.id, {
             usageUsd: anchor.videoUsd,

@@ -14,14 +14,18 @@ import type * as Jobs from "@/app/v1/_lib/video/jobs";
 import type { VideoActor, VideoQuote, VideoUpdate } from "@/app/v1/_lib/video/types";
 
 // Keep the shared test hooks away from configured services, even when this file is skipped.
-const { trackCost, settleLeaseBudgets } = vi.hoisted(() => {
+const { trackCost, settleLeaseBudgets, get5hWindowResetAt } = vi.hoisted(() => {
   vi.stubEnv("DSN", "");
   vi.stubEnv("DATABASE_URL", "");
   vi.stubEnv("REDIS_URL", "");
-  return { trackCost: vi.fn(), settleLeaseBudgets: vi.fn() };
+  return {
+    trackCost: vi.fn(),
+    settleLeaseBudgets: vi.fn(),
+    get5hWindowResetAt: vi.fn<() => Promise<Date | null>>().mockResolvedValue(null),
+  };
 });
 vi.mock("@/lib/rate-limit", () => ({
-  RateLimitService: { trackCost, settleLeaseBudgets, get5hWindowResetAt: async () => null },
+  RateLimitService: { trackCost, settleLeaseBudgets, get5hWindowResetAt },
 }));
 vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: async () => "UTC" }));
 
@@ -359,6 +363,31 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       });
       await sql`UPDATE video_jobs SET key_5h_until = now() - interval '1 minute'`;
       expect(await jobs.reserveJob(actor, "new-window", quote)).toMatchObject({ id: "new-window" });
+    } finally {
+      await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling' WHERE id = 1`;
+    }
+  });
+
+  test("inherits the ordinary fixed expiry and counts its opening charge after losing Redis", async () => {
+    await sql`UPDATE keys SET limit_5h_reset_mode = 'fixed' WHERE id = 1`;
+    try {
+      const job = await bind("inherits");
+      const opening = new Date(Date.now() - 200);
+      const expiry = new Date(opening.getTime() + 5 * 60 * 60 * 1000);
+      await sql`INSERT INTO message_request (user_id, provider_id, key, endpoint, cost_usd, created_at)
+        VALUES (1, 1, 'first', '/v1/chat/completions', 2, ${opening.toISOString()})`;
+      get5hWindowResetAt.mockResolvedValueOnce(expiry);
+      await jobs.updateJob(job, { ...completed, id: "inherits" });
+      const [row] = await sql`SELECT key_5h_until FROM video_jobs WHERE id = 'inherits'`;
+      expect(new Date(row.key_5h_until)).toEqual(expiry);
+      const actor: VideoActor = {
+        ...owner,
+        key: { ...owner.key, limit5hResetMode: "fixed", limit5hUsd: 6 },
+      };
+      // 2 ordinary + 2.5 video + 2.5 proposed would exceed 6, but fits 7.
+      await expect(jobs.reserveJob(actor, "excess", quote)).rejects.toMatchObject({ status: 429 });
+      actor.key.limit5hUsd = 7;
+      expect(await jobs.reserveJob(actor, "fits", quote)).toMatchObject({ id: "fits" });
     } finally {
       await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling' WHERE id = 1`;
     }

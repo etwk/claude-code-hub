@@ -211,6 +211,13 @@ it.skipIf(!hasRedis)(
         expect(await redis.pexpiretime(`${scope}:${id}:cost_5h_fixed`)).toBe(expiresAtMs);
       }
       const key = "key:2:cost_5h_fixed";
+      const ordinaryExpiry = Date.now() + 5 * 60 * 60 * 1000 - 200;
+      await redis.set("key:6:cost_5h_fixed", "1.25", "PXAT", ordinaryExpiry);
+      expect(await RedisRateLimits.get5hWindowResetAt(6, "key", "fixed")).toEqual(
+        new Date(ordinaryExpiry)
+      );
+      await redis.del("key:6:cost_5h_fixed");
+      expect(await RedisRateLimits.get5hWindowResetAt(6, "key", "fixed")).toBeNull();
       // A legacy counter contains ordinary spend. Adding a video and a delayed
       // ordinary increment, in either order, must count each exactly once.
       for (const videoFirst of [true, false]) {
@@ -435,7 +442,7 @@ describe("video reservation budgets", () => {
     await expect(sharedVideoLimit(actor)).resolves.toBeNull();
   });
 
-  it("excludes a charge just before the exact video window, retaining TTL rounding only for Redis", async () => {
+  it("excludes a charge just before the exact window but includes it when it opened the Redis window", async () => {
     actor.key.limit5hResetMode = "fixed";
     actor.key.limit5hUsd = 6;
     db.exec(`
@@ -449,6 +456,10 @@ describe("video reservation budgets", () => {
     db.exec("UPDATE video_jobs SET key_5h_until = NULL");
     vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
       new Date("2026-03-19T16:00:00Z")
+    );
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
+      new Date("2026-03-19T15:59:59.600Z")
     );
     await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 11 });
   });
