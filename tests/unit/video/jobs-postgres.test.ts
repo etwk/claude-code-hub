@@ -212,6 +212,35 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     expect(await jobs.findJob(owner, "same")).toMatchObject({ upstreamId: queued.id });
   });
 
+  test("keeps the first admission if another caller wins while pricing a new key", async () => {
+    const replay = await jobs.reserveJob(owner, "concurrent-defaults", {
+      quote: async () => {
+        const winner = await jobs.reserveJob(owner, "concurrent-defaults", quote);
+        await jobs.releaseSubmission(winner);
+        return { ...quote, size: "480x640", seconds: 7, costUsd: "9" };
+      },
+    });
+    expect(replay).toMatchObject({
+      size: quote.size,
+      seconds: quote.seconds,
+      costUsd: quote.costUsd,
+    });
+    await jobs.releaseSubmission(replay);
+    const unavailable = vi.fn(async () => {
+      throw new Error("Pricing unavailable");
+    });
+    const matched = await jobs.reserveJob(owner, replay.id, {
+      seconds: "+005",
+      size: "640X480",
+      quote: unavailable,
+    });
+    await jobs.releaseSubmission(matched);
+    await expect(
+      jobs.reserveJob(otherKey, replay.id, { quote: unavailable })
+    ).rejects.toMatchObject({ status: 409 });
+    expect(unavailable).not.toHaveBeenCalled();
+  });
+
   test("expires a crashed POST lease without letting a stale request bind or release its successor", async () => {
     const stale = await jobs.reserveJob(owner, "crash", quote);
     await sql`UPDATE video_jobs SET submission_until = now() - interval '1 second'`;
@@ -312,6 +341,15 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       ]);
       await expect(jobs.reserveJob(actor, "same-window", quote)).rejects.toMatchObject({
         status: 429,
+      });
+      const [first] = await sql`SELECT key_5h_until FROM video_jobs WHERE id = 'fixed'`;
+      const raisedLimit = { ...actor, key: { ...actor.key, limit5hUsd: 5 } };
+      const second = await bind("second", raisedLimit);
+      await jobs.updateJob(second, { ...completed, id: "second" });
+      expect(trackCost).toHaveBeenCalledTimes(2);
+      expect(trackCost.mock.calls[1][4].fixed5h.key).toMatchObject({
+        expiresAtMs: new Date(first.key_5h_until).getTime(),
+        usageUsd: expect.stringMatching(/^5(?:\.0+)?$/),
       });
       await sql`UPDATE video_jobs SET key_5h_until = now() - interval '1 minute'`;
       expect(await jobs.reserveJob(actor, "new-window", quote)).toMatchObject({ id: "new-window" });
@@ -532,6 +570,8 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     const deletions: string[] = [];
     let status = "queued";
     let refuseDelete = false;
+    let changedDefaults = false;
+    let loseFirstResponse = true;
     let acceptCancellation = false;
     let cancelled = false;
     const cancelRequests: number[] = [];
@@ -548,9 +588,9 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
               id: owner.model,
               object: "model",
               video: {
-                seconds: { min: 1, default: quote.seconds },
-                default_size: quote.size,
-                tiers: [{ name: quote.tier, sizes: [quote.size], max_seconds: 10 }],
+                seconds: { min: 1, default: changedDefaults ? 7 : quote.seconds },
+                default_size: changedDefaults ? "480x640" : quote.size,
+                tiers: [{ name: quote.tier, sizes: [quote.size, "480x640"], max_seconds: 10 }],
               },
             })
           );
@@ -581,6 +621,12 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         const submit = req.method === "POST" && req.url === "/v1/videos";
         const key = String(req.headers["idempotency-key"]);
         if (submit) received.push(key);
+        if (submit && loseFirstResponse) {
+          loseFirstResponse = false;
+          res.statusCode = 502;
+          res.end(JSON.stringify({ error: { code: "lost_response" } }));
+          return;
+        }
         const cancel = req.method === "POST" && req.url === "/v1/videos/cancellable/cancel";
         if (req.method === "POST" && req.url === "/v1/videos/upstream/cancel") {
           cancelRequests.push(bodyBytes);
@@ -646,14 +692,40 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         "content-type": "application/json",
         "idempotency-key": "example",
       };
+      expect((await app.request("/v1/videos", { method: "POST", body, headers })).status).toBe(502);
+      const [id] = received;
+      expect(id).toMatch(/^video_[0-9a-f]{32}$/);
+      expect(await jobs.findJob(owner, id)).toBeNull();
+      // Rotate the rules cache key to make the new defaults immediately visible.
+      changedDefaults = true;
+      provider.updatedAt = new Date(1);
+      const model = await app.request(`/v1/models/${owner.model}`);
+      expect(await model.json()).toMatchObject({
+        video: { seconds: { default: 7 }, default_size: "480x640" },
+      });
+      for (const change of [{ seconds: 7 }, { size: "480x640" }]) {
+        const different = JSON.stringify({ model: owner.model, prompt: "test", ...change });
+        const mismatch = await app.request("/v1/videos", {
+          method: "POST",
+          body: different,
+          headers: { ...headers, "content-length": String(Buffer.byteLength(different)) },
+        });
+        expect(mismatch.status).toBe(409);
+        expect(await mismatch.json()).toMatchObject({ error: { code: "idempotency_conflict" } });
+      }
       for (let i = 0; i < 2; i++) {
         const response = await app.request("/v1/videos", { method: "POST", body, headers });
         expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({ status: "queued", id: received[0] });
+        expect(await response.json()).toMatchObject({
+          status: "queued",
+          id,
+          size: quote.size,
+          seconds: String(quote.seconds),
+        });
       }
-      const [id] = received;
-      expect(id).toMatch(/^video_[0-9a-f]{32}$/);
-      expect(received).toEqual([id, id]);
+      expect(received).toEqual([id, id, id]);
+      changedDefaults = false;
+      provider.updatedAt = new Date(2);
       actor = otherUser;
       expect((await app.request(`/v1/videos/${id}`)).status).toBe(404);
       expect((await app.request(`/v1/videos/${id}/content`)).status).toBe(404);

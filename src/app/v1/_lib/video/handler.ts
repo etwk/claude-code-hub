@@ -59,10 +59,20 @@ async function submit(actor: VideoActor, request: Request) {
       async (metadata) => {
         if (metadata.model !== actor.model) throw new VideoError(400, "Unsupported video model.");
         await checkVideoPrompt(actor, metadata.prompt);
-        const spec = resolveVideoSpec(await videoRules(actor, signal), metadata);
-        const quote = await quoteVideo(actor, spec.seconds, spec.size, spec.tier);
+        const quote = async () => {
+          const spec = resolveVideoSpec(await videoRules(actor, signal), metadata);
+          const price = await quoteVideo(actor, spec.seconds, spec.size, spec.tier);
+          signal.throwIfAborted();
+          return price;
+        };
         signal.throwIfAborted();
-        reservation = reserveJob(actor, id, quote);
+        reservation = reserveJob(
+          actor,
+          id,
+          request.headers.has("idempotency-key")
+            ? { seconds: metadata.seconds, size: metadata.size, quote }
+            : await quote()
+        );
         await reservation;
         signal.throwIfAborted();
       },

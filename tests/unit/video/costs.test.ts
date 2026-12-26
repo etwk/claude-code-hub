@@ -1,17 +1,26 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { access } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
+import Redis from "ioredis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProxyRateLimitGuard } from "@/app/v1/_lib/proxy/rate-limit-guard";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { checkVideoQuota, quoteVideo, sharedVideoLimit } from "@/app/v1/_lib/video/costs";
 import type { VideoActor, VideoQuote } from "@/app/v1/_lib/video/types";
 import { RateLimitService } from "@/lib/rate-limit";
+import { RateLimitService as RedisRateLimits } from "@/lib/rate-limit/service";
 import { collectModelPriceFieldEntries } from "@/lib/utils/model-price-fields";
 import { findLatestPriceByModel } from "@/repository/model-price";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
 import type { ModelPrice, ModelPriceData } from "@/types/model-price";
 
+const redisClient = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/redis", () => ({ getRedisClient: redisClient }));
 const reader = vi.hoisted(() => ({ execute: vi.fn() }));
 vi.mock("@/drizzle/db", () => ({ db: reader }));
 vi.mock("@/lib/session-manager", () => ({ SessionManager: {} }));
@@ -21,6 +30,7 @@ vi.mock("@/repository/provider-groups", () => ({ getGroupCostMultiplier: vi.fn()
 vi.mock("@/lib/rate-limit", () => ({
   RateLimitService: {
     get5hWindowResetAt: vi.fn(),
+    restoreFixed5hCost: vi.fn(),
     checkTotalCostLimit: vi.fn(async () => ({ allowed: true })),
     checkCostLimitsWithLease: vi.fn(async () => ({ allowed: true })),
     checkAndTrackKeyUserSession: vi.fn(async () => ({ allowed: true })),
@@ -28,7 +38,7 @@ vi.mock("@/lib/rate-limit", () => ({
     settleLeaseBudgets: vi.fn(),
   },
 }));
-vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn() } }));
+vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
 
 const now = new Date("2026-03-19T12:00:00Z");
 const resets = { dailyResetTime: "00:00", dailyResetMode: "fixed", limit5hResetMode: "rolling" };
@@ -120,6 +130,89 @@ describe("video price per generated second", () => {
     }
   );
 });
+
+// Use only the local test image, a private socket and no network or persistent data.
+const dockerHost = ["--host", "unix:///var/run/docker.sock"];
+const redisImage = "redis:7-alpine";
+const hasRedis =
+  process.platform === "linux" &&
+  spawnSync("docker", [...dockerHost, "image", "inspect", redisImage], {
+    stdio: "ignore",
+    timeout: 3000,
+  }).status === 0;
+
+it.skipIf(!hasRedis)(
+  "restores the original fixed expiry and cumulative spend, ignoring late callbacks",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "video-fixed-"));
+    const docker = (...args: string[]) =>
+      execFileSync("docker", [...dockerHost, ...args], { timeout: 10000, encoding: "utf8" }).trim();
+    let container: string | undefined;
+    let redis: Redis | undefined;
+    try {
+      container = docker(
+        "run",
+        "--pull=never",
+        "--rm",
+        "-d",
+        "--network=none",
+        "--user",
+        `${process.getuid?.()}:${process.getgid?.()}`,
+        "-v",
+        `${dir}:/socket`,
+        redisImage,
+        "redis-server",
+        "--port",
+        "0",
+        "--unixsocket",
+        "/socket/test.sock",
+        "--save",
+        "",
+        "--appendonly",
+        "no"
+      );
+      const path = join(dir, "test.sock");
+      await vi.waitFor(() => access(path), { timeout: 5000 });
+      redis = new Redis({ path, retryStrategy: () => null });
+      await redis.ping();
+      redisClient.mockReturnValue(redis);
+      const expiresAtMs = Date.now() + 60_000;
+      const settle = (usageUsd: string, expiry = expiresAtMs) => {
+        const snapshot = { expiresAtMs: expiry, usageUsd };
+        return RedisRateLimits.trackCost(2, 5, "video", 1, {
+          userId: 3,
+          key5hResetMode: "fixed",
+          user5hResetMode: "fixed",
+          provider5hResetMode: "fixed",
+          fixed5h: { key: snapshot, user: snapshot, provider: snapshot },
+        });
+      };
+      // The first charge never reached Redis. The second snapshot includes both.
+      await settle("3.5");
+      await settle("2.5");
+      await settle("100", Date.now() - 1);
+      for (const key of [
+        "key:2:cost_5h_fixed",
+        "user:3:cost_5h_fixed",
+        "provider:5:cost_5h_fixed",
+      ]) {
+        expect(await redis.get(key)).toBe("3.5");
+        expect(await redis.pexpiretime(key)).toBe(expiresAtMs);
+      }
+      await redis.del("key:2:cost_5h_fixed");
+      await RedisRateLimits.restoreFixed5hCost("key", 2, { expiresAtMs, usageUsd: "3.5" });
+      await RedisRateLimits.trackCost(2, 5, "ordinary", 1, { key5hResetMode: "fixed" });
+      expect(await redis.get("key:2:cost_5h_fixed")).toBe("4.5");
+      expect(await redis.pexpiretime("key:2:cost_5h_fixed")).toBe(expiresAtMs);
+    } finally {
+      redisClient.mockReset();
+      redis?.disconnect();
+      if (container) docker("rm", "-f", container);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  20_000
+);
 
 // Run the actual Drizzle aggregate and billing predicates against an isolated
 // relational fixture; no service, credentials, or persistent database required.
@@ -227,6 +320,10 @@ describe("video reservation budgets", () => {
     );
     await expect(admit()).rejects.toMatchObject({ status: 429 });
     await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 5 });
+    expect(RateLimitService.restoreFixed5hCost).toHaveBeenCalledWith("key", 2, {
+      expiresAtMs: Date.parse("2026-03-19T16:00:00Z"),
+      usageUsd: 2, // SQLite supplies numbers; only settled spend, never the three held dollars.
+    });
     vi.setSystemTime(new Date("2026-03-19T16:00:00Z"));
     await expect(sharedVideoLimit(actor)).resolves.toBeNull();
   });
