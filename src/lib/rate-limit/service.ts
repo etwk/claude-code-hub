@@ -91,7 +91,7 @@ import {
   sumUserTotalCost,
 } from "@/repository/statistics";
 import { clipStartByResetAt, resolveUser5hCostResetAt } from "./cost-reset-utils";
-import { fixed5hResetFenceKey, type LeaseWindowType } from "./lease";
+import { fixed5hResetFenceKey, type LeaseWindowType, sharedFixed5hExpiry } from "./lease";
 import {
   type DecrementLeaseBudgetResult,
   LeaseService,
@@ -152,6 +152,14 @@ export class RateLimitService {
   `;
 
   private static readonly TRACK_FIXED_COST_WINDOW_LUA = `
+    -- An ordinary request can finish after its window expired or was reset.
+    -- Fence increments as well as creation, even when a new counter exists.
+    if ARGV[3] then
+      local clock = redis.call('TIME')
+      local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+      local reset = tonumber(redis.call('GET', KEYS[2]) or '0')
+      if tonumber(ARGV[3]) <= math.max(now, reset) then return 0 end
+    end
     local existing = redis.call("GET", KEYS[1])
     if existing then
       local ordinary, video = string.match(existing, '^([^|]+)|(.+)$')
@@ -164,7 +172,11 @@ export class RateLimitService {
       return updated
     end
 
-    redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+    if ARGV[3] then
+      redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[3])
+    else
+      redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+    end
     return tonumber(ARGV[1])
   `;
 
@@ -272,7 +284,8 @@ export class RateLimitService {
     key: string,
     cost: number,
     ttlSeconds: number,
-    snapshot?: Fixed5hSnapshot
+    snapshot?: Fixed5hSnapshot,
+    ordinaryExpiry?: number
   ): void {
     if (snapshot) {
       pipeline.eval(
@@ -282,6 +295,18 @@ export class RateLimitService {
         fixed5hResetFenceKey(key),
         snapshot.usageUsd,
         snapshot.expiresAtMs
+      );
+      return;
+    }
+    if (ordinaryExpiry !== undefined) {
+      pipeline.eval(
+        RateLimitService.TRACK_FIXED_COST_WINDOW_LUA,
+        2,
+        key,
+        fixed5hResetFenceKey(key),
+        cost.toString(),
+        ttlSeconds,
+        ordinaryExpiry
       );
       return;
     }
@@ -1158,6 +1183,10 @@ export class RateLimitService {
       const userDailyMode = options?.userResetMode ?? "fixed";
       const now = options?.createdAtMs ?? Date.now();
       const requestId = options?.requestId != null ? String(options.requestId) : "";
+      const sharedExpiry =
+        !options?.fixed5h && (key5hMode === "fixed" || user5hMode === "fixed")
+          ? sharedFixed5hExpiry(now)
+          : undefined;
       const window5h = 5 * 60 * 60 * 1000; // 5 hours in ms
       const window24h = 24 * 60 * 60 * 1000; // 24 hours in ms
 
@@ -1205,7 +1234,8 @@ export class RateLimitService {
           RateLimitService.get5hCostKey("key", keyId, "fixed"),
           cost,
           5 * 3600,
-          options?.fixed5h?.key
+          options?.fixed5h?.key,
+          sharedExpiry
         );
       }
 
@@ -1246,7 +1276,8 @@ export class RateLimitService {
             RateLimitService.get5hCostKey("user", options.userId, "fixed"),
             cost,
             5 * 3600,
-            options?.fixed5h?.user
+            options?.fixed5h?.user,
+            sharedExpiry
           );
         }
       }

@@ -31,6 +31,7 @@ import {
   type LeaseEntityTypeType,
   type LeaseWindowType,
   serializeLease,
+  sharedFixed5hExpiry,
 } from "./lease";
 import type { DailyResetMode } from "./time-utils";
 
@@ -75,6 +76,7 @@ export interface LeaseSettlementEntity {
 export interface SettleLeaseBudgetsParams {
   requestId: string | number;
   cost: number;
+  createdAtMs?: number;
   fixed5h?: Partial<Record<"key" | "user", { expiresAtMs: number }>>;
   entities: {
     key: LeaseSettlementEntity;
@@ -470,9 +472,11 @@ export class LeaseService {
     local skipped = nil
     if ARGV[3] then
       skipped = {}
+      local clock = redis.call('TIME')
+      local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
       for i = #ARGV, 4, -2 do
         local fence = tonumber(redis.call('GET', KEYS[lastLease]) or '0')
-        if tonumber(ARGV[i-1]) <= fence then skipped[tonumber(ARGV[i])] = true end
+        if tonumber(ARGV[i-1]) <= math.max(now, fence) then skipped[tonumber(ARGV[i])] = true end
         lastLease = lastLease - 1
       end
     end
@@ -634,16 +638,17 @@ export class LeaseService {
       const args = targets.map((target) =>
         buildLeaseKey(target.entityType, target.entityId, target.window, target.resetMode)
       );
-      const { fixed5h } = params;
-      const fences: string[] | undefined = fixed5h ? [] : undefined;
-      if (fixed5h && fences) {
-        targets.forEach(({ entityType, entityId, window }, index) => {
-          if (window !== "5h" || entityType === "provider") return;
-          const snapshot = fixed5h[entityType];
-          if (!snapshot) return;
+      const { fixed5h, createdAtMs } = params;
+      const ordinaryExpiry = createdAtMs == null ? undefined : sharedFixed5hExpiry(createdAtMs);
+      const fences: string[] | undefined = fixed5h || ordinaryExpiry !== undefined ? [] : undefined;
+      if (fences) {
+        targets.forEach(({ entityType, entityId, window, resetMode }, index) => {
+          if (window !== "5h" || resetMode !== "fixed" || entityType === "provider") return;
+          const expiry = fixed5h?.[entityType]?.expiresAtMs ?? ordinaryExpiry;
+          if (expiry == null) return;
           args.push(fixed5hResetFenceKey(`${entityType}:${entityId}:cost_5h_fixed`));
           // Lua KEYS is one-indexed and starts with the deduplication marker.
-          fences.push(snapshot.expiresAtMs.toString(), String(index + 2));
+          fences.push(expiry.toString(), String(index + 2));
         });
       }
       const keyCount = 1 + args.length;

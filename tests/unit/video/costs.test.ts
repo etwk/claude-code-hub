@@ -212,8 +212,14 @@ it.skipIf(!hasRedis)(
         expect(await redis.pexpiretime(`${scope}:${id}:cost_5h_fixed`)).toBe(expiresAtMs);
       }
       const key = "key:2:cost_5h_fixed";
-      const ordinaryExpiry = Date.now() + 5 * 60 * 60 * 1000 - 200;
-      await redis.set("key:6:cost_5h_fixed", "1.25", "PXAT", ordinaryExpiry);
+      vi.stubEnv("VIDEO_PROVIDER_ID", "5");
+      vi.stubEnv("VIDEO_MODEL_ID", "video-example");
+      const createdAtMs = Date.now() - 200;
+      const ordinaryExpiry = createdAtMs + 5 * 60 * 60 * 1000;
+      await RedisRateLimits.trackCost(6, 5, "ordinary", 1.25, {
+        createdAtMs,
+        key5hResetMode: "fixed",
+      });
       expect(await RedisRateLimits.getFixed5hOrdinaryCost(6, "key")).toEqual({
         end: new Date(ordinaryExpiry),
         ordinaryUsd: "1.25",
@@ -291,8 +297,6 @@ it.skipIf(!hasRedis)(
       expect(JSON.parse((await redis.get(userLease)) ?? "{}").remainingBudget).toBe(10);
       expect(JSON.parse((await redis.get(keyLease)) ?? "{}").remainingBudget).toBe(9);
 
-      vi.stubEnv("VIDEO_PROVIDER_ID", "5");
-      vi.stubEnv("VIDEO_MODEL_ID", "video-example");
       const reset = { resetId: "full", userId: 3, keyIds: [2] };
       const cutoff = await prepareUserStatisticsResetFixed5h(reset);
       expect(cutoff).toBeTruthy();
@@ -305,7 +309,7 @@ it.skipIf(!hasRedis)(
 
       // Limits-only resets must fence even when a delayed callback would be
       // the first writer. A key reset must not affect its parent or siblings.
-      const limitsAt = new Date();
+      const limitsAt = new Date(Date.now() - 3000);
       const stale = { expiresAtMs, usageUsd: "9" };
       await clearSingleKeyCostCache({ keyId: 7, keyHash: "test", fixedResetAt: limitsAt });
       await RedisRateLimits.restoreFixed5hCost("key", 7, stale);
@@ -327,8 +331,50 @@ it.skipIf(!hasRedis)(
         await redis.mget("key:10:cost_5h_fixed", "key:8:cost_5h_fixed", "user:9:cost_5h_fixed")
       ).toEqual([null, null, null]);
       expect(await redis.get(key)).toBe("1.25");
+
+      const keys = ["key:8:cost_5h_fixed", "user:9:cost_5h_fixed"];
+      const leases = [
+        buildLeaseKey("key", 8, "5h", "fixed"),
+        buildLeaseKey("user", 9, "5h", "fixed"),
+      ];
+      for (const lease of leases) {
+        await redis.set(lease, JSON.stringify({ remainingBudget: 10 }), "EX", 60);
+      }
+      const charge = async (delta: number, cost: number) => {
+        const createdAtMs = limitsAt.getTime() + delta;
+        await RedisRateLimits.trackCost(8, 5, "ordinary", cost, {
+          userId: 9,
+          key5hResetMode: "fixed",
+          user5hResetMode: "fixed",
+          createdAtMs,
+        });
+        await RedisRateLimits.settleLeaseBudgets({
+          requestId: `ordinary-${delta}`,
+          cost,
+          createdAtMs,
+          entities: {
+            key: { id: 8, resetModes: { "5h": "fixed" } },
+            user: { id: 9, resetModes: { "5h": "fixed" } },
+            provider: { id: 5 },
+          },
+        });
+      };
+      await charge(-200, 8);
+      await charge(0, 7);
+      expect(await redis.mget(...keys)).toEqual([null, null]);
+      await charge(1, 1.25);
+      await charge(-1, 9);
+      await charge(200, 0.75);
+      expect(await redis.mget(...keys)).toEqual(["2", "2"]);
+      for (const key of keys) {
+        expect(await redis.pexpiretime(key)).toBe(limitsAt.getTime() + 1 + 5 * 60 * 60 * 1000);
+      }
+      for (const lease of leases) {
+        expect(JSON.parse((await redis.get(lease)) ?? "{}").remainingBudget).toBe(8);
+      }
     } finally {
       redisClient.mockReset();
+      vi.unstubAllEnvs();
       redis?.disconnect();
       if (container) docker("rm", "-f", container);
       rmSync(dir, { recursive: true, force: true });
