@@ -17,7 +17,9 @@ import { buildLeaseKey } from "@/lib/rate-limit/lease";
 import { LeaseService } from "@/lib/rate-limit/lease-service";
 import { RateLimitService as RedisRateLimits } from "@/lib/rate-limit/service";
 import {
+  clearSingleKeyCostCache,
   clearUser5hCostCache,
+  clearUserCostCache,
   prepareUserStatisticsResetFixed5h,
 } from "@/lib/redis/cost-cache-cleanup";
 import { collectModelPriceFieldEntries } from "@/lib/utils/model-price-fields";
@@ -39,6 +41,7 @@ vi.mock("@/repository/provider-groups", () => ({ getGroupCostMultiplier: vi.fn()
 vi.mock("@/lib/rate-limit", () => ({
   RateLimitService: {
     get5hWindowResetAt: vi.fn(),
+    getFixed5hOrdinaryCost: vi.fn(),
     restoreFixed5hCost: vi.fn(),
     checkTotalCostLimit: vi.fn(async () => ({ allowed: true })),
     checkCostLimitsWithLease: vi.fn(async () => ({ allowed: true })),
@@ -209,6 +212,23 @@ it.skipIf(!hasRedis)(
         expect(await redis.pexpiretime(`${scope}:${id}:cost_5h_fixed`)).toBe(expiresAtMs);
       }
       const key = "key:2:cost_5h_fixed";
+      vi.stubEnv("VIDEO_PROVIDER_ID", "5");
+      vi.stubEnv("VIDEO_MODEL_ID", "video-example");
+      const createdAtMs = Date.now() - 200;
+      const ordinaryExpiry = createdAtMs + 5 * 60 * 60 * 1000;
+      await RedisRateLimits.trackCost(6, 5, "ordinary", 1.25, {
+        createdAtMs,
+        key5hResetMode: "fixed",
+      });
+      expect(await RedisRateLimits.getFixed5hOrdinaryCost(6, "key")).toEqual({
+        end: new Date(ordinaryExpiry),
+        ordinaryUsd: "1.25",
+      });
+      expect(await RedisRateLimits.get5hWindowResetAt(6, "key", "fixed")).toEqual(
+        new Date(ordinaryExpiry)
+      );
+      await redis.del("key:6:cost_5h_fixed");
+      expect(await RedisRateLimits.get5hWindowResetAt(6, "key", "fixed")).toBeNull();
       // A legacy counter contains ordinary spend. Adding a video and a delayed
       // ordinary increment, in either order, must count each exactly once.
       for (const videoFirst of [true, false]) {
@@ -220,6 +240,10 @@ it.skipIf(!hasRedis)(
         await video();
         await settle("4.5");
         expect(await RedisRateLimits.getCurrentCost(2, "key", "5h", "00:00", "fixed")).toBe(6.75);
+        expect(await RedisRateLimits.getFixed5hOrdinaryCost(2, "key")).toEqual({
+          end: new Date(expiresAtMs),
+          ordinaryUsd: "2.25",
+        });
         expect(await redis.pexpiretime(key)).toBe(expiresAtMs);
         const lease = await LeaseService.refreshCostLeaseFromDb({
           entityId: 2,
@@ -273,8 +297,6 @@ it.skipIf(!hasRedis)(
       expect(JSON.parse((await redis.get(userLease)) ?? "{}").remainingBudget).toBe(10);
       expect(JSON.parse((await redis.get(keyLease)) ?? "{}").remainingBudget).toBe(9);
 
-      vi.stubEnv("VIDEO_PROVIDER_ID", "5");
-      vi.stubEnv("VIDEO_MODEL_ID", "video-example");
       const reset = { resetId: "full", userId: 3, keyIds: [2] };
       const cutoff = await prepareUserStatisticsResetFixed5h(reset);
       expect(cutoff).toBeTruthy();
@@ -284,8 +306,75 @@ it.skipIf(!hasRedis)(
       await redis.set(key, "1.25", "EX", 60);
       expect(await prepareUserStatisticsResetFixed5h(reset)).toBe(cutoff);
       expect(await redis.get(key)).toBe("1.25");
+
+      // Limits-only resets must fence even when a delayed callback would be
+      // the first writer. A key reset must not affect its parent or siblings.
+      const limitsAt = new Date(Date.now() - 3000);
+      const stale = { expiresAtMs, usageUsd: "9" };
+      await clearSingleKeyCostCache({ keyId: 7, keyHash: "test", fixedResetAt: limitsAt });
+      await RedisRateLimits.restoreFixed5hCost("key", 7, stale);
+      await RedisRateLimits.restoreFixed5hCost("key", 8, stale);
+      await RedisRateLimits.restoreFixed5hCost("user", 9, stale);
+      expect(
+        await redis.mget("key:7:cost_5h_fixed", "key:8:cost_5h_fixed", "user:9:cost_5h_fixed")
+      ).toEqual([null, "0|9", "0|9"]);
+      await clearUserCostCache({
+        userId: 9,
+        keyIds: [7, 8, 10],
+        keyHashes: [],
+        fixedResetAt: limitsAt,
+      });
+      await RedisRateLimits.restoreFixed5hCost("user", 9, stale);
+      await RedisRateLimits.restoreFixed5hCost("key", 8, stale);
+      await RedisRateLimits.restoreFixed5hCost("key", 10, stale);
+      expect(
+        await redis.mget("key:10:cost_5h_fixed", "key:8:cost_5h_fixed", "user:9:cost_5h_fixed")
+      ).toEqual([null, null, null]);
+      expect(await redis.get(key)).toBe("1.25");
+
+      const keys = ["key:8:cost_5h_fixed", "user:9:cost_5h_fixed"];
+      const leases = [
+        buildLeaseKey("key", 8, "5h", "fixed"),
+        buildLeaseKey("user", 9, "5h", "fixed"),
+      ];
+      for (const lease of leases) {
+        await redis.set(lease, JSON.stringify({ remainingBudget: 10 }), "EX", 60);
+      }
+      const charge = async (delta: number, cost: number) => {
+        const createdAtMs = limitsAt.getTime() + delta;
+        await RedisRateLimits.trackCost(8, 5, "ordinary", cost, {
+          userId: 9,
+          key5hResetMode: "fixed",
+          user5hResetMode: "fixed",
+          createdAtMs,
+        });
+        await RedisRateLimits.settleLeaseBudgets({
+          requestId: `ordinary-${delta}`,
+          cost,
+          createdAtMs,
+          entities: {
+            key: { id: 8, resetModes: { "5h": "fixed" } },
+            user: { id: 9, resetModes: { "5h": "fixed" } },
+            provider: { id: 5 },
+          },
+        });
+      };
+      await charge(-200, 8);
+      await charge(0, 7);
+      expect(await redis.mget(...keys)).toEqual([null, null]);
+      await charge(1, 1.25);
+      await charge(-1, 9);
+      await charge(200, 0.75);
+      expect(await redis.mget(...keys)).toEqual(["2", "2"]);
+      for (const key of keys) {
+        expect(await redis.pexpiretime(key)).toBe(limitsAt.getTime() + 1 + 5 * 60 * 60 * 1000);
+      }
+      for (const lease of leases) {
+        expect(JSON.parse((await redis.get(lease)) ?? "{}").remainingBudget).toBe(8);
+      }
     } finally {
       redisClient.mockReset();
+      vi.unstubAllEnvs();
       redis?.disconnect();
       if (container) docker("rm", "-f", container);
       rmSync(dir, { recursive: true, force: true });
@@ -312,7 +401,7 @@ describe("video reservation budgets", () => {
     vi.setSystemTime(now);
     db = new DatabaseSync(":memory:");
     reader.execute.mockImplementation(tx.execute);
-    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(null);
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue(null);
     db.function("regexp_replace", (value, pattern, replacement) =>
       String(value).replace(new RegExp(String(pattern)), String(replacement))
     );
@@ -408,6 +497,52 @@ describe("video reservation budgets", () => {
     await expect(sharedVideoLimit(actor)).resolves.toBeNull();
   });
 
+  it("excludes a charge just before the exact window but includes it when it opened the Redis window", async () => {
+    actor.key.limit5hResetMode = "fixed";
+    actor.key.limit5hUsd = 6;
+    db.exec(`
+      INSERT INTO usage_ledger VALUES ('first', 3, 5, 6, '2026-03-19T10:59:59.600Z', NULL, false, '/v1/messages');
+      UPDATE video_jobs SET key_5h_until = '2026-03-19T16:00:00.000Z', cost_usd = 2 WHERE status = 'completed';
+    `);
+    // The durable window holds 3 reserved + 2 settled; another 1 fits.
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    db.exec("UPDATE video_jobs SET key_5h_until = NULL");
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({
+      end: new Date("2026-03-19T16:00:00Z"),
+      ordinaryUsd: "0",
+    });
+    await expect(sharedVideoLimit(actor)).resolves.toBeNull();
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({
+      end: new Date("2026-03-19T15:59:59.600Z"),
+      ordinaryUsd: "6",
+    });
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 11 });
+  });
+
+  it("uses the larger ordinary subtotal and counts videos and outstanding holds once", async () => {
+    actor.key.limit5hResetMode = "fixed";
+    actor.key.limit5hUsd = 10;
+    const end = new Date("2026-03-19T16:00:00Z");
+    db.exec(`
+      UPDATE video_jobs SET key_5h_until = '${end.toISOString()}', cost_usd = 2 WHERE status = 'completed';
+      INSERT INTO usage_ledger VALUES ('first', 3, 5, 4, '2026-03-19T10:59:59.800Z', NULL, false, '/v1/messages');
+    `);
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({ end, ordinaryUsd: "4" });
+    // 4 ordinary + 2 video + 3 held = 9, so exactly one fits.
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    db.exec(
+      `UPDATE usage_ledger SET created_at='2026-03-19T11:00:00.001Z' WHERE created_at='2026-03-19T10:59:59.800Z'`
+    );
+    await expect(admit()).resolves.toBeUndefined();
+    db.exec(
+      `INSERT INTO usage_ledger VALUES ('first', 3, 5, 1, '2026-03-19T11:10:00.000Z', NULL, false, '/v1/messages')`
+    );
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 10 });
+  });
+
   it("a user-only fixed reset retires the old user anchor but not holds or other limits", async () => {
     actor.user.limit5hResetMode = "fixed";
     actor.user.limit5hUsd = 8;
@@ -475,9 +610,10 @@ describe("video reservation budgets", () => {
   it("respects a fixed five-hour window anchored after earlier spend", async () => {
     actor.key.limit5hUsd = 4;
     actor.key.limit5hResetMode = "fixed";
-    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
-      new Date("2026-03-19T16:30:00Z")
-    );
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({
+      end: new Date("2026-03-19T16:30:00Z"),
+      ordinaryUsd: "0",
+    });
     await expect(admit()).resolves.toBeUndefined();
     await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
     actor.key.limit5hResetMode = "rolling";

@@ -1,3 +1,4 @@
+import type { ChainableCommander } from "ioredis";
 import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
 import { logger } from "@/lib/logger";
 import { buildLeaseKey, fixed5hResetFenceKey } from "@/lib/rate-limit/lease";
@@ -12,6 +13,7 @@ export interface ClearUserCostCacheOptions {
   includeActiveSessions?: boolean;
   allowWhenRateLimitDisabled?: boolean;
   preserveFixed5hCostKeys?: boolean;
+  fixedResetAt?: Date;
 }
 
 export interface ClearUserCostCacheResult {
@@ -25,6 +27,7 @@ export interface ClearUserCostCacheResult {
 export interface ClearSingleKeyCostCacheOptions {
   keyId: number;
   keyHash: string;
+  fixedResetAt?: Date;
 }
 
 export interface ClearSingleProviderCostCacheOptions {
@@ -212,8 +215,9 @@ export async function clearUserCostCache(
     .filter((key) => !preserveFixed5hCostKeys || !key.endsWith(":cost_5h_fixed"));
   let activeSessionsDeleted = 0;
 
-  // Only create pipeline if there is work to do
-  if (allCostKeys.length === 0 && !includeActiveSessions) {
+  // A delayed callback can be the first Redis writer, even after an empty scan.
+  const resetAt = videoResetAt(options.fixedResetAt);
+  if (allCostKeys.length === 0 && !includeActiveSessions && !resetAt) {
     return {
       costKeysDeleted: 0,
       activeSessionsDeleted: 0,
@@ -234,9 +238,12 @@ export async function clearUserCostCache(
     activeSessionsDeleted = keyIds.length + 1;
   }
 
-  // Cost keys
+  if (resetAt) {
+    queueFixedReset(pipeline, "user", userId, resetAt);
+    for (const id of keyIds) queueFixedReset(pipeline, "key", id, resetAt);
+  }
   for (const key of allCostKeys) {
-    pipeline.del(key);
+    if (!resetAt || !isFixedWindowKey(key)) pipeline.del(key);
   }
 
   let results: Array<[Error | null, unknown]> | null = null;
@@ -282,6 +289,33 @@ const RESET_FIXED_VIDEO_WINDOW_LUA = `
   return redis.call('DEL', KEYS[1], KEYS[2])
 `;
 
+function videoResetAt(resetAt?: Date) {
+  return resetAt && videoProviderId() && videoModelId() ? resetAt : undefined;
+}
+
+// A fenced counter and lease must never be deleted separately after the Lua
+// reset, which could remove a fresh charge or undo a newer reset's protection.
+function isFixedWindowKey(key: string) {
+  return key.endsWith(":cost_5h_fixed") || (key.startsWith("lease:") && key.endsWith(":5h:fixed"));
+}
+
+function queueFixedReset(
+  pipeline: ChainableCommander,
+  scope: "key" | "user",
+  id: number,
+  resetAt: Date
+) {
+  const costKey = `${scope}:${id}:cost_5h_fixed`;
+  pipeline.eval(
+    RESET_FIXED_VIDEO_WINDOW_LUA,
+    3,
+    costKey,
+    buildLeaseKey(scope, id, "5h", "fixed"),
+    fixed5hResetFenceKey(costKey),
+    resetAt.getTime() + FIXED_WINDOW_MS
+  );
+}
+
 export async function clearUser5hCostCache(
   options: ClearUser5hCostCacheOptions
 ): Promise<ClearUser5hCostCacheResult | null> {
@@ -293,22 +327,12 @@ export async function clearUser5hCostCache(
   }
 
   const startTime = Date.now();
-  const costKey = `user:${userId}:cost_5h_${resetMode}`;
-  const leaseKey = buildLeaseKey("user", userId, "5h", resetMode);
   const pipeline = redis.pipeline();
-
   if (resetMode === "fixed" && options.fixedResetAt) {
-    pipeline.eval(
-      RESET_FIXED_VIDEO_WINDOW_LUA,
-      3,
-      costKey,
-      leaseKey,
-      fixed5hResetFenceKey(costKey),
-      options.fixedResetAt.getTime() + FIXED_WINDOW_MS
-    );
+    queueFixedReset(pipeline, "user", userId, options.fixedResetAt);
   } else {
-    pipeline.del(costKey);
-    pipeline.del(leaseKey);
+    pipeline.del(`user:${userId}:cost_5h_${resetMode}`);
+    pipeline.del(buildLeaseKey("user", userId, "5h", resetMode));
   }
 
   try {
@@ -392,7 +416,8 @@ export async function clearSingleKeyCostCache(
   ]);
 
   const allCostKeys = scanResults.flat();
-  if (allCostKeys.length === 0) {
+  const resetAt = videoResetAt(options.fixedResetAt);
+  if (allCostKeys.length === 0 && !resetAt) {
     return {
       costKeysDeleted: 0,
       activeSessionsDeleted: 0,
@@ -401,8 +426,9 @@ export async function clearSingleKeyCostCache(
   }
 
   const pipeline = redis.pipeline();
+  if (resetAt) queueFixedReset(pipeline, "key", keyId, resetAt);
   for (const key of allCostKeys) {
-    pipeline.del(key);
+    if (!resetAt || !isFixedWindowKey(key)) pipeline.del(key);
   }
 
   let results: Array<[Error | null, unknown]> | null = null;

@@ -91,7 +91,7 @@ import {
   sumUserTotalCost,
 } from "@/repository/statistics";
 import { clipStartByResetAt, resolveUser5hCostResetAt } from "./cost-reset-utils";
-import { fixed5hResetFenceKey, type LeaseWindowType } from "./lease";
+import { fixed5hResetFenceKey, type LeaseWindowType, sharedFixed5hExpiry } from "./lease";
 import {
   type DecrementLeaseBudgetResult,
   LeaseService,
@@ -152,6 +152,14 @@ export class RateLimitService {
   `;
 
   private static readonly TRACK_FIXED_COST_WINDOW_LUA = `
+    -- An ordinary request can finish after its window expired or was reset.
+    -- Fence increments as well as creation, even when a new counter exists.
+    if ARGV[3] then
+      local clock = redis.call('TIME')
+      local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
+      local reset = tonumber(redis.call('GET', KEYS[2]) or '0')
+      if tonumber(ARGV[3]) <= math.max(now, reset) then return 0 end
+    end
     local existing = redis.call("GET", KEYS[1])
     if existing then
       local ordinary, video = string.match(existing, '^([^|]+)|(.+)$')
@@ -164,7 +172,11 @@ export class RateLimitService {
       return updated
     end
 
-    redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+    if ARGV[3] then
+      redis.call('SET', KEYS[1], ARGV[1], 'PXAT', ARGV[3])
+    else
+      redis.call("SET", KEYS[1], ARGV[1], "EX", ARGV[2])
+    end
     return tonumber(ARGV[1])
   `;
 
@@ -211,6 +223,22 @@ export class RateLimitService {
     };
   }
 
+  /** Read spend and expiry together: a reset must not pair an old counter
+   * with a new deadline. SQL accounts for videos, so omit the video suffix. */
+  static async getFixed5hOrdinaryCost(id: number, type: "key" | "provider" | "user") {
+    const redis = RateLimitService.redis;
+    if (redis?.status !== "ready") return null;
+    const snapshot = (await redis.eval(
+      `local value = redis.call('GET', KEYS[1])
+       if not value then return nil end
+       return {redis.call('PEXPIRETIME', KEYS[1]), string.match(value, '^[^|]+')}`,
+      1,
+      RateLimitService.get5hCostKey(type, id, "fixed")
+    )) as [number, string] | null;
+    if (!snapshot || snapshot[0] <= 0) return null;
+    return { end: new Date(snapshot[0]), ordinaryUsd: snapshot[1] };
+  }
+
   static async get5hWindowResetAt(
     id: number,
     type: "key" | "provider" | "user",
@@ -219,8 +247,12 @@ export class RateLimitService {
     if (resetMode === "rolling") {
       return null;
     }
-    const state = await RateLimitService.getFixed5hWindowState(type, id);
-    return state.resetAt;
+    const redis = RateLimitService.redis;
+    if (redis?.status !== "ready") return null;
+    // Video settlements persist this shared deadline. Reconstructing it from
+    // a rounded TTL can move the lower ledger bound past the opening charge.
+    const expiry = await redis.pexpiretime(RateLimitService.get5hCostKey(type, id, "fixed"));
+    return expiry > 0 ? new Date(expiry) : null;
   }
 
   /** A shared budget check can be the first Redis operation after a video
@@ -252,7 +284,8 @@ export class RateLimitService {
     key: string,
     cost: number,
     ttlSeconds: number,
-    snapshot?: Fixed5hSnapshot
+    snapshot?: Fixed5hSnapshot,
+    ordinaryExpiry?: number
   ): void {
     if (snapshot) {
       pipeline.eval(
@@ -262,6 +295,18 @@ export class RateLimitService {
         fixed5hResetFenceKey(key),
         snapshot.usageUsd,
         snapshot.expiresAtMs
+      );
+      return;
+    }
+    if (ordinaryExpiry !== undefined) {
+      pipeline.eval(
+        RateLimitService.TRACK_FIXED_COST_WINDOW_LUA,
+        2,
+        key,
+        fixed5hResetFenceKey(key),
+        cost.toString(),
+        ttlSeconds,
+        ordinaryExpiry
       );
       return;
     }
@@ -1138,6 +1183,10 @@ export class RateLimitService {
       const userDailyMode = options?.userResetMode ?? "fixed";
       const now = options?.createdAtMs ?? Date.now();
       const requestId = options?.requestId != null ? String(options.requestId) : "";
+      const sharedExpiry =
+        !options?.fixed5h && (key5hMode === "fixed" || user5hMode === "fixed")
+          ? sharedFixed5hExpiry(now)
+          : undefined;
       const window5h = 5 * 60 * 60 * 1000; // 5 hours in ms
       const window24h = 24 * 60 * 60 * 1000; // 24 hours in ms
 
@@ -1185,7 +1234,8 @@ export class RateLimitService {
           RateLimitService.get5hCostKey("key", keyId, "fixed"),
           cost,
           5 * 3600,
-          options?.fixed5h?.key
+          options?.fixed5h?.key,
+          sharedExpiry
         );
       }
 
@@ -1226,7 +1276,8 @@ export class RateLimitService {
             RateLimitService.get5hCostKey("user", options.userId, "fixed"),
             cost,
             5 * 3600,
-            options?.fixed5h?.user
+            options?.fixed5h?.user,
+            sharedExpiry
           );
         }
       }

@@ -19,7 +19,8 @@ vi.mock("@/app/v1/_lib/video/jobs", () => ({
 }));
 vi.mock("@/app/v1/_lib/video/costs", () => ({}));
 vi.mock("@/app/v1/_lib/video/rules", () => ({}));
-vi.mock("@/app/v1/_lib/video/sync", () => ({}));
+const refreshVideo = vi.hoisted(() => vi.fn());
+vi.mock("@/app/v1/_lib/video/sync", () => ({ refreshVideo }));
 
 const ID = `video_${"1".repeat(32)}`;
 const MIME = { "content-type": "video/mp4" };
@@ -32,7 +33,11 @@ function content({
   variant = "video",
   range = "",
   signal,
+  path = `/v1/videos/${ID}/content?variant=${variant}`,
+  method = "GET",
 }: {
+  path?: string;
+  method?: string;
   user?: number;
   key?: number;
   keyLimit?: number;
@@ -48,7 +53,8 @@ function content({
     provider: { id: 1, limitConcurrentSessions: providerLimit },
     model: "demo",
   });
-  const raw = new Request(`https://example.test/v1/videos/${ID}/content?variant=${variant}`, {
+  const raw = new Request(`https://example.test${path}`, {
+    method,
     headers: range ? { range } : undefined,
     signal,
   });
@@ -95,6 +101,35 @@ describe("video content stream admission", () => {
     await checkReleased();
   });
 
+  it("counts pending status calls against key, user and provider limits across operations", async () => {
+    const path = `/v1/videos/${ID}`;
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<object>();
+    refreshVideo.mockImplementationOnce(() => {
+      started.resolve();
+      return finish.promise;
+    });
+    const active = content({ path });
+    await started.promise;
+    expect((await content({ path })).status).toBe(429);
+    expect((await content({ path: `${path}/cancel`, method: "POST" })).status).toBe(429);
+    expect((await content({ path, method: "DELETE" })).status).toBe(429);
+    expect((await content({ path: "/v1/videos", key: 2, userLimit: 1 })).status).toBe(429);
+    expect(
+      (await content({ path: "/v1/models/demo", key: 2, user: 2, providerLimit: 1 })).status
+    ).toBe(429);
+    expect((await content()).status).toBe(429);
+    expect(dispatch).not.toHaveBeenCalled();
+    finish.resolve({ id: ID, status: "queued" });
+    expect((await active).status).toBe(200);
+    await checkReleased();
+  });
+
+  it("releases status admission when refresh fails", async () => {
+    refreshVideo.mockRejectedValueOnce(new Error("unavailable"));
+    expect((await content({ path: `/v1/videos/${ID}` })).status).toBe(502);
+    await checkReleased();
+  });
   it("applies configured user and provider limits across identities", async () => {
     const active = await content({ keyLimit: 5, userLimit: 1 });
     expect((await content({ key: 2, keyLimit: 5, userLimit: 1 })).status).toBe(429);
