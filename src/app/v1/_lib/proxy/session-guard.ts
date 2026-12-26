@@ -13,6 +13,7 @@ import {
   fingerprintsDeepestFirst,
   fingerprintTip,
 } from "./affinity/fingerprint";
+import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "./endpoint-paths";
 import type { ProxySession } from "./session";
 
 const CLIENT_HEADER_SNAPSHOT_BLOCKLIST = [
@@ -113,7 +114,11 @@ export class ProxySessionGuard {
       const claudeMetadataCompletionEnabled =
         systemSettings.enableClaudeMetadataUserIdInjection ?? true;
       const requestMessage = session.request.message as Record<string, unknown>;
-      const isCodexRequest = Array.isArray(requestMessage.input);
+      // Embedding batches also use input arrays. Their providers can reject
+      // Responses-only fields such as prompt_cache_key, even on a second hop.
+      const isCodexRequest =
+        Array.isArray(requestMessage.input) &&
+        normalizeEndpointPath(session.requestUrl.pathname) !== V1_ENDPOINT_PATHS.EMBEDDINGS;
 
       if (
         !allowRawSessionContext &&
