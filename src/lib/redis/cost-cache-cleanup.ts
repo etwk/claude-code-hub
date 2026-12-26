@@ -1,3 +1,4 @@
+import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
 import { logger } from "@/lib/logger";
 import { buildLeaseKey, fixed5hResetFenceKey } from "@/lib/rate-limit/lease";
 import { getRedisClient } from "@/lib/redis";
@@ -45,14 +46,24 @@ export interface ClearUser5hCostCacheResult {
 }
 
 const STATISTICS_RESET_PREPARE_TTL_SECONDS = 7 * 24 * 60 * 60;
+const FIXED_WINDOW_MS = 5 * 60 * 60 * 1000;
 const PREPARE_FIXED_5H_RESET_LUA = `
 if redis.call('EXISTS', KEYS[1]) == 1 then
   return redis.call('GET', KEYS[1])
 end
 local now = redis.call('TIME')
 local cutoff_ms = (tonumber(now[1]) * 1000) + math.floor(tonumber(now[2]) / 1000)
-for index = 2, #KEYS do
-  redis.call('DEL', KEYS[index])
+local step = ARGV[2] and 3 or 2
+for index = 2, #KEYS, step do
+  if ARGV[2] then
+    local fence = KEYS[index + 2]
+    local expiry = cutoff_ms + tonumber(ARGV[2])
+    if tonumber(redis.call('GET', fence) or '0') < expiry then
+      redis.call('SET', fence, tostring(expiry))
+      redis.call('PEXPIREAT', fence, expiry)
+    end
+  end
+  redis.call('DEL', KEYS[index], KEYS[index + 1])
 end
 redis.call('SETEX', KEYS[1], ARGV[1], tostring(cutoff_ms))
 return tostring(cutoff_ms)`;
@@ -65,21 +76,22 @@ export async function prepareUserStatisticsResetFixed5h(input: {
   const redis = getRedisClient({ allowWhenRateLimitDisabled: true });
   if (redis?.status !== "ready") return null;
 
-  const keys = [
-    `cch:user-statistics-reset:fixed5h:${input.resetId}`,
-    `user:${input.userId}:cost_5h_fixed`,
-    buildLeaseKey("user", input.userId, "5h", "fixed"),
-    ...input.keyIds.flatMap((keyId) => [
-      `key:${keyId}:cost_5h_fixed`,
-      buildLeaseKey("key", keyId, "5h", "fixed"),
-    ]),
-  ];
+  const keys = [`cch:user-statistics-reset:fixed5h:${input.resetId}`];
+  const video = videoProviderId() && videoModelId();
+  const addOwner = (scope: "key" | "user", id: number) => {
+    const costKey = `${scope}:${id}:cost_5h_fixed`;
+    keys.push(costKey, buildLeaseKey(scope, id, "5h", "fixed"));
+    if (video) keys.push(fixed5hResetFenceKey(costKey));
+  };
+  addOwner("user", input.userId);
+  for (const keyId of input.keyIds) addOwner("key", keyId);
 
   const cutoffMilliseconds = await redis.eval(
     PREPARE_FIXED_5H_RESET_LUA,
     keys.length,
     ...keys,
-    STATISTICS_RESET_PREPARE_TTL_SECONDS
+    STATISTICS_RESET_PREPARE_TTL_SECONDS,
+    ...(video ? [FIXED_WINDOW_MS] : [])
   );
   if (
     (typeof cutoffMilliseconds !== "number" && typeof cutoffMilliseconds !== "string") ||
@@ -292,7 +304,7 @@ export async function clearUser5hCostCache(
       costKey,
       leaseKey,
       fixed5hResetFenceKey(costKey),
-      options.fixedResetAt.getTime() + 5 * 60 * 60 * 1000
+      options.fixedResetAt.getTime() + FIXED_WINDOW_MS
     );
   } else {
     pipeline.del(costKey);

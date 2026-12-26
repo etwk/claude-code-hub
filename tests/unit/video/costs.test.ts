@@ -16,7 +16,10 @@ import { RateLimitService } from "@/lib/rate-limit";
 import { buildLeaseKey } from "@/lib/rate-limit/lease";
 import { LeaseService } from "@/lib/rate-limit/lease-service";
 import { RateLimitService as RedisRateLimits } from "@/lib/rate-limit/service";
-import { clearUser5hCostCache } from "@/lib/redis/cost-cache-cleanup";
+import {
+  clearUser5hCostCache,
+  prepareUserStatisticsResetFixed5h,
+} from "@/lib/redis/cost-cache-cleanup";
 import { collectModelPriceFieldEntries } from "@/lib/utils/model-price-fields";
 import { findLatestPriceByModel } from "@/repository/model-price";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
@@ -254,7 +257,7 @@ it.skipIf(!hasRedis)(
       const delayed = {
         requestId: "pre-reset",
         cost: 1,
-        fixedUser5hUntilMs: expiresAtMs,
+        fixed5h: { key: { expiresAtMs }, user: { expiresAtMs } },
         entities: {
           key: { id: 2, resetModes: { "5h": "fixed" } },
           user: { id: 3, resetModes: { "5h": "fixed" } },
@@ -269,6 +272,18 @@ it.skipIf(!hasRedis)(
       });
       expect(JSON.parse((await redis.get(userLease)) ?? "{}").remainingBudget).toBe(10);
       expect(JSON.parse((await redis.get(keyLease)) ?? "{}").remainingBudget).toBe(9);
+
+      vi.stubEnv("VIDEO_PROVIDER_ID", "5");
+      vi.stubEnv("VIDEO_MODEL_ID", "video-example");
+      const reset = { resetId: "full", userId: 3, keyIds: [2] };
+      const cutoff = await prepareUserStatisticsResetFixed5h(reset);
+      expect(cutoff).toBeTruthy();
+      await settle("10");
+      expect(await redis.mget(key, userKey, keyLease, userLease)).toEqual([null, null, null, null]);
+      expect(await RedisRateLimits.getCurrentCost(5, "provider", "5h", "00:00", "fixed")).toBe(10);
+      await redis.set(key, "1.25", "EX", 60);
+      expect(await prepareUserStatisticsResetFixed5h(reset)).toBe(cutoff);
+      expect(await redis.get(key)).toBe("1.25");
     } finally {
       redisClient.mockReset();
       redis?.disconnect();

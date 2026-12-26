@@ -1,10 +1,12 @@
 import "server-only";
 
 import { and, eq, isNull, sql } from "drizzle-orm";
+import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
 import { db } from "@/drizzle/db";
 import { keys, users } from "@/drizzle/schema";
 import { clearUserCostCache } from "@/lib/redis/cost-cache-cleanup";
 import { invalidateCachedUser } from "@/lib/security/api-key-auth-cache";
+import { LEDGER_BILLING_CONDITION } from "@/repository/_shared/ledger-conditions";
 
 const RESET_BATCH_SIZE = 1000;
 
@@ -46,7 +48,7 @@ function firstRow(result: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
-async function deleteMessageRequestBatch(userId: number, cutoff: Date): Promise<number> {
+async function deleteMessageRequestBatch(userId: number, cutoff: string): Promise<number> {
   return db.transaction(async (tx) => {
     const result = await tx.execute(sql`
       WITH doomed AS (
@@ -66,7 +68,7 @@ async function deleteMessageRequestBatch(userId: number, cutoff: Date): Promise<
   });
 }
 
-async function deleteUsageLedgerBatch(userId: number, cutoff: Date): Promise<number> {
+async function deleteUsageLedgerBatch(userId: number, cutoff: string): Promise<number> {
   return db.transaction(async (tx) => {
     const result = await tx.execute(sql`
       WITH doomed AS (
@@ -89,7 +91,7 @@ async function deleteUsageLedgerBatch(userId: number, cutoff: Date): Promise<num
 async function hasRemainingRows(
   table: "message_request" | "usage_ledger",
   userId: number,
-  cutoff: Date
+  cutoff: string
 ): Promise<boolean> {
   const tableName =
     table === "message_request" ? sql.raw("message_request") : sql.raw("usage_ledger");
@@ -110,7 +112,7 @@ async function hasRemainingRows(
 async function drainTable(input: {
   table: "message_request" | "usage_ledger";
   userId: number;
-  cutoff: Date;
+  cutoff: string;
   onProgress?: (deleted: number) => Promise<void>;
 }): Promise<number> {
   let deleted = 0;
@@ -147,6 +149,38 @@ async function drainTable(input: {
   }
 }
 
+// A job's submission time and upstream completion time aren't its billing time.
+// A settlement during the queued reset can inherit a pre-reset expiry. Re-anchor
+// surviving jobs to the first billable charge (ordinary or video) in each
+// scope. Only the first five hours can overlap a pre-reset fixed window.
+function resetVideoWindows(userId: number, start: string, end: string) {
+  return sql`
+    WITH charges AS (
+      SELECT request_id,
+        min(created_at) OVER () AS first_user,
+        min(created_at) OVER (PARTITION BY key) AS first_key
+      FROM usage_ledger
+      WHERE user_id = ${userId} AND created_at > ${start} AND created_at <= ${end}
+        AND cost_usd > 0 AND ${LEDGER_BILLING_CONDITION}
+    ), affected AS (
+      SELECT j.id, c.first_user, c.first_key
+      FROM video_jobs j
+      LEFT JOIN charges c ON c.request_id = j.request_id
+      WHERE j.user_id = ${userId} AND j.status = 'completed'
+        AND (j.user_5h_until BETWEEN ${start} AND ${end}
+          OR j.key_5h_until BETWEEN ${start} AND ${end})
+    )
+    UPDATE video_jobs j SET
+      user_5h_until = CASE WHEN j.user_5h_until BETWEEN ${start} AND ${end}
+        THEN a.first_user + interval '5 hours'
+        ELSE j.user_5h_until END,
+      key_5h_until = CASE WHEN j.key_5h_until BETWEEN ${start} AND ${end}
+        THEN a.first_key + interval '5 hours'
+        ELSE j.key_5h_until END
+    FROM affected a WHERE j.id = a.id
+  `;
+}
+
 export async function executeUserStatisticsReset(
   input: {
     userId: number;
@@ -157,10 +191,12 @@ export async function executeUserStatisticsReset(
     deletedUsageLedger: number;
   }) => Promise<void>
 ): Promise<{ deletedMessageRequests: number; deletedUsageLedger: number }> {
-  const cutoff = new Date(input.requestedAt);
-  if (!Number.isFinite(cutoff.getTime())) {
+  const cutoffMs = Date.parse(input.requestedAt);
+  if (!Number.isFinite(cutoffMs)) {
     throw new UserStatisticsResetError("USER_STATISTICS_RESET_INVALID_CUTOFF");
   }
+  // Raw Drizzle SQL has no timestamp column encoder for postgres-js parameters.
+  const cutoff = new Date(cutoffMs).toISOString();
 
   let deletedMessageRequests = 0;
   let deletedUsageLedger = 0;
@@ -208,14 +244,28 @@ export async function executeUserStatisticsReset(
       .from(keys)
       .where(and(eq(keys.userId, input.userId), isNull(keys.deletedAt)));
 
-    await db
-      .update(users)
-      .set({
-        costResetAt: sql`CASE WHEN ${users.costResetAt} IS NULL OR ${users.costResetAt} <= ${cutoff} THEN NULL ELSE ${users.costResetAt} END`,
-        limit5hCostResetAt: sql`CASE WHEN ${users.limit5hCostResetAt} IS NULL OR ${users.limit5hCostResetAt} <= ${cutoff} THEN NULL ELSE ${users.limit5hCostResetAt} END`,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(users.id, input.userId), isNull(users.deletedAt)));
+    const resetMarkers = (connection: Pick<typeof db, "update">) =>
+      connection
+        .update(users)
+        .set({
+          costResetAt: sql`CASE WHEN ${users.costResetAt} IS NULL OR ${users.costResetAt} <= ${cutoff} THEN NULL ELSE ${users.costResetAt} END`,
+          limit5hCostResetAt: sql`CASE WHEN ${users.limit5hCostResetAt} IS NULL OR ${users.limit5hCostResetAt} <= ${cutoff} THEN NULL ELSE ${users.limit5hCostResetAt} END`,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(users.id, input.userId), isNull(users.deletedAt)));
+    if (videoProviderId() && videoModelId()) {
+      await db.transaction(async (tx) => {
+        // Serialize with the user lock taken by reservation and settlement.
+        await tx.execute(
+          sql`select pg_advisory_xact_lock(hashtext('video:user'), ${input.userId})`
+        );
+        const lastExpiry = new Date(cutoffMs + 5 * 60 * 60 * 1000).toISOString();
+        await tx.execute(resetVideoWindows(input.userId, cutoff, lastExpiry));
+        await resetMarkers(tx);
+      });
+    } else {
+      await resetMarkers(db);
+    }
     await invalidateCachedUser(input.userId);
 
     const cacheResult = await clearUserCostCache({
