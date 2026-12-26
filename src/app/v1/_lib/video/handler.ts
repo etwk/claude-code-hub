@@ -14,7 +14,7 @@ import {
   restoreDelete,
 } from "./jobs";
 import { resolveVideoSpec, videoRules } from "./rules";
-import { publicVideo, refreshVideo, syncVideo } from "./sync";
+import { isCancelledVideo, publicVideo, refreshVideo, syncVideo } from "./sync";
 import { type VideoActor, VideoError, type VideoJob } from "./types";
 import { createUpload } from "./upload";
 
@@ -185,12 +185,7 @@ async function cancelVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal
     signal,
   });
   const data = await readVideoJson(response);
-  if (
-    data.status !== "failed" ||
-    (data.error as { code?: unknown } | null)?.code !== "video_cancelled"
-  ) {
-    throw invalidVideoResponse();
-  }
+  if (!isCancelledVideo(data)) throw invalidVideoResponse();
   return json(await syncVideo(job, data));
 }
 

@@ -10,8 +10,20 @@ function timestamp(value: unknown): number | null {
   return value;
 }
 
+// Some providers have a distinct terminal state; a downstream hub reports
+// the same cancellation as a failed video with a specific machine code.
+export function isCancelledVideo(data: Record<string, unknown>) {
+  return (
+    data.status === "cancelled" ||
+    (data.status === "failed" &&
+      (data.error as { code?: unknown } | null)?.code === "video_cancelled")
+  );
+}
+
 function parseUpdate(job: VideoJob, data: Record<string, unknown>): VideoUpdate {
-  const { id, status, progress } = data;
+  const { id, progress } = data;
+  const cancelled = isCancelledVideo(data);
+  const status = cancelled ? "failed" : data.status;
   if (
     data.object !== "video" ||
     data.model !== job.model ||
@@ -37,8 +49,7 @@ function parseUpdate(job: VideoJob, data: Record<string, unknown>): VideoUpdate 
     id,
     status,
     progress,
-    cancelled:
-      status === "failed" && (data.error as { code?: unknown } | null)?.code === "video_cancelled",
+    cancelled,
     completedAt: timestamp(data.completed_at),
     expiresAt: timestamp(data.expires_at),
   };
