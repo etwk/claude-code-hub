@@ -82,6 +82,7 @@ interface BudgetWindow {
   period: TimePeriod | "total";
   limit: number;
   start: Date | null;
+  ordinaryUsd?: string;
 }
 
 interface BudgetHit {
@@ -102,10 +103,16 @@ async function checkBudget(
   costUsd: string | null
 ): Promise<BudgetHit | null> {
   let earliest = windows[0].start;
-  const sums = windows.map(({ start }, index) => {
+  const sums = windows.map(({ start, ordinaryUsd }, index) => {
     if (!start || (earliest && start < earliest)) earliest = start;
     const filter = start ? sql`FILTER (WHERE ${gte(usageLedger.createdAt, start)})` : sql``;
-    return sql`COALESCE(SUM(${usageLedger.costUsd}) ${filter}, 0) AS ${sql.identifier(`spent${index}`)}`;
+    const spent = sql`COALESCE(SUM(${usageLedger.costUsd}) ${filter}, 0) AS ${sql.identifier(`spent${index}`)}`;
+    if (!ordinaryUsd || !start) return spent;
+    // Keep settled videos and live holds in the same SQL snapshot even if a
+    // job completes after we read the Redis counter.
+    return sql`${spent}, COALESCE(SUM(${usageLedger.costUsd}) FILTER (
+      WHERE ${gte(usageLedger.createdAt, start)} AND ${usageLedger.endpoint} = '/v1/videos'
+    ), 0) AS fixed_videos`;
   });
   const active = inArray(videoJobs.status, ["queued", "in_progress"]);
   const ledgerFilter = and(
@@ -121,8 +128,15 @@ async function checkBudget(
     WHERE ${ledgerFilter}
   `);
   const held = new Decimal(row.held);
-  for (const [i, { period, limit }] of windows.entries()) {
-    const current = held.plus(row[`spent${i}`]);
+  for (const [i, { period, limit, ordinaryUsd }] of windows.entries()) {
+    let spent = new Decimal(row[`spent${i}`]);
+    if (ordinaryUsd) {
+      // An ordinary request can start before its Redis window opens. Use the
+      // larger ordinary subtotal, never the sum of two views of that charge.
+      const floor = new Decimal(ordinaryUsd).plus(row.fixed_videos);
+      if (floor.gt(spent)) spent = floor;
+    }
+    const current = held.plus(spent);
     // Ordinary requests need remaining headroom; a known quote may use it exactly.
     if (costUsd === null ? current.gte(limit) : current.plus(costUsd).gt(limit)) {
       return { period, current: current.toNumber(), limit };
@@ -141,8 +155,9 @@ async function fixedWindowEnd(
   scope: Scope,
   id: number,
   now: Date,
-  resetAt?: Date | null
-): Promise<{ end: Date; videoUsd: string | null } | null> {
+  resetAt: Date | null | undefined,
+  includeOrdinary = false
+): Promise<{ end: Date; videoUsd: string | null; ordinaryUsd?: string } | null> {
   const until = videoJobs[`${scope}5hUntil`];
   const cutoff = Math.max(now.getTime(), resetAt ? resetAt.getTime() + FIXED_WINDOW_MS : 0);
   // Ordinary ledger costs may still be awaiting their independent INCRBYFLOAT.
@@ -153,14 +168,19 @@ async function fixedWindowEnd(
     WHERE ${eq(videoJobs[`${scope}Id`], id)} AND ${videoJobs.status} = 'completed'
       AND ${until} > ${new Date(cutoff).toISOString()}
   `);
-  if (row.expiry) return { end: new Date(row.expiry), videoUsd: String(row.videos) };
+  const durable = row.expiry ? { end: new Date(row.expiry), videoUsd: String(row.videos) } : null;
+  if (durable && !includeOrdinary) return durable;
   try {
-    const cached = await RateLimitService.get5hWindowResetAt(id, scope, "fixed");
-    return cached && cached.getTime() > cutoff ? { end: cached, videoUsd: null } : null;
+    const cached = await RateLimitService.getFixed5hOrdinaryCost(id, scope);
+    if (!cached || cached.end.getTime() <= cutoff) return durable;
+    return {
+      end: durable?.end ?? cached.end,
+      videoUsd: durable?.videoUsd ?? null,
+      ordinaryUsd: cached.ordinaryUsd === "0" ? undefined : cached.ordinaryUsd,
+    };
   } catch {
-    // Redis is optional. Committed video charges have durable anchors above.
     logger.warn("[Video] Fixed window cache unavailable", { scope, id });
-    return null;
+    return durable;
   }
 }
 
@@ -193,7 +213,7 @@ async function budgetHit(
           : resetAt;
       if (period === "5h" && mode === "fixed") {
         const now = new Date();
-        const anchor = await fixedWindowEnd(tx, scope, owner.id, now, reset);
+        const anchor = await fixedWindowEnd(tx, scope, owner.id, now, reset, true);
         // Redis and SQL both supply absolute millisecond deadlines.
         const firstCharge = anchor ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS) : now;
         if (costUsd === null && anchor?.videoUsd != null) {
@@ -202,7 +222,12 @@ async function budgetHit(
             expiresAtMs: anchor.end.getTime(),
           });
         }
-        windows.push({ period, start: clipStartByResetAt(firstCharge, reset), limit });
+        windows.push({
+          period,
+          start: clipStartByResetAt(firstCharge, reset),
+          limit,
+          ordinaryUsd: anchor?.ordinaryUsd,
+        });
         continue;
       }
       const { startTime } = await getTimeRangeForPeriodWithMode(

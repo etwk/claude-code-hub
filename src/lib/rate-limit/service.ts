@@ -211,6 +211,22 @@ export class RateLimitService {
     };
   }
 
+  /** Read spend and expiry together: a reset must not pair an old counter
+   * with a new deadline. SQL accounts for videos, so omit the video suffix. */
+  static async getFixed5hOrdinaryCost(id: number, type: "key" | "provider" | "user") {
+    const redis = RateLimitService.redis;
+    if (redis?.status !== "ready") return null;
+    const snapshot = (await redis.eval(
+      `local value = redis.call('GET', KEYS[1])
+       if not value then return nil end
+       return {redis.call('PEXPIRETIME', KEYS[1]), string.match(value, '^[^|]+')}`,
+      1,
+      RateLimitService.get5hCostKey(type, id, "fixed")
+    )) as [number, string] | null;
+    if (!snapshot || snapshot[0] <= 0) return null;
+    return { end: new Date(snapshot[0]), ordinaryUsd: snapshot[1] };
+  }
+
   static async get5hWindowResetAt(
     id: number,
     type: "key" | "provider" | "user",

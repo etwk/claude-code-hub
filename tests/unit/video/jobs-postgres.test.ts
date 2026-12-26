@@ -14,18 +14,20 @@ import type * as Jobs from "@/app/v1/_lib/video/jobs";
 import type { VideoActor, VideoQuote, VideoUpdate } from "@/app/v1/_lib/video/types";
 
 // Keep the shared test hooks away from configured services, even when this file is skipped.
-const { trackCost, settleLeaseBudgets, get5hWindowResetAt } = vi.hoisted(() => {
+const { trackCost, settleLeaseBudgets, getFixed5hOrdinaryCost } = vi.hoisted(() => {
   vi.stubEnv("DSN", "");
   vi.stubEnv("DATABASE_URL", "");
   vi.stubEnv("REDIS_URL", "");
   return {
     trackCost: vi.fn(),
     settleLeaseBudgets: vi.fn(),
-    get5hWindowResetAt: vi.fn<() => Promise<Date | null>>().mockResolvedValue(null),
+    getFixed5hOrdinaryCost: vi
+      .fn<() => Promise<{ end: Date; ordinaryUsd: string } | null>>()
+      .mockResolvedValue(null),
   };
 });
 vi.mock("@/lib/rate-limit", () => ({
-  RateLimitService: { trackCost, settleLeaseBudgets, get5hWindowResetAt },
+  RateLimitService: { trackCost, settleLeaseBudgets, getFixed5hOrdinaryCost },
 }));
 vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: async () => "UTC" }));
 
@@ -376,7 +378,7 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       const expiry = new Date(opening.getTime() + 5 * 60 * 60 * 1000);
       await sql`INSERT INTO message_request (user_id, provider_id, key, endpoint, cost_usd, created_at)
         VALUES (1, 1, 'first', '/v1/chat/completions', 2, ${opening.toISOString()})`;
-      get5hWindowResetAt.mockResolvedValueOnce(expiry);
+      getFixed5hOrdinaryCost.mockResolvedValueOnce({ end: expiry, ordinaryUsd: "2" });
       await jobs.updateJob(job, { ...completed, id: "inherits" });
       const [row] = await sql`SELECT key_5h_until FROM video_jobs WHERE id = 'inherits'`;
       expect(new Date(row.key_5h_until)).toEqual(expiry);
@@ -389,6 +391,33 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       actor.key.limit5hUsd = 7;
       expect(await jobs.reserveJob(actor, "fits", quote)).toMatchObject({ id: "fits" });
     } finally {
+      await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling' WHERE id = 1`;
+    }
+  });
+
+  test("an ordinary charge predating its Redis window remains in budget before and after a video settles", async () => {
+    await sql`UPDATE keys SET limit_5h_reset_mode = 'fixed' WHERE id = 1`;
+    try {
+      const opening = Date.now();
+      const end = new Date(opening + 5 * 60 * 60 * 1000);
+      await sql`INSERT INTO message_request (user_id, provider_id, key, endpoint, cost_usd, created_at)
+        VALUES (1, 1, 'first', '/v1/chat/completions', 2, ${new Date(opening - 200).toISOString()})`;
+      getFixed5hOrdinaryCost.mockResolvedValue({ end, ordinaryUsd: "2" });
+      const actor: VideoActor = {
+        ...owner,
+        key: { ...owner.key, limit5hResetMode: "fixed", limit5hUsd: 4 },
+      };
+      await expect(jobs.reserveJob(actor, "too-much", quote)).rejects.toMatchObject({
+        status: 429,
+      });
+      actor.key.limit5hUsd = 4.5;
+      await jobs.updateJob(await bind("fits", actor), { ...completed, id: "fits" });
+      actor.key.limit5hUsd = 6;
+      await expect(jobs.reserveJob(actor, "excess", quote)).rejects.toMatchObject({ status: 429 });
+      actor.key.limit5hUsd = 7;
+      expect(await jobs.reserveJob(actor, "exact", quote)).toMatchObject({ id: "exact" });
+    } finally {
+      getFixed5hOrdinaryCost.mockResolvedValue(null);
       await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling' WHERE id = 1`;
     }
   });

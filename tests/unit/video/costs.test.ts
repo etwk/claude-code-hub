@@ -41,6 +41,7 @@ vi.mock("@/repository/provider-groups", () => ({ getGroupCostMultiplier: vi.fn()
 vi.mock("@/lib/rate-limit", () => ({
   RateLimitService: {
     get5hWindowResetAt: vi.fn(),
+    getFixed5hOrdinaryCost: vi.fn(),
     restoreFixed5hCost: vi.fn(),
     checkTotalCostLimit: vi.fn(async () => ({ allowed: true })),
     checkCostLimitsWithLease: vi.fn(async () => ({ allowed: true })),
@@ -213,6 +214,10 @@ it.skipIf(!hasRedis)(
       const key = "key:2:cost_5h_fixed";
       const ordinaryExpiry = Date.now() + 5 * 60 * 60 * 1000 - 200;
       await redis.set("key:6:cost_5h_fixed", "1.25", "PXAT", ordinaryExpiry);
+      expect(await RedisRateLimits.getFixed5hOrdinaryCost(6, "key")).toEqual({
+        end: new Date(ordinaryExpiry),
+        ordinaryUsd: "1.25",
+      });
       expect(await RedisRateLimits.get5hWindowResetAt(6, "key", "fixed")).toEqual(
         new Date(ordinaryExpiry)
       );
@@ -229,6 +234,10 @@ it.skipIf(!hasRedis)(
         await video();
         await settle("4.5");
         expect(await RedisRateLimits.getCurrentCost(2, "key", "5h", "00:00", "fixed")).toBe(6.75);
+        expect(await RedisRateLimits.getFixed5hOrdinaryCost(2, "key")).toEqual({
+          end: new Date(expiresAtMs),
+          ordinaryUsd: "2.25",
+        });
         expect(await redis.pexpiretime(key)).toBe(expiresAtMs);
         const lease = await LeaseService.refreshCostLeaseFromDb({
           entityId: 2,
@@ -346,7 +355,7 @@ describe("video reservation budgets", () => {
     vi.setSystemTime(now);
     db = new DatabaseSync(":memory:");
     reader.execute.mockImplementation(tx.execute);
-    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(null);
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue(null);
     db.function("regexp_replace", (value, pattern, replacement) =>
       String(value).replace(new RegExp(String(pattern)), String(replacement))
     );
@@ -454,14 +463,38 @@ describe("video reservation budgets", () => {
     await expect(admit()).resolves.toBeUndefined();
     await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
     db.exec("UPDATE video_jobs SET key_5h_until = NULL");
-    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
-      new Date("2026-03-19T16:00:00Z")
-    );
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({
+      end: new Date("2026-03-19T16:00:00Z"),
+      ordinaryUsd: "0",
+    });
     await expect(sharedVideoLimit(actor)).resolves.toBeNull();
-    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
-      new Date("2026-03-19T15:59:59.600Z")
-    );
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({
+      end: new Date("2026-03-19T15:59:59.600Z"),
+      ordinaryUsd: "6",
+    });
     await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 11 });
+  });
+
+  it("uses the larger ordinary subtotal and counts videos and outstanding holds once", async () => {
+    actor.key.limit5hResetMode = "fixed";
+    actor.key.limit5hUsd = 10;
+    const end = new Date("2026-03-19T16:00:00Z");
+    db.exec(`
+      UPDATE video_jobs SET key_5h_until = '${end.toISOString()}', cost_usd = 2 WHERE status = 'completed';
+      INSERT INTO usage_ledger VALUES ('first', 3, 5, 4, '2026-03-19T10:59:59.800Z', NULL, false, '/v1/messages');
+    `);
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({ end, ordinaryUsd: "4" });
+    // 4 ordinary + 2 video + 3 held = 9, so exactly one fits.
+    await expect(admit()).resolves.toBeUndefined();
+    await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
+    db.exec(
+      `UPDATE usage_ledger SET created_at='2026-03-19T11:00:00.001Z' WHERE created_at='2026-03-19T10:59:59.800Z'`
+    );
+    await expect(admit()).resolves.toBeUndefined();
+    db.exec(
+      `INSERT INTO usage_ledger VALUES ('first', 3, 5, 1, '2026-03-19T11:10:00.000Z', NULL, false, '/v1/messages')`
+    );
+    await expect(sharedVideoLimit(actor)).resolves.toMatchObject({ period: "5h", current: 10 });
   });
 
   it("a user-only fixed reset retires the old user anchor but not holds or other limits", async () => {
@@ -531,9 +564,10 @@ describe("video reservation budgets", () => {
   it("respects a fixed five-hour window anchored after earlier spend", async () => {
     actor.key.limit5hUsd = 4;
     actor.key.limit5hResetMode = "fixed";
-    vi.mocked(RateLimitService.get5hWindowResetAt).mockResolvedValue(
-      new Date("2026-03-19T16:30:00Z")
-    );
+    vi.mocked(RateLimitService.getFixed5hOrdinaryCost).mockResolvedValue({
+      end: new Date("2026-03-19T16:30:00Z"),
+      ordinaryUsd: "0",
+    });
     await expect(admit()).resolves.toBeUndefined();
     await expect(admit("1.01")).rejects.toMatchObject({ status: 429 });
     actor.key.limit5hResetMode = "rolling";
