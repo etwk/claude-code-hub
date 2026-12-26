@@ -75,6 +75,18 @@ test("preserves a provider 409 instead of looking for another provider", async (
   });
 });
 
+test("returns a gateway-owned English error without reflecting provider input", async () => {
+  const response = Response.json(
+    { error: { code: "invalid_prompt", message: "无效输入 data:image/png;base64,private" } },
+    { status: 400 }
+  );
+  await expect(readVideoJson(response)).rejects.toMatchObject({
+    status: 400,
+    code: "invalid_prompt",
+    message: "Video provider request failed.",
+  });
+});
+
 test.each(["retry", "offline"])("does not replay a POST on %s", async (path) => {
   const offset = received.length;
   await expect(fetchVideo(provider, `/v1/videos/${path}`, { method: "POST" })).rejects.toThrow();

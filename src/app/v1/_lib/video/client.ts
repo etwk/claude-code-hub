@@ -98,18 +98,14 @@ export async function readVideoJson(response: Response): Promise<Record<string, 
   if (!data || typeof data !== "object" || Array.isArray(data)) throw invalidVideoResponse();
   const record = data as Record<string, unknown>;
   if (!response.ok) {
-    const error = record.error as { message?: unknown; code?: unknown } | null;
-    // Never echo provider auth failures, arbitrary server diagnostics or a large reflected input.
+    const error = record.error as { code?: unknown } | null;
+    // Provider messages can contain submitted media, credentials or non-English diagnostics.
     const code =
       typeof error?.code === "string" && /^[a-z0-9_]{1,64}$/.test(error.code)
         ? error.code
         : undefined;
     const status = [401, 403].includes(response.status) ? 502 : response.status;
-    const message =
-      status < 500 && typeof error?.message === "string" && error.message.length <= 512
-        ? error.message
-        : "Video provider request failed.";
-    throw new VideoError(status, message, code);
+    throw new VideoError(status, "Video provider request failed.", code);
   }
   return record;
 }

@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { Hono } from "hono";
 import { afterAll, beforeAll, expect, test } from "vitest";
 import { fetchVideo, readVideoJson } from "@/app/v1/_lib/video/client";
 import type { VideoMetadata } from "@/app/v1/_lib/video/types";
@@ -126,13 +127,19 @@ async function sendMaximum(multipart: boolean) {
     duplex: "half",
     headers,
   };
-  const body = await createUpload(
-    new Request("http://localhost/v1/videos", init),
-    async (metadata) => {
+  const inner = new Hono().post("/v1/videos", async (c) => {
+    const body = await createUpload(c.req.raw, async (metadata) => {
+      expect(metadata).toEqual(committed);
+    });
+    return fetchVideo(provider, "/v1/videos", { method: "POST", headers, body });
+  });
+  const outer = new Hono().post("/v1/videos", async (c) => {
+    const body = await createUpload(c.req.raw, async (metadata) => {
       committed = metadata;
-    }
-  );
-  const response = await fetchVideo(provider, "/v1/videos", { method: "POST", headers, body });
+    });
+    return inner.request(c.req.url, { ...init, body });
+  });
+  const response = await outer.request("http://localhost/v1/videos", init);
   expect(await readVideoJson(response)).toEqual({
     length: maxBytes,
     hash: expected.digest("hex"),
