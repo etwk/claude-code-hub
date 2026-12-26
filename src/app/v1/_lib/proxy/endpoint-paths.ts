@@ -7,6 +7,7 @@ export const V1_ENDPOINT_PATHS = {
   RESPONSES_COMPACT: "/v1/responses/compact",
   CHAT_COMPLETIONS: "/v1/chat/completions",
   EMBEDDINGS: "/v1/embeddings",
+  OCR: "/v1/ocr",
   RERANK: "/v1/rerank",
   SYSTEMONE: "/v1/systemone",
   MODELS: "/v1/models",
@@ -19,6 +20,7 @@ export const STANDARD_ENDPOINT_PATHS = [
   V1_ENDPOINT_PATHS.RESPONSES_COMPACT,
   V1_ENDPOINT_PATHS.CHAT_COMPLETIONS,
   V1_ENDPOINT_PATHS.EMBEDDINGS,
+  V1_ENDPOINT_PATHS.OCR,
   V1_ENDPOINT_PATHS.RERANK,
   V1_ENDPOINT_PATHS.SYSTEMONE,
   V1_ENDPOINT_PATHS.MODELS,
@@ -61,6 +63,10 @@ export function isCountTokensEndpointPath(pathname: string): boolean {
 
 export function isResponseCompactEndpointPath(pathname: string): boolean {
   return normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.RESPONSES_COMPACT;
+}
+
+export function isOcrEndpointPath(pathname: string): boolean {
+  return normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.OCR;
 }
 
 export function isSystemOneEndpointPath(pathname: string): boolean {

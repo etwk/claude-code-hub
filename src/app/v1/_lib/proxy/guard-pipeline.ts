@@ -177,6 +177,8 @@ export class GuardPipelineBuilder {
     rawCrossProviderFallbackEnabled = policy.allowRawCrossProviderFallback
   ): GuardPipeline {
     switch (policy.guardPreset) {
+      case "native":
+        return GuardPipelineBuilder.build(NATIVE_PIPELINE);
       case "raw_passthrough":
         return GuardPipelineBuilder.build(
           rawCrossProviderFallbackEnabled ? RAW_SAFE_SESSION_PIPELINE : RAW_PASSTHROUGH_PIPELINE
@@ -211,6 +213,19 @@ export const CHAT_PIPELINE: GuardConfig = {
     "warmup",
     "requestFilter",
     "replayAttach",
+    "rateLimit",
+    "provider",
+    "messageContext",
+  ],
+};
+
+const NATIVE_PIPELINE: GuardConfig = {
+  steps: [
+    "auth",
+    "client",
+    "model",
+    "version",
+    "session",
     "rateLimit",
     "provider",
     "messageContext",

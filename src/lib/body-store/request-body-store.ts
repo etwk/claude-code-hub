@@ -30,7 +30,8 @@ export function retainRequestMemory(owner: object, lease: MemoryLease): void {
 /** 入站流只有一个消费者；大正文可重读落盘，解压逐块校验输出上限。 */
 export async function loadRequestBody(
   request: Request,
-  decode = true
+  decode = true,
+  maxBodyBytes?: number
 ): Promise<{
   buffer: ArrayBuffer;
   originalByteLength: number;
@@ -44,6 +45,10 @@ export async function loadRequestBody(
   const remaining = () => Math.max(0, 20000 - (performance.now() - started));
   const encodings = decode ? parseContentEncoding(request.headers.get("content-encoding")) : [];
   const compressed = encodings.length === 1 && supported.has(encodings[0]);
+  const wireLimit = compressed
+    ? Math.min(MAX_COMPRESSED_REQUEST_BYTES, maxBodyBytes ?? Infinity)
+    : (maxBodyBytes ?? Infinity);
+  const decodedLimit = Math.min(MAX_DECOMPRESSED_REQUEST_BYTES, maxBodyBytes ?? Infinity);
   // Reserve both decoder phases atomically so compressed requests cannot each
   // retain raw scratch while waiting for another request's decoder scratch.
   const rawLease = await governor.acquire(
@@ -85,9 +90,9 @@ export async function loadRequestBody(
               `Too many content-encoding layers (${encodings.length}); at most ${MAX_CONTENT_ENCODING_LAYERS} are allowed.`,
               400
             );
-          if (compressed && originalByteLength > MAX_COMPRESSED_REQUEST_BYTES)
+          if (originalByteLength > wireLimit)
             throw new ProxyError(
-              `Compressed request body exceeds the maximum allowed size (${MAX_COMPRESSED_REQUEST_BYTES} bytes).`,
+              `${compressed ? "Compressed request" : "Request"} body exceeds the maximum allowed size (${wireLimit} bytes).`,
               413
             );
           await raw.append(value);
@@ -130,9 +135,9 @@ export async function loadRequestBody(
           for await (const chunk of decoder) {
             if (request.signal.aborted) throw request.signal.reason;
             size += chunk.byteLength;
-            if (size > MAX_DECOMPRESSED_REQUEST_BYTES)
+            if (size > decodedLimit)
               throw new ProxyError(
-                `Request body exceeds the maximum decompressed size (${MAX_DECOMPRESSED_REQUEST_BYTES} bytes).`,
+                `Request body exceeds the maximum decompressed size (${decodedLimit} bytes).`,
                 413
               );
             await decoded.append(chunk);

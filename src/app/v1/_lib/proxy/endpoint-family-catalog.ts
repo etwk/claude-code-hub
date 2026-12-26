@@ -1,4 +1,4 @@
-import { normalizeEndpointPath } from "./endpoint-paths";
+import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "./endpoint-paths";
 
 export type EndpointClientFormat = "response" | "openai" | "claude" | "gemini" | "gemini-cli";
 
@@ -289,6 +289,15 @@ const KNOWN_ENDPOINT_FAMILIES: readonly EndpointFamily[] = Object.freeze([
     modelRequired: true,
     rawPassthrough: false,
     match: (pathname) => pathname === "/v1/embeddings",
+  },
+  {
+    id: "openai-ocr",
+    surface: "openai",
+    // Native page usage is not a token-usage requirement.
+    accountingTier: "optional_usage",
+    modelRequired: true,
+    rawPassthrough: false,
+    match: (pathname) => pathname === V1_ENDPOINT_PATHS.OCR,
   },
   {
     id: "openai-rerank",

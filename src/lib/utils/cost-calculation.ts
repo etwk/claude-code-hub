@@ -5,6 +5,8 @@ import { COST_SCALE, Decimal, toDecimal } from "./currency";
 const OPENAI_LONG_CONTEXT_TOKEN_THRESHOLD = 272000;
 
 type UsageMetrics = {
+  ocr_pages?: number;
+  audio_seconds?: number;
   input_tokens?: number;
   output_tokens?: number;
   cache_creation_input_tokens?: number;
@@ -109,6 +111,29 @@ function multiplyCost(quantity: number | undefined, unitCost: number | undefined
   }
 
   return qtyDecimal.mul(costDecimal);
+}
+
+/** A valid measurement with a configured rate (including zero) replaces legacy billing. */
+function calculateMeasuredInputCost(
+  usage: UsageMetrics,
+  priceData: ModelPriceData
+): Decimal | null {
+  const { ocr_pages: pages, audio_seconds: seconds } = usage;
+  const { input_cost_per_page: pageRate, input_cost_per_audio_second: audioRate } = priceData;
+  const pageCost =
+    isFiniteNonNegativeNumber(pages) &&
+    pages > 0 &&
+    Number.isSafeInteger(pages) &&
+    isFiniteNonNegativeNumber(pageRate)
+      ? new Decimal(pages).mul(pageRate)
+      : null;
+
+  if (isFiniteNonNegativeNumber(seconds) && seconds > 0 && isFiniteNonNegativeNumber(audioRate)) {
+    const audioCost = new Decimal(seconds).mul(audioRate);
+    return pageCost?.add(audioCost) ?? audioCost;
+  }
+
+  return pageCost;
 }
 
 function resolveLongContextThreshold(priceData: ModelPriceData): number {
@@ -354,7 +379,7 @@ export function matchLongContextPricing(
 
 export interface CostBreakdown {
   input: number;
-  /** Input-token subtotal only; excludes request fees and input-image charges. */
+  /** Input-token subtotal only; excludes request fees, image charges and measured input charges. */
   input_token_cost: number;
   output: number;
   /** Aggregate of 5m + 1h cache creation cost (kept for Langfuse back-compat). */
@@ -377,6 +402,21 @@ export function calculateRequestCostBreakdown(
   context1mAppliedOrOptions: boolean | RequestCostBreakdownOptions = false,
   priorityServiceTierApplied: boolean = false
 ): CostBreakdown {
+  const measuredCost = calculateMeasuredInputCost(usage, priceData);
+  if (measuredCost !== null) {
+    const total = measuredCost.toDecimalPlaces(COST_SCALE).toNumber();
+    return {
+      input: total,
+      input_token_cost: 0,
+      output: 0,
+      cache_creation: 0,
+      cache_creation_5m: 0,
+      cache_creation_1h: 0,
+      cache_read: 0,
+      total,
+    };
+  }
+
   const options = normalizeRequestCostBreakdownOptions(
     context1mAppliedOrOptions,
     priorityServiceTierApplied
@@ -637,7 +677,7 @@ export function calculateRequestCostBreakdown(
 
 /**
  * 计算单次请求的费用
- * @param usage - token使用量
+ * @param usage - token 或实测单位用量
  * @param priceData - 模型价格数据
  * @param multiplier - 成本倍率（默认 1.0，表示官方价格）
  * @param context1mApplied - 是否应用了1M上下文窗口（保留兼容；不再单独触发本地硬编码加价）
@@ -655,6 +695,16 @@ export function calculateRequestCost(
     context1mApplied,
     priorityServiceTierApplied
   );
+  const total =
+    calculateMeasuredInputCost(usage, priceData) ?? calculateLegacyCost(usage, priceData, options);
+  return total.mul(options.multiplier).mul(options.groupMultiplier).toDecimalPlaces(COST_SCALE);
+}
+
+function calculateLegacyCost(
+  usage: UsageMetrics,
+  priceData: ModelPriceData,
+  options: Required<RequestCostCalculationOptions>
+): Decimal {
   const segments: Decimal[] = [];
 
   const baseInputCostPerToken = priceData.input_cost_per_token;
@@ -873,10 +923,5 @@ export function calculateRequestCost(
     segments.push(multiplyCost(usage.input_image_tokens, imageCostPerToken));
   }
 
-  const total = segments.reduce((acc, segment) => acc.plus(segment), new Decimal(0));
-
-  // Apply provider and group multipliers
-  const multiplierDecimal = new Decimal(options.multiplier);
-  const groupMultiplierDecimal = new Decimal(options.groupMultiplier);
-  return total.mul(multiplierDecimal).mul(groupMultiplierDecimal).toDecimalPlaces(COST_SCALE);
+  return segments.reduce((acc, segment) => acc.plus(segment), new Decimal(0));
 }

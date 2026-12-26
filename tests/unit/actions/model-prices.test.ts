@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { pinModelPricingProviderAsManual } from "@/actions/model-prices";
 import type { ModelPrice, ModelPriceData } from "@/types/model-price";
 
 // Mock dependencies
@@ -469,6 +470,38 @@ describe("Model Price Actions", () => {
       expect(result.ok).toBe(false);
       expect(result.error).toContain("schema");
     });
+  });
+
+  it("pins the selected provider's rates without inheriting measured rates from the default", async () => {
+    findLatestPriceByModelAndSourceMock.mockResolvedValue(
+      makeMockPrice(
+        "specialist",
+        {
+          input_cost_per_page: 0.03,
+          input_cost_per_audio_second: 0.01,
+          video_cost_per_second: { small: 4 },
+          input_cost_per_request: 0.25,
+          pricing: { openrouter: { input_cost_per_audio_second: 0.001 } },
+        },
+        "cloud"
+      )
+    );
+
+    const result = await pinModelPricingProviderAsManual({
+      modelName: "specialist",
+      pricingProviderKey: "openrouter",
+    });
+
+    expect(result.ok).toBe(true);
+    expect(upsertModelPriceMock).toHaveBeenCalledWith(
+      "specialist",
+      expect.objectContaining({
+        input_cost_per_page: undefined,
+        input_cost_per_audio_second: 0.001,
+        video_cost_per_second: undefined,
+        input_cost_per_request: 0.25,
+      })
+    );
   });
 
   describe("processPriceTableInternal - source handling", () => {

@@ -69,6 +69,12 @@ const ENDPOINT_PROVIDER_CASES = [
     expectedProviderType: "openai-compatible",
   },
   {
+    id: "openai-ocr",
+    path: "/v1/ocr",
+    requestedModel: "ocr-example",
+    expectedProviderType: "openai-compatible",
+  },
+  {
     id: "openai-rerank",
     path: "/v1/rerank",
     requestedModel: "rerank-v3.5",
@@ -427,18 +433,32 @@ describe("endpoint family -> provider routing matrix", () => {
     }
   );
 
-  test.each([true, false])(
-    "rerank body respects provider types and model allowlists (eligible provider: %s)",
-    async (hasEligibleProvider) => {
+  test.each([
+    ["/v1/rerank", true],
+    ["/v1/rerank", false],
+    ["/v1/OCR/", true],
+    ["/v1/OCR/", false],
+  ] as const)(
+    "%s body respects provider types and model allowlists (eligible provider: %s)",
+    async (pathname, hasEligibleProvider) => {
       const ProxyProviderResolver = await setupResolverMocks();
-      const body = {
-        model: "rerank-v3.5",
-        query: "Which city is in France?",
-        documents: ["Paris is in France.", { text: "Berlin is in Germany.", title: "Germany" }],
-        top_n: 1,
-        return_documents: true,
-      };
-      const request = new Request("https://hub.example.com/v1/rerank", {
+      const body =
+        pathname === "/v1/rerank"
+          ? {
+              model: "rerank-v3.5",
+              query: "Which city is in France?",
+              documents: [
+                "Paris is in France.",
+                { text: "Berlin is in Germany.", title: "Germany" },
+              ],
+              top_n: 1,
+              return_documents: true,
+            }
+          : {
+              model: "ocr-example",
+              document: { type: "image_url", image_url: "data:image/png;base64,AAECAw==" },
+            };
+      const request = new Request(`https://hub.example.com${pathname}`, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(body),
@@ -446,7 +466,7 @@ describe("endpoint family -> provider routing matrix", () => {
       const session = await ProxySession.fromContext(new Context(request));
       const format = detectFormatByEndpoint(session.requestUrl.pathname);
       if (!format) {
-        throw new Error("Expected rerank endpoint format");
+        throw new Error(`Expected endpoint format for ${pathname}`);
       }
       expect(format).toBe("openai");
       session.setOriginalFormat(format);

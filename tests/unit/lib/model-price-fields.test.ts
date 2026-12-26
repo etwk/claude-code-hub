@@ -47,6 +47,22 @@ describe("model-price-fields", () => {
     ).toBe("supported");
   });
 
+  test("reports measured rates as supported without hiding them from editable extras", () => {
+    const measuredRates = { input_cost_per_page: 0.004, input_cost_per_audio_second: 0.0002 };
+    const entries = collectModelPriceFieldEntries({
+      ...measuredRates,
+      pricing: { openai: measuredRates },
+    });
+
+    for (const key of Object.keys(measuredRates)) {
+      expect(entries.find((entry) => entry.path === key)?.kind).toBe("supported");
+      expect(entries.find((entry) => entry.path === `pricing.openai.${key}`)?.kind).toBe(
+        "supported"
+      );
+    }
+    expect(getEditableExtraPriceData({ mode: "chat", ...measuredRates })).toEqual(measuredRates);
+  });
+
   test("extracts editable extra price data by excluding managed fields", () => {
     const extra = getEditableExtraPriceData({
       mode: "chat",

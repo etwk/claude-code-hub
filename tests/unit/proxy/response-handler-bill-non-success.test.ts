@@ -48,6 +48,7 @@ vi.mock(import("@/lib/utils/performance-formatter"), async (importOriginal) => {
 });
 
 import { resolveBillableUsageMetricsForCost } from "@/app/v1/_lib/proxy/response-handler";
+import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { getCachedSystemSettings } from "@/lib/config/system-settings-cache";
 import { detectUpstreamErrorFromSseOrJsonText } from "@/lib/utils/upstream-error-detection";
 
@@ -106,6 +107,20 @@ describe("resolveBillableUsageMetricsForCost — bill-non-success toggle", () =>
     const result = await resolveBillableUsageMetricsForCost(session as any, null, usage, 499);
 
     expect(result).toEqual(usage);
+  });
+
+  it("charges only reported tokens, never pages or decoded audio, on incomplete requests", async () => {
+    mockGetCachedSystemSettings.mockResolvedValue({ billNonSuccessfulRequests: true });
+    const usage = { input_tokens: 7, audio_seconds: 24 };
+    // The failed-request path only requires the endpoint and model accessors.
+    const session = makeSession() as unknown as ProxySession;
+    expect(await resolveBillableUsageMetricsForCost(session, null, usage, 499)).toEqual({
+      input_tokens: 7,
+    });
+    expect(
+      await resolveBillableUsageMetricsForCost(session, null, { ocr_pages: 3 }, 502)
+    ).toBeNull();
+    expect(usage.audio_seconds).toBe(24);
   });
 
   it("returns null on 499 when toggle is ON but usage is null", async () => {

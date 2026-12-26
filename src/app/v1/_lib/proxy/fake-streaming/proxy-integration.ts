@@ -1,6 +1,7 @@
 import { logger } from "@/lib/logger";
 import type { SystemSettings } from "@/types/system-config";
 import { resolveEndpointFamilyByPath } from "../endpoint-family-catalog";
+import { normalizeEndpointPath } from "../endpoint-paths";
 import type { ClientFormat } from "../format-mapper";
 import { ProxyForwarder } from "../forwarder";
 import type { ProxySession } from "../session";
@@ -57,8 +58,15 @@ export async function tryFakeStreamingPath(
   if (!eligible) return null;
 
   // These endpoints share the OpenAI surface, not the Chat streaming response contract.
-  const endpointFamilyId = resolveEndpointFamilyByPath(session.requestUrl.pathname)?.id;
-  if (endpointFamilyId === "openai-rerank" || endpointFamilyId === "openai-systemone") {
+  const pathname = session.requestUrl.pathname;
+  const endpointFamilyId = resolveEndpointFamilyByPath(pathname)?.id;
+  if (
+    endpointFamilyId === "openai-rerank" ||
+    endpointFamilyId === "openai-systemone" ||
+    endpointFamilyId === "openai-ocr" ||
+    endpointFamilyId === "openai-embeddings" ||
+    normalizeEndpointPath(pathname) === "/v1/audio/transcriptions"
+  ) {
     return null;
   }
 

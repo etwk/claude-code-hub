@@ -1162,6 +1162,8 @@ function discardBeforeResponseBodySnapshot(session: ProxySession): boolean {
 }
 
 export type UsageMetrics = {
+  ocr_pages?: number;
+  audio_seconds?: number;
   input_tokens?: number;
   output_tokens?: number;
   cache_creation_input_tokens?: number;
@@ -1712,6 +1714,12 @@ export async function resolveBillableUsageMetricsForCost(
 
     if (!hasPositiveBillableTokens(usageMetrics)) {
       return null;
+    }
+    // The failed-request opt-in covers reported tokens, not completed pages or audio.
+    if (usageMetrics?.ocr_pages || usageMetrics?.audio_seconds) {
+      usageMetrics = { ...usageMetrics };
+      delete usageMetrics.ocr_pages;
+      delete usageMetrics.audio_seconds;
     }
 
     logger.info("[CostCalculation] Billing non-2xx request per system setting", {
@@ -6403,6 +6411,38 @@ function parseInteractionsUsageFromResponseText(responseText: string): {
   };
 }
 
+// Provider measurements are valid only on the operation that defines them.
+// Never retain OCR content, the transcript, or other response fields as usage.
+function parseMeasuredUnits(
+  path: string | undefined,
+  response: Record<string, unknown>
+): UsageMetrics | null {
+  if (response.error != null) return null;
+  if (path === V1_ENDPOINT_PATHS.OCR && isRecord(response.usage_info)) {
+    const pages = response.usage_info.pages_processed;
+    if (
+      typeof pages === "number" &&
+      Number.isSafeInteger(pages) &&
+      pages > 0 &&
+      Array.isArray(response.pages) &&
+      response.pages.length === pages
+    ) {
+      return { ocr_pages: pages };
+    }
+  }
+  if (
+    path === "/v1/audio/transcriptions" &&
+    typeof response.text === "string" &&
+    typeof response.duration === "number"
+  ) {
+    const milliseconds = Math.round(response.duration * 1000);
+    if (Number.isSafeInteger(milliseconds) && milliseconds > 0) {
+      return { audio_seconds: milliseconds / 1000 };
+    }
+  }
+  return null;
+}
+
 export function parseUsageFromResponseText(
   responseText: string,
   providerType: string | null | undefined,
@@ -6465,6 +6505,16 @@ export function parseUsageFromResponseText(
 
       // Standard usage fields
       applyUsageValue(parsed.usage, "json.root.usage");
+
+      if (providerType === "openai-compatible") {
+        const measured = parseMeasuredUnits(normalizedPath, parsed);
+        if (measured) {
+          return {
+            usageRecord: usageRecord ?? measured,
+            usageMetrics: usageMetrics ? Object.assign(measured, usageMetrics) : measured,
+          };
+        }
+      }
 
       // Gemini usageMetadata (direct)
       applyUsageValue(parsed.usageMetadata, "json.root.usageMetadata");

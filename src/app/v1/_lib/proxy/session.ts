@@ -10,10 +10,13 @@ import {
 import { resolveEndpointFamilyByPath } from "@/app/v1/_lib/proxy/endpoint-family-catalog";
 import {
   isCountTokensEndpointPath,
+  isOcrEndpointPath,
   normalizeEndpointPath,
   V1_ENDPOINT_PATHS,
 } from "@/app/v1/_lib/proxy/endpoint-paths";
+import { hasDuplicateRawJsonModel } from "@/app/v1/_lib/proxy/raw-json-model";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
+import { MAX_DECOMPRESSED_REQUEST_BYTES } from "@/app/v1/_lib/proxy/request-body-codec";
 import { loadRequestBody, retainRequestMemory } from "@/lib/body-store/request-body-store";
 import { logger } from "@/lib/logger";
 import { onRequestMemoryForcedEnd, retainRequestMemoryUntil } from "@/lib/memory/request-lifetime";
@@ -417,7 +420,9 @@ export class ProxySession {
     }
     const headers = new Headers(c.req.header());
     const headerLog = formatHeadersForLog(headers);
-    const bodyResult = await parseRequestBody(c);
+    const isOcr = isOcrEndpointPath(requestUrl.pathname);
+    const bodyResult = await parseRequestBody(c, isOcr);
+    if (isOcr) requestUrl.pathname = V1_ENDPOINT_PATHS.OCR;
 
     // 已在代理内解压请求体：剥离 content-encoding，避免上游对明文再次解码
     // （raw passthrough 也会转发解压后的字节；content-length 由出站黑名单重算）。
@@ -480,10 +485,11 @@ export class ProxySession {
       (bodyResult.actualBodyBytes !== undefined &&
         bodyResult.actualBodyBytes >= LARGE_REQUEST_BODY_BYTES);
 
-    // System One uses its localized model guard regardless of request body size.
+    // Native model guards supply endpoint-specific errors regardless of request body size.
     if (
       !resolvedModel &&
       isLargeRequestBody &&
+      !isOcr &&
       normalizeEndpointPath(requestUrl.pathname) !== V1_ENDPOINT_PATHS.SYSTEMONE
     ) {
       logger.warn("[ProxySession] Missing model for large request body", {
@@ -712,6 +718,8 @@ export class ProxySession {
   }
 
   shouldPersistSessionRequestArtifacts(): boolean {
+    // OCR input can contain an entire private document; keep routing metadata only.
+    if (isOcrEndpointPath(this.requestUrl.pathname)) return false;
     const byteSize = getSessionRequestArtifactByteSize(
       this.request.message,
       this.isOpenAIImageMultipartRequest() ? undefined : this.request.buffer?.byteLength
@@ -895,6 +903,7 @@ export class ProxySession {
    * 获取 messages 数组长度（支持 Claude、Codex 和 Gemini 格式）
    */
   getMessagesLength(): number {
+    if (isOcrEndpointPath(this.requestUrl.pathname)) return 0;
     const msg = this.request.message as Record<string, unknown>;
     // Claude 格式: messages[]
     if (Array.isArray(msg.messages)) {
@@ -920,6 +929,7 @@ export class ProxySession {
    * 获取 messages 数组（支持 Claude、Codex 和 Gemini 格式）
    */
   getMessages(): unknown {
+    if (isOcrEndpointPath(this.requestUrl.pathname)) return undefined;
     const msg = this.request.message as Record<string, unknown>;
     // Claude 格式优先
     if (msg.messages !== undefined) {
@@ -1396,7 +1406,11 @@ export class ProxySession {
     if (this.routingBaseline) return;
     this.captureRoutingModel();
     this.routingBaseline = {
-      message: structuredClone(this.request.message),
+      // Native OCR only rewrites the top-level model. Share opaque document data
+      // between attempts instead of copying multi-megabyte strings.
+      message: isOcrEndpointPath(this.requestUrl.pathname)
+        ? { ...this.request.message }
+        : structuredClone(this.request.message),
       headers: new Headers(this.headers),
       pathname: this.requestUrl.pathname,
       buffer: this.request.buffer,
@@ -1433,7 +1447,9 @@ export class ProxySession {
   beginProviderAttempt(): void {
     this.captureRoutingBaseline();
     const baseline = this.routingBaseline!;
-    this.request.message = structuredClone(baseline.message);
+    this.request.message = isOcrEndpointPath(baseline.pathname)
+      ? { ...baseline.message }
+      : structuredClone(baseline.message);
     this.request.model = this.getRoutingModel();
     this.request.buffer = baseline.buffer;
     this.request.imageRequestMetadata = cloneOpenAIImageRequestMetadata(
@@ -1963,7 +1979,9 @@ function parseContentLengthHeader(value: string | undefined): number | null {
   return parsed;
 }
 
-async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
+const MAX_OCR_REQUEST_BYTES = Math.min(64 * 1024 * 1024, MAX_DECOMPRESSED_REQUEST_BYTES);
+
+async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBodyResult> {
   const method = c.req.method.toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
 
@@ -1979,8 +1997,18 @@ async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
     isOpenAIImageMultipartContentType(contentType) &&
       (getOpenAIImageEndpoint(pathname) || isAudioTranscriptionEndpointPath(pathname))
   );
-  const loaded = await loadRequestBody(c.req.raw, !multipart);
+  const loaded = await loadRequestBody(
+    c.req.raw,
+    !multipart,
+    isOcr ? MAX_OCR_REQUEST_BYTES : undefined
+  );
   retainRequestMemory(c.req.raw, loaded.lease);
+  if (isOcr) {
+    const encoding = c.req.header("content-encoding")?.trim().toLowerCase();
+    if (encoding && encoding !== "identity" && !loaded.encoding) {
+      throw new ProxyError("Unsupported OCR request Content-Encoding", 400);
+    }
+  }
   const rawBodyBuffer = loaded.buffer;
   const receivedBodyBytes = loaded.originalByteLength;
 
@@ -2097,9 +2125,9 @@ async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
   // 非 multipart：按 content-encoding（zstd/gzip/deflate/br）解压请求体，
   // 使下游模型解析、过滤、计费、日志与转发都基于明文。
   const requestBodyBuffer = loaded.buffer;
-  const requestBodyText = new TextDecoder().decode(requestBodyBuffer);
-
+  let requestBodyText = "";
   try {
+    requestBodyText = new TextDecoder("utf-8", { fatal: isOcr }).decode(requestBodyBuffer);
     const parsedMessage: unknown = JSON.parse(requestBodyText);
     if (
       parsedMessage === null ||
@@ -2111,10 +2139,15 @@ async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
     requestMessage = parsedMessage as Record<string, unknown>;
     requestBodyLog = ""; // 有消费者读取 request.log 时才生成日志视图。
   } catch {
+    if (isOcr) throw new ProxyError("OCR request body must be a JSON object", 400);
     requestMessage = { raw: requestBodyText };
     requestBodyLog = requestBodyText;
     requestBodyLogNote = "请求体不是合法 JSON，已记录原始文本。";
   }
+  if (isOcr && hasDuplicateRawJsonModel(requestBodyBuffer)) {
+    throw new ProxyError("OCR request must not contain duplicate model fields", 400);
+  }
+  if (isOcr) requestBodyLog = "(OCR document omitted)";
   // 解析峰值已结束。请求剩余生命周期（含长时间流式响应、过滤、重试与后台消费者）按正文结构
   // 估算的实际持有量占用额度；密集小对象的 V8 开销计入 structureBytes，不能只按字节数估算。
   loaded.lease.shrinkTo(loaded.retainedBytes);
@@ -2124,7 +2157,7 @@ async function parseRequestBody(c: Context): Promise<RequestBodyResult> {
     requestBodyLog,
     requestBodyLogNote,
     requestBodyBuffer,
-    lazyLog: requestBodyLogNote === undefined,
+    lazyLog: !isOcr && requestBodyLogNote === undefined,
     contentLength,
     // 维持原语义：actualBodyBytes 表示「接收到的原始（线上）字节」，供
     // isLargeRequestBody 的截断提示判断使用，不受解压后体积影响。
