@@ -18,9 +18,10 @@ export async function reconcileVideos(signal: AbortSignal) {
     if (signal.aborted) return;
     try {
       const provider = await videoProvider(job.providerId, job.model);
-      if (provider) {
-        await refreshVideo(provider, job, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
-      }
+      // A revoked binding is not evidence that the upstream job is missing. Leave
+      // its hold intact and never send its upstream ID to a replacement provider.
+      if (!provider) continue;
+      await refreshVideo(provider, job, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof VideoError && error.status === 404 && error.code === "not_found") {

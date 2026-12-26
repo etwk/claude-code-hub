@@ -1,8 +1,25 @@
 // @vitest-environment node
 import { Buffer } from "node:buffer";
-import { describe, expect, it, vi } from "vitest";
+import type { Context } from "hono";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { handleVideo } from "@/app/v1/_lib/video/handler";
 import { VideoError, type VideoMetadata } from "@/app/v1/_lib/video/types";
 import { createUpload } from "@/app/v1/_lib/video/upload";
+
+// Use the real handler and stream without touching storage or opening an HTTP connection.
+vi.mock("@/app/v1/_lib/video/access", () => ({
+  authorizeVideo: (c: Context) => ({
+    user: { id: Number(c.req.raw.headers.get("x-test-user")) },
+    key: { id: 1 },
+    model: "video-demo",
+  }),
+}));
+vi.mock("@/app/v1/_lib/video/costs", () => ({}));
+vi.mock("@/app/v1/_lib/video/jobs", () => ({}));
+vi.mock("@/app/v1/_lib/video/rules", () => ({}));
+vi.mock("@/app/v1/_lib/video/sync", () => ({}));
+const dispatch = vi.hoisted(() => vi.fn());
+vi.mock("@/app/v1/_lib/video/client", () => ({ fetchVideo: dispatch }));
 
 const JSON_TYPE = "application/json; charset=utf-8";
 const BOUNDARY = "test-partition";
@@ -50,8 +67,8 @@ async function check(
 
 async function rejectBody(input: Request) {
   const admit = vi.fn();
-  const stream = await createUpload(input, admit);
-  await expect(new Response(stream).arrayBuffer()).rejects.toMatchObject({ status: 400 });
+  const read = createUpload(input, admit).then((stream) => new Response(stream).arrayBuffer());
+  await expect(read).rejects.toMatchObject({ status: 400 });
   expect(admit).not.toHaveBeenCalled();
   expect(input.body?.locked).toBe(false);
 }
@@ -249,7 +266,7 @@ describe("video upload lifecycle", () => {
     );
   });
 
-  it("reads on demand and gates the exact last bytes on admission", async () => {
+  it("prefetches only the first chunk and gates the exact last bytes on admission", async () => {
     const enter = Promise.withResolvers<void>();
     const release = Promise.withResolvers<void>();
     const input = chunked(VALID, JSON_TYPE, VALID.length - 1);
@@ -258,7 +275,8 @@ describe("video upload lifecycle", () => {
       await release.promise;
     });
     const stream = await createUpload(input, admit);
-    expect(input.bodyUsed).toBe(false);
+    expect(input.bodyUsed).toBe(true);
+    expect(admit).not.toHaveBeenCalled();
     const reader = stream.getReader();
     expect((await reader.read()).value).toEqual(VALID.subarray(0, -1));
     expect(admit).not.toHaveBeenCalled();
@@ -303,7 +321,11 @@ describe("video upload lifecycle", () => {
       const waiting = Promise.withResolvers<void>();
       const cancel = vi.fn();
       const body = new ReadableStream<Uint8Array>(
-        { pull: () => waiting.resolve(), cancel },
+        {
+          start: (controller) => controller.enqueue(Buffer.from("{")),
+          pull: () => waiting.resolve(),
+          cancel,
+        },
         { highWaterMark: 0 }
       );
       const input = request(
@@ -314,6 +336,7 @@ describe("video upload lifecycle", () => {
       const admit = vi.fn();
       const stream = await createUpload(input, admit, provider.signal);
       const reader = stream.getReader();
+      await reader.read();
       const result = reader.read();
       await waiting.promise;
       if (source === "reader") {
@@ -354,10 +377,133 @@ describe("video upload lifecycle", () => {
       },
     });
     const input = request(body, { "content-length": "50", "content-type": JSON_TYPE });
-    const stream = await createUpload(input, vi.fn());
-    await expect(stream.getReader().read()).rejects.toMatchObject({
+    await expect(createUpload(input, vi.fn())).rejects.toMatchObject({
       status: 400,
       message: expect.not.stringContaining("private input"),
     });
+  });
+});
+
+function sender(user: number, length = 1024 * 1024) {
+  let source!: ReadableStreamDefaultController<Uint8Array>;
+  const cancel = vi.fn();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        source = controller;
+      },
+      cancel,
+    },
+    { highWaterMark: 0 }
+  );
+  const input = request(body, {
+    "content-length": String(length),
+    "content-type": JSON_TYPE,
+    "x-test-user": String(user),
+  });
+  const response = handleVideo({ req: { raw: input } } as Context);
+  return { source, cancel, response };
+}
+
+describe("video upload deadlines and slots", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    dispatch.mockReset().mockImplementation((_provider, _path, { body }) =>
+      body.pipeTo(new WritableStream())
+    );
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("reserves no streaming slot before nonempty data and caps waiting tenants separately", async () => {
+    const first = sender(1);
+    const second = sender(2);
+    first.source.enqueue(Buffer.alloc(0));
+    expect((await sender(1).response).status).toBe(429);
+    expect(dispatch).not.toHaveBeenCalled();
+    const active = sender(3);
+    active.source.enqueue(Buffer.from("{"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect((await sender(3).response).status).toBe(429);
+    const more = Array.from({ length: 6 }, (_, index) => sender(index + 4));
+    expect((await sender(10).response).status).toBe(429);
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (const waiting of [first, second, ...more]) {
+      expect((await waiting.response).status).toBe(408);
+      expect(waiting.cancel).toHaveBeenCalledOnce();
+    }
+    expect(dispatch).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect((await active.response).status).toBe(408);
+    expect(active.cancel).toHaveBeenCalledOnce();
+  });
+
+  it("promotes at most two concurrent senders and releases slots on idle timeout", async () => {
+    const attempts = [sender(1), sender(2), sender(3)];
+    for (const attempt of attempts) attempt.source.enqueue(Buffer.from("{"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await attempts[2].response).status).toBe(429);
+    expect(attempts[2].cancel).toHaveBeenCalledOnce();
+    expect(dispatch).toHaveBeenCalledTimes(2);
+    expect((await sender(4).response).status).toBe(429);
+    await vi.advanceTimersByTimeAsync(10_000);
+    for (const active of attempts.slice(0, 2)) expect((await active.response).status).toBe(408);
+    const retry = sender(1, 2);
+    retry.source.enqueue(Buffer.from("{}"));
+    retry.source.close();
+    expect((await retry.response).status).toBe(400);
+    expect(dispatch).toHaveBeenCalledTimes(3);
+  });
+
+  it("times out a trickle even though each byte arrives before the idle deadline", async () => {
+    const { source, cancel, response } = sender(1);
+    source.enqueue(Buffer.from("{"));
+    for (let i = 0; i < 2; i++) {
+      await vi.advanceTimersByTimeAsync(6_000);
+      source.enqueue(Buffer.of(32));
+    }
+    await vi.advanceTimersByTimeAsync(3_000);
+    const result = await response;
+    expect(result.status).toBe(408);
+    expect(await result.json()).toMatchObject({ error: { code: "upload_timeout" } });
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("renews on substantive progress but still requires EOF after the declared length", async () => {
+    const bytes = Buffer.alloc(256 * 1024, 32);
+    const { source, response } = sender(1, bytes.length + VALID.length + 1);
+    source.enqueue(Buffer.of(32));
+    await vi.advanceTimersByTimeAsync(8_000);
+    source.enqueue(bytes);
+    await vi.advanceTimersByTimeAsync(8_000);
+    source.enqueue(VALID);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await response).status).toBe(408);
+  });
+
+  it("stops the upload deadlines before quota preflight and the provider reply", async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const timeout = vi.fn();
+    const stream = await createUpload(
+      chunked(VALID),
+      async () => {
+        entered.resolve();
+        await release.promise;
+      },
+      undefined,
+      undefined,
+      timeout
+    );
+    const read = new Response(stream).text();
+    await entered.promise;
+    await vi.advanceTimersByTimeAsync(30_000);
+    release.resolve();
+    expect(await read).toBe(VALID.toString());
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(timeout).not.toHaveBeenCalled();
   });
 });

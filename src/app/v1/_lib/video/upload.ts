@@ -4,6 +4,10 @@ import { VideoError, type VideoMetadata } from "./types";
 
 const MAX_BODY = 200 * 1024 * 1024;
 const BLOCK = 64 * 1024;
+const FIRST_BYTE_MS = 5_000;
+const IDLE_MS = 10_000;
+const PROGRESS_MS = 15_000;
+const PROGRESS_BYTES = 256 * 1024;
 const MAX_HEADERS = 16 * 1024;
 const MAX_PROMPT = 20_000;
 
@@ -279,13 +283,15 @@ function inspectHeaders(headers: Headers): UploadInspection {
   return { length: +length, inspector: new MultipartInspector(boundary) };
 }
 
-/** A pull-driven pass through the original bytes. Keep the final block off the wire until
- * EOF proves Content-Length, the parser accepts the envelope and admission has succeeded. */
+/** Preflight one nonempty source chunk before taking an upstream slot. Subsequent reads
+ * are pull-driven. Keep the final block off the wire until EOF proves Content-Length,
+ * the parser accepts the envelope and admission has succeeded. */
 export async function createUpload(
   request: Request,
   beforeCommit: (metadata: VideoMetadata) => Promise<void>,
   upstream?: AbortSignal,
-  defaultModel?: string
+  defaultModel?: string,
+  onTimeout?: (error: VideoError) => void
 ): Promise<ReadableStream<Uint8Array>> {
   const signal = upstream ? AbortSignal.any([request.signal, upstream]) : request.signal;
   let parsed: UploadInspection;
@@ -303,33 +309,79 @@ export async function createUpload(
   let remaining = parsed.length;
   let pending: Uint8Array | undefined;
   let stopped = false;
-  let abort: () => void;
-  function stop() {
+  let failure: VideoError | undefined;
+  let output: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let idle = setTimeout(timeout, FIRST_BYTE_MS);
+  let progress: NodeJS.Timeout | undefined;
+  let received = 0;
+
+  function stop(error?: VideoError) {
     if (stopped) return;
     stopped = true;
+    failure = error;
     pending = undefined;
+    clearTimeout(idle);
+    clearTimeout(progress);
     signal.removeEventListener("abort", abort);
+    if (error) output?.error(error);
     void reader.cancel().catch(() => undefined);
     reader.releaseLock();
   }
 
+  function abort() {
+    stop(new VideoError(400, "Video upload cancelled."));
+  }
+
+  function timeout() {
+    const error = new VideoError(408, "Video upload timed out.", "upload_timeout");
+    stop(error);
+    // Interrupt the transport even if it is currently blocked on a socket write.
+    onTimeout?.(error);
+  }
+
+  async function nextChunk() {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (stopped) return;
+      if (done) {
+        if (remaining) invalid();
+        return;
+      }
+      if (value.byteLength > remaining) invalid();
+      if (value.byteLength) return value;
+    }
+  }
+
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    pending = await nextChunk();
+    if (failure) throw failure;
+  } catch (error) {
+    stop();
+    throw error instanceof VideoError ? error : new VideoError(400, "Invalid video upload.");
+  }
+  clearTimeout(idle);
+  idle = setTimeout(timeout, IDLE_MS);
+  progress = setTimeout(timeout, PROGRESS_MS);
+
   return new ReadableStream<Uint8Array>(
     {
       start(controller) {
-        abort = () => {
-          controller.error(new VideoError(400, "Video upload cancelled."));
-          stop();
-        };
-        signal.addEventListener("abort", abort, { once: true });
+        output = controller;
       },
       async pull(controller) {
         let admitting = false;
         try {
-          while (!pending) {
-            const { done, value } = await reader.read();
-            if (stopped) return;
-            if (done || value.byteLength > remaining) invalid();
-            if (value.byteLength) pending = value;
+          if (!pending) {
+            pending = await nextChunk();
+            if (!pending) return; // cancelled during read
+            idle.refresh();
+            // A trickle of bytes can reset idle but cannot renew the progress window.
+            received += pending.byteLength;
+            if (received >= PROGRESS_BYTES) {
+              progress.refresh();
+              received = 0;
+            }
           }
           const bytes = pending.byteLength > BLOCK ? pending.subarray(0, BLOCK) : pending;
           pending = pending === bytes ? undefined : pending.subarray(BLOCK);
@@ -340,12 +392,11 @@ export async function createUpload(
             return;
           }
           const metadata = inspector.finish(defaultModel);
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (stopped) return;
-            if (done) break;
-            if (value.byteLength) invalid();
-          }
+          await nextChunk(); // remaining is zero; only EOF is accepted
+          if (stopped) return;
+          // Prompt policy, quota preflight and the provider response are not upload time.
+          clearTimeout(idle);
+          clearTimeout(progress);
           admitting = true;
           await beforeCommit(metadata);
           if (stopped) return;
@@ -360,7 +411,7 @@ export async function createUpload(
           else controller.error(new VideoError(400, "Invalid video upload."));
         }
       },
-      cancel: stop,
+      cancel: () => stop(),
     },
     { highWaterMark: 0 }
   );

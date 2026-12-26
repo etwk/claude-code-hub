@@ -187,9 +187,13 @@ async function budgetHit(
       const limit = limits[period];
       if (!limit || limit <= 0) continue;
       const mode = period === "5h" ? owner.limit5hResetMode : owner.dailyResetMode;
+      const reset =
+        period === "5h" && scope === "user"
+          ? resolveUser5hCostResetAt(resetAt, user.limit5hCostResetAt)
+          : resetAt;
       if (period === "5h" && mode === "fixed") {
         const now = new Date();
-        const anchor = await fixedWindowEnd(tx, scope, owner.id, now, resetAt);
+        const anchor = await fixedWindowEnd(tx, scope, owner.id, now, reset);
         // Redis rounds TTLs to seconds. A missing anchor means no prior spend;
         // the holds query remains unbounded in both cases.
         const firstCharge = anchor ? new Date(anchor.end.getTime() - FIXED_WINDOW_MS - 1000) : now;
@@ -199,7 +203,7 @@ async function budgetHit(
             expiresAtMs: anchor.end.getTime(),
           });
         }
-        windows.push({ period, start: clipStartByResetAt(firstCharge, resetAt), limit });
+        windows.push({ period, start: clipStartByResetAt(firstCharge, reset), limit });
         continue;
       }
       const { startTime } = await getTimeRangeForPeriodWithMode(
@@ -208,10 +212,6 @@ async function budgetHit(
         mode,
         timezone
       );
-      const reset =
-        period === "5h" && scope === "user"
-          ? resolveUser5hCostResetAt(resetAt, user.limit5hCostResetAt)
-          : resetAt;
       windows.push({ period, start: clipStartByResetAt(startTime, reset), limit });
     }
     if (owner.limitTotalUsd && owner.limitTotalUsd > 0) {
@@ -287,6 +287,7 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
       provider: resetFields(providers),
       keyReset: keys.costResetAt,
       userReset: users.costResetAt,
+      user5hReset: users.limit5hCostResetAt,
     })
     .from(keys)
     .innerJoin(users, eq(users.id, keys.userId))
@@ -331,7 +332,7 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
       scope === "key"
         ? resolveKeyCostResetAt(settings.keyReset, settings.userReset)
         : scope === "user"
-          ? settings.userReset
+          ? resolveUser5hCostResetAt(settings.userReset, settings.user5hReset)
           : null;
     const anchor = await fixedWindowEnd(tx, scope, owner.id, createdAt, resetAt);
     const until = anchor?.end ?? new Date(createdAt.getTime() + FIXED_WINDOW_MS);

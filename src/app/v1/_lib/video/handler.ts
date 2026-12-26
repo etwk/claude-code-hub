@@ -18,10 +18,20 @@ import { isCancelledVideo, publicVideo, refreshVideo, syncVideo } from "./sync";
 import { type VideoActor, VideoError, type VideoJob } from "./types";
 import { createUpload } from "./upload";
 
-// No waiting bodies. The DB owns outstanding job limits across processes; this cap
-// protects the worker doing the actual streaming, independent of status requests.
+// Bound first-byte waits separately so idle senders cannot reserve streaming slots.
+// A user can own only one slot across both sets. No waiting queue for promotion.
+const preflighting = new Set<number>();
 const uploading = new Set<number>();
+const MAX_PREFLIGHT = 8;
+const MAX_UPLOADING = 2;
+
 const privateHeaders = { "cache-control": "private, no-store" };
+
+function uploadBusy(request: Request): never {
+  // Before preflight there is no upload reader to cancel in the submission's finally block.
+  if (!request.bodyUsed) void request.body?.cancel().catch(() => undefined);
+  throw new VideoError(429, "Video upload capacity reached. Try again later.", "upload_busy");
+}
 
 function json(value: unknown, status = 200) {
   return Response.json(value, { status, headers: privateHeaders });
@@ -43,10 +53,15 @@ function submissionId(actor: VideoActor, request: Request) {
 
 async function submit(actor: VideoActor, request: Request) {
   const id = submissionId(actor, request);
-  if (uploading.size >= 2 || uploading.has(actor.user.id)) {
-    throw new VideoError(429, "Video upload capacity reached. Try again later.", "upload_busy");
+  if (
+    preflighting.size >= MAX_PREFLIGHT ||
+    preflighting.has(actor.user.id) ||
+    uploading.size >= MAX_UPLOADING ||
+    uploading.has(actor.user.id)
+  ) {
+    uploadBusy(request);
   }
-  uploading.add(actor.user.id);
+  preflighting.add(actor.user.id);
   const stop = new AbortController();
   const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(330_000)]);
   let reservation: Promise<VideoJob> | undefined;
@@ -85,8 +100,13 @@ async function submit(actor: VideoActor, request: Request) {
         signal.throwIfAborted();
       },
       signal,
-      actor.model
+      actor.model,
+      (error) => stop.abort(error)
     );
+    // Other requests may have started streaming during the bounded first read.
+    if (uploading.size >= MAX_UPLOADING) uploadBusy(request);
+    preflighting.delete(actor.user.id);
+    uploading.add(actor.user.id);
     const response = await fetchVideo(actor.provider, "/v1/videos", {
       method: "POST",
       body,
@@ -112,8 +132,13 @@ async function submit(actor: VideoActor, request: Request) {
     });
     if (!reservation) throw invalidVideoResponse();
     return json(await syncVideo(await reservation, data));
+  } catch (error) {
+    // A transport abort can wrap or replace the upload timeout with a generic error.
+    if (stop.signal.reason instanceof VideoError) throw stop.signal.reason;
+    throw error;
   } finally {
     stop.abort();
+    preflighting.delete(actor.user.id);
     uploading.delete(actor.user.id);
     // A disconnected client may have left after admission. Keep the durable
     // hold on ambiguous dispatch; only a same-key replay can safely recover it.
