@@ -408,9 +408,9 @@ function sender(user: number, length = 1024 * 1024) {
 describe("video upload deadlines and slots", () => {
   beforeEach(() => {
     vi.useFakeTimers();
-    dispatch.mockReset().mockImplementation((_provider, _path, { body }) =>
-      body.pipeTo(new WritableStream())
-    );
+    dispatch
+      .mockReset()
+      .mockImplementation((_provider, _path, { body }) => body.pipeTo(new WritableStream()));
   });
 
   afterEach(() => {
