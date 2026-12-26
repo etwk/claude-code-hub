@@ -2,7 +2,7 @@ import type { Provider } from "@/types/provider";
 
 export type OpenAIImageEndpoint = "generations" | "edits" | "variations";
 
-type OpenAIImageModelFamily = "gpt" | "dall-e-2" | "dall-e-3" | "unknown";
+type OpenAIImageModelFamily = "gpt" | "dall-e-2" | "dall-e-3" | "ming" | "unknown";
 
 type MultipartTextPart = {
   name: string;
@@ -32,6 +32,45 @@ export interface OpenAIImageValidationResult {
 }
 
 const VARIATION_MODEL = "dall-e-2";
+
+// Ming Image 0.2 Design has a fixed set of generation shapes. Edits keep the input shape.
+const MING_GENERATION_SIZES: Record<string, true> = {
+  "1024x1024": true,
+  "1152x864": true,
+  "864x1152": true,
+  "1248x832": true,
+  "832x1248": true,
+  "1280x720": true,
+  "720x1280": true,
+  "1536x1024": true,
+  "1024x1536": true,
+  "2048x2048": true,
+  "2432x1824": true,
+  "1824x2432": true,
+  "2496x1664": true,
+  "1664x2496": true,
+  "2560x1440": true,
+  "1440x2560": true,
+};
+
+const MING_FIELDS: Record<string, true> = {
+  model: true,
+  prompt: true,
+  n: true,
+  size: true,
+  seed: true,
+  stream: true,
+  output_format: true,
+  output_compression: true,
+  background: true,
+  response_format: true,
+  // Accepted as compatibility hints, not rendering controls.
+  quality: true,
+  style: true,
+  user: true,
+  moderation: true,
+  input_fidelity: true,
+};
 
 const GPT_ONLY_GENERATION_PARAMS = new Set([
   "background",
@@ -166,6 +205,7 @@ function getKnownModelFamily(
   if (!model || model === "gpt-image-2") return null;
   if (model === "dall-e-2") return "dall-e-2";
   if (model === "dall-e-3") return "dall-e-3";
+  if (endpoint !== "variations" && model === "ming-image-0.2-design") return "ming";
   if (
     (endpoint === "generations" && isGptImageModel(model)) ||
     (endpoint === "edits" && isGptImageModel(model))
@@ -259,6 +299,91 @@ function validateDallEUrlField(name: string, value: string): OpenAIImageValidati
     : fail(`Invalid request: ${name} must be a fully qualified URL or a data URL.`);
 }
 
+function isMingInteger(value: unknown, max: number): boolean {
+  // Form fields are decimal strings, not arbitrary JS number literals.
+  const n = typeof value === "string" && /^-?\d{1,20}$/.test(value) ? Number(value) : value;
+  return typeof n === "number" && Number.isInteger(n) && n >= 0 && n <= max;
+}
+
+function validateMingOptions(
+  body: Record<string, unknown>,
+  endpoint: "generations" | "edits"
+): OpenAIImageValidationResult {
+  for (const name of Object.keys(body)) {
+    if (!Object.hasOwn(MING_FIELDS, name)) {
+      return fail(`Invalid request: Ming does not support ${name}.`);
+    }
+  }
+  const prompt = parseString(body.prompt);
+  if (!prompt?.trim()) return fail("Missing required parameter: prompt");
+  // The backend counts Unicode code points and enforces its own tokenizer limit.
+  if (prompt.length > 32768) {
+    let length = 0;
+    for (const _char of prompt) {
+      if (++length > 32768) return fail("Invalid request: Ming prompt exceeds 32768 characters.");
+    }
+  }
+
+  const { size, n, stream, seed, background, output_format: format } = body;
+  if (size != null && size !== "auto") {
+    if (endpoint === "edits") return fail("Invalid request: Ming edits only support size auto.");
+    if (typeof size !== "string" || !Object.hasOwn(MING_GENERATION_SIZES, size)) {
+      return fail("Invalid request: unsupported Ming generation size.");
+    }
+  }
+  if (n != null && n !== 1 && n !== "1") return fail("Invalid request: Ming only supports n=1.");
+  if (stream != null && parseBoolean(stream) !== false) {
+    return fail("Invalid request: Ming does not support streaming.");
+  }
+  if (seed != null && !isMingInteger(seed, 0xffffffff)) {
+    return fail("Invalid request: seed must be an integer between 0 and 4294967295.");
+  }
+  if (body.response_format != null && body.response_format !== "b64_json") {
+    return fail("Invalid request: Ming only supports response_format b64_json.");
+  }
+  if (format != null && format !== "png" && format !== "jpeg" && format !== "webp") {
+    return fail("Invalid request: output_format must be png, jpeg or webp.");
+  }
+  if (body.output_compression != null && !isMingInteger(body.output_compression, 100)) {
+    return fail("Invalid request: output_compression must be an integer between 0 and 100.");
+  }
+  if (
+    background != null &&
+    background !== "auto" &&
+    background !== "opaque" &&
+    background !== "transparent"
+  ) {
+    return fail("Invalid request: background must be auto, opaque or transparent.");
+  }
+  if (background === "transparent" && format === "jpeg") {
+    return fail("Invalid request: transparent background requires output_format png or webp.");
+  }
+  return success();
+}
+
+function validateMingEdit(metadata: OpenAIImageRequestMetadata): OpenAIImageValidationResult {
+  const fields: Record<string, string> = Object.create(null);
+  let image: File | undefined;
+  for (const part of metadata.parts) {
+    if (part.kind === "text") {
+      if (Object.hasOwn(fields, part.name)) {
+        return fail(`Invalid request: multipart field "${part.name}" must not be repeated.`);
+      }
+      fields[part.name] = part.value;
+    } else if (!image && PRIMARY_IMAGE_FILE_FIELDS.has(part.name)) {
+      image = part.value;
+    } else {
+      return fail("Invalid request: Ming edits require exactly one image file and no other files.");
+    }
+  }
+  if (!image) return fail("Missing required parameter: image");
+  // The image service decodes the bytes and checks format, pixel count and aspect ratio.
+  if (!image.size || image.size > 20 * 1024 * 1024) {
+    return fail("Invalid request: Ming edits require a non-empty image of at most 20 MiB.");
+  }
+  return validateMingOptions(fields, "edits");
+}
+
 function validateGenerationsRequest(body: Record<string, unknown>): OpenAIImageValidationResult {
   const prompt = parseString(body.prompt);
   if (!prompt) {
@@ -271,6 +396,7 @@ function validateGenerationsRequest(body: Record<string, unknown>): OpenAIImageV
   }
 
   const family = inferGenerationModelFamily(body, model);
+  if (family === "ming") return validateMingOptions(body, "generations");
   const promptLengthResult = validatePromptLength(prompt, family);
   if (!promptLengthResult.ok) return promptLengthResult;
 
@@ -471,6 +597,7 @@ function validateEditsJsonRequest(body: Record<string, unknown>): OpenAIImageVal
   }
 
   const family = inferEditModelFamily(body, model);
+  if (family === "ming") return fail("Invalid request: Ming edits require multipart/form-data.");
   const imagesResult = validateEditImages(body.images, family);
   if (!imagesResult.ok) return imagesResult;
 
@@ -640,6 +767,10 @@ async function validateVariationsMultipartRequest(
 async function validateEditsMultipartRequest(
   metadata: OpenAIImageRequestMetadata
 ): Promise<OpenAIImageValidationResult> {
+  const model = firstTextPart(metadata, "model");
+  const family = inferMultipartEditModelFamily(metadata, model);
+  if (family === "ming") return validateMingEdit(metadata);
+
   for (const field of SINGLE_VALUE_MULTIPART_FIELDS) {
     if (allTextParts(metadata, field).length > 1) {
       return fail(`Invalid request: multipart field "${field}" must not be repeated.`);
@@ -654,12 +785,10 @@ async function validateEditsMultipartRequest(
     return fail("Invalid request: prompt must be between 1 and 32000 characters.");
   }
 
-  const model = firstTextPart(metadata, "model");
   if (model === "dall-e-3") {
     return fail("Invalid request: /images/edits does not support dall-e-3.");
   }
 
-  const family = inferMultipartEditModelFamily(metadata, model);
   const imageCount = countFileParts(metadata, ["image", "image[]"]);
   if (imageCount < 1) {
     return fail("Missing required parameter: image");
