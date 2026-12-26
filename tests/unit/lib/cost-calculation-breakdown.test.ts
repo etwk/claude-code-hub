@@ -81,6 +81,90 @@ describe("calculateRequestCostBreakdown", () => {
     expect(result.total).toBe(0.01605);
   });
 
+  describe("measured input pricing", () => {
+    const legacyUsage = {
+      input_tokens: 100,
+      output_tokens: 50,
+      cache_read_input_tokens: 100,
+      output_image_tokens: 20,
+    };
+    const priceData = makePriceData({
+      input_cost_per_request: 0.1,
+      input_cost_per_page: 0.003,
+      input_cost_per_audio_second: 0.0007,
+      input_cost_per_token_priority: 0.00002,
+    });
+
+    test.each([
+      { unit: "OCR pages", usage: { ocr_pages: 2 }, raw: 0.006, total: "0.015" },
+      { unit: "audio seconds", usage: { audio_seconds: 10.02 }, raw: 0.007014, total: "0.017535" },
+    ])("bills $unit instead of token, cache, image and request fees", ({ usage, raw, total }) => {
+      const billableUsage = { ...legacyUsage, ...usage };
+      expect(
+        calculateRequestCost(billableUsage, priceData, {
+          multiplier: 2,
+          groupMultiplier: 1.25,
+          priorityServiceTierApplied: true,
+        }).toString()
+      ).toBe(total);
+      expect(calculateRequestCostBreakdown(billableUsage, priceData)).toEqual({
+        input: raw,
+        input_token_cost: 0,
+        output: 0,
+        cache_creation: 0,
+        cache_creation_5m: 0,
+        cache_creation_1h: 0,
+        cache_read: 0,
+        total: raw,
+      });
+    });
+
+    test.each([
+      {
+        unit: "a missing matching rate",
+        usage: { audio_seconds: 4 },
+        rates: { input_cost_per_page: 1 },
+      },
+      { unit: "missing measurements", usage: {}, rates: { input_cost_per_page: 1 } },
+      { unit: "fractional pages", usage: { ocr_pages: 1.5 }, rates: { input_cost_per_page: 1 } },
+      {
+        unit: "invalid seconds",
+        usage: { audio_seconds: Infinity },
+        rates: { input_cost_per_audio_second: 1 },
+      },
+      { unit: "an invalid rate", usage: { ocr_pages: 2 }, rates: { input_cost_per_page: -1 } },
+    ])("retains legacy charges with $unit", ({ usage, rates }) => {
+      const billableUsage = { ...usage, input_tokens: 100, output_tokens: 50 };
+      const prices = makePriceData({ ...rates, input_cost_per_request: 0.02 });
+      expect(calculateRequestCost(billableUsage, prices).toString()).toBe("0.02105");
+      expect(calculateRequestCostBreakdown(billableUsage, prices)).toMatchObject({
+        input: 0.0203,
+        input_token_cost: 0.0003,
+        output: 0.00075,
+        total: 0.02105,
+      });
+    });
+
+    test("an explicit zero measured rate suppresses legacy fees", () => {
+      const usage = { ...legacyUsage, ocr_pages: 2 };
+      const prices = { ...priceData, input_cost_per_page: 0 };
+      expect(calculateRequestCost(usage, prices).isZero()).toBe(true);
+      expect(calculateRequestCostBreakdown(usage, prices).total).toBe(0);
+    });
+
+    test("retains sub-scale rates until after quantity and both multipliers are applied", () => {
+      const usage = { audio_seconds: 10.25 };
+      const prices = { input_cost_per_audio_second: 1.25e-16 };
+      expect(calculateRequestCostBreakdown(usage, prices).input).toBe(1e-15);
+      expect(
+        calculateRequestCost(usage, prices, {
+          multiplier: 2,
+          groupMultiplier: 1.4,
+        }).toString()
+      ).toBe("0.000000000000004");
+    });
+  });
+
   test("context1mApplied alone does not change breakdown without explicit long-context price fields", () => {
     const result = calculateRequestCostBreakdown(
       {

@@ -132,4 +132,40 @@ describe("ProxyForwarder - OpenAI embeddings standard endpoint handling", () => 
     expect(capturedUrl).toBe("https://openai.example.com/openai/v1/embeddings");
     expect(capturedUrl?.startsWith("https://mcp.example.com")).toBe(false);
   });
+
+  const textAndImage = {
+    text: "référence",
+    image_url: "data:image/png;base64,AAECAw==",
+    longest_edge: 1540,
+  };
+  it.each([
+    { input: textAndImage },
+    { input: ["text only", textAndImage, { image_url: textAndImage.image_url }] },
+  ])("preserves native multimodal input $input on the wire", async ({ input }) => {
+    const provider = createProvider();
+    const session = createSession();
+    const request = {
+      model: "multimodal-embed",
+      input,
+      input_type: "document",
+      dimensions: 1024,
+      encoding_format: "base64",
+    };
+    session.request.message = request;
+    session.request.model = request.model;
+    let forwarded: unknown;
+    vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode").mockImplementationOnce(
+      async (url: string, init: RequestInit) => {
+        forwarded = await new Request(url, init).json();
+        return Response.json({ data: [], usage: { prompt_tokens: 3, total_tokens: 3 } });
+      }
+    );
+    const { doForward } = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+    };
+    const response = await doForward(session, provider, provider.url);
+    await response.text();
+
+    expect(forwarded).toEqual(request);
+  });
 });

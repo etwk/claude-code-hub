@@ -114,6 +114,7 @@ import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
 import { type DiscoveryProtocol, DiscoveryValidityParser } from "./discovery-validity";
 import { isStandardProxyEndpointPath } from "./endpoint-family-catalog";
 import {
+  isOcrEndpointPath,
   isSystemOneEndpointPath,
   normalizeEndpointPath,
   V1_ENDPOINT_PATHS,
@@ -3830,7 +3831,8 @@ export class ProxyForwarder {
           session.forwardedRequestBody = retainForwardedBody ? session.request.log : null;
 
           try {
-            isStreaming = (session.request.message as Record<string, unknown>).stream === true;
+            isStreaming =
+              !isOcrEndpointPath(requestPath) && session.request.message.stream === true;
           } catch {
             isStreaming = false;
           }
@@ -4950,6 +4952,7 @@ export class ProxyForwarder {
     const endpointPolicy = ProxyForwarder.getEndpointPolicy(session);
     if (
       isSystemOneEndpointPath(session.requestUrl.pathname) ||
+      isOcrEndpointPath(session.requestUrl.pathname) ||
       session.isStreamingHedgeDisabled()
     ) {
       return false;

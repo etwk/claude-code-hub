@@ -115,7 +115,12 @@ export class ProxySessionGuard {
       const requestMessage = session.request.message as Record<string, unknown>;
       const isCodexRequest = Array.isArray(requestMessage.input);
 
-      if (!allowRawSessionContext && codexCompletionEnabled && isCodexRequest) {
+      if (
+        !allowRawSessionContext &&
+        !session.getEndpointPolicy().bypassForwarderPreprocessing &&
+        codexCompletionEnabled &&
+        isCodexRequest
+      ) {
         const completion = await completeCodexSessionIdentifiers({
           keyId,
           headers: session.headers,
@@ -170,7 +175,7 @@ export class ProxySessionGuard {
 
       if (
         systemSettings.affinityIgnoreClientSessionId &&
-        session.getEndpointPolicy().kind === "default"
+        session.getEndpointPolicy().guardPreset === "chat"
       ) {
         const chain = computeFingerprintChain(
           session.request.message as Record<string, unknown>,

@@ -10,6 +10,7 @@ const targetEndpoints = [
   "/messages", // Claude Messages API
   "/chat/completions", // OpenAI Compatible
   "/embeddings", // OpenAI Compatible Embeddings
+  "/ocr", // OpenAI Compatible OCR
   "/rerank", // OpenAI Compatible Rerank
   "/systemone", // TypeSafe System One
   "/images", // OpenAI Compatible Images API
@@ -110,8 +111,19 @@ function endsWithSegments(haystack: string[], needle: string[]): boolean {
  */
 export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
   const normalizedPath = normalizeEndpointPath(requestUrl.pathname);
+  // Legacy query authentication is consumed at this hop, not forwarded as an
+  // upstream API key alongside the provider's Authorization header.
+  let requestSearch = requestUrl.search;
+  if (normalizedPath === V1_ENDPOINT_PATHS.OCR && requestUrl.searchParams.has("key")) {
+    const search = new URLSearchParams(requestSearch);
+    search.delete("key");
+    const query = search.toString();
+    requestSearch = query ? `?${query}` : "";
+  }
   const requestPath =
-    normalizedPath === V1_ENDPOINT_PATHS.RERANK || normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE
+    normalizedPath === V1_ENDPOINT_PATHS.RERANK ||
+    normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE ||
+    normalizedPath === V1_ENDPOINT_PATHS.OCR
       ? normalizedPath
       : requestUrl.pathname;
   try {
@@ -123,7 +135,7 @@ export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
     // 直接使用 requestPath，避免丢失子路径。
     if (requestPath === basePath || requestPath.startsWith(`${basePath}/`)) {
       baseUrlObj.pathname = requestPath;
-      baseUrlObj.search = requestUrl.search;
+      baseUrlObj.search = requestSearch;
       return baseUrlObj.toString();
     }
 
@@ -144,7 +156,7 @@ export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
 
       if (hasFullEndpoint || basePath.endsWith(endpoint) || basePath.endsWith(requestRoot)) {
         baseUrlObj.pathname = hasFullEndpoint ? basePath : basePath + suffix;
-        baseUrlObj.search = requestUrl.search;
+        baseUrlObj.search = requestSearch;
 
         logger.debug("[buildProxyUrl] Detected endpoint root in baseUrl", {
           basePath,
@@ -158,7 +170,7 @@ export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
 
       if (isVersionRootPath(basePath)) {
         baseUrlObj.pathname = `${basePath}${endpoint}${suffix}`;
-        baseUrlObj.search = requestUrl.search;
+        baseUrlObj.search = requestSearch;
 
         logger.debug("[buildProxyUrl] Detected version root in baseUrl", {
           basePath,
@@ -173,13 +185,13 @@ export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
 
     // 标准拼接：basePath + requestPath
     baseUrlObj.pathname = basePath + requestPath;
-    baseUrlObj.search = requestUrl.search;
+    baseUrlObj.search = requestSearch;
     return baseUrlObj.toString();
   } catch (error) {
     logger.error("URL构建失败:", error);
     // 降级到字符串拼接
     const normalizedBaseUrl = baseUrl.replace(/\/$/, "");
-    return `${normalizedBaseUrl}${requestPath}${requestUrl.search}`;
+    return `${normalizedBaseUrl}${requestPath}${requestSearch}`;
   }
 }
 

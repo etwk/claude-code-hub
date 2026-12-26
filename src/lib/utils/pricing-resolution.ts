@@ -41,6 +41,8 @@ export interface ResolvePricingForModelRecordsInput {
 const PROVIDER_DETAIL_FIELDS = [
   "input_cost_per_token",
   "output_cost_per_token",
+  "input_cost_per_page",
+  "input_cost_per_audio_second",
   "cache_creation_input_token_cost",
   "cache_creation_input_token_cost_above_1hr",
   "cache_read_input_token_cost",

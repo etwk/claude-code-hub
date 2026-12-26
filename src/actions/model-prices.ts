@@ -91,7 +91,9 @@ function buildManualPriceDataFromProviderPricing(
 
   return {
     ...basePriceData,
-    // Never inherit another provider's video tiers when pinning a node.
+    // Never inherit another provider's measured-unit rates when pinning a node.
+    input_cost_per_page: undefined,
+    input_cost_per_audio_second: undefined,
     video_cost_per_second: undefined,
     ...pricingNode,
     pricing: undefined,

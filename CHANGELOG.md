@@ -14,6 +14,7 @@
 
 ### 新增
 
+- OpenAI Compatible 供应商支持 `POST /v1/ocr`。可通过 `input_cost_per_page` 按实际处理页数计费，或通过 `input_cost_per_audio_second` 按 `POST /v1/audio/transcriptions` 返回的音频秒数计费。
 - 可选的异步视频 API：通过专用供应商提交最多 200 MiB 的 JSON 或 multipart 请求，查询、下载自己的视频，按分辨率和时长计费。排队中的任务可通过 `POST /v1/videos/{id}/cancel` 取消，仅已结束的任务可删除。配置见 `.env.example`。
 - 原生支持 `POST /v1/systemone`：通过 OpenAI Compatible 供应商转发 TypeSafe JSON
   及实验性图片 multipart 请求，保留嵌套应用字段和二进制图片；沿用认证、模型白名单、

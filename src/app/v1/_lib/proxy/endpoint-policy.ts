@@ -1,6 +1,6 @@
 import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "./endpoint-paths";
 
-export type EndpointGuardPreset = "chat" | "raw_passthrough";
+export type EndpointGuardPreset = "chat" | "native" | "raw_passthrough";
 
 export type EndpointPoolStrictness = "inherit" | "strict";
 
@@ -32,6 +32,17 @@ const DEFAULT_ENDPOINT_POLICY: EndpointPolicy = Object.freeze({
   bypassSpecialSettings: false,
   bypassResponseRectifier: false,
   endpointPoolStrictness: "inherit",
+});
+
+// Keep normal access, provider selection, rate limits, retries and metering while
+// transporting native JSON without chat-oriented request/response rewriting.
+const NATIVE_OCR_ENDPOINT_POLICY: EndpointPolicy = Object.freeze({
+  ...DEFAULT_ENDPOINT_POLICY,
+  guardPreset: "native",
+  bypassRequestFilters: true,
+  bypassForwarderPreprocessing: true,
+  bypassSpecialSettings: true,
+  bypassResponseRectifier: true,
 });
 
 const RAW_PASSTHROUGH_ENDPOINT_POLICY: EndpointPolicy = Object.freeze({
@@ -79,5 +90,7 @@ export function resolveEndpointPolicy(pathname: string): EndpointPolicy {
     return RAW_PASSTHROUGH_ENDPOINT_POLICY;
   }
 
-  return DEFAULT_ENDPOINT_POLICY;
+  return normalizedPath === V1_ENDPOINT_PATHS.OCR
+    ? NATIVE_OCR_ENDPOINT_POLICY
+    : DEFAULT_ENDPOINT_POLICY;
 }

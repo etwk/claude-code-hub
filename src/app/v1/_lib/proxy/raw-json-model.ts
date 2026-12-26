@@ -35,6 +35,13 @@ export function rewriteRawJsonModel(buffer: ArrayBuffer, model: string): ArrayBu
   return result.buffer;
 }
 
+/** Reject ambiguously routed native uploads before forwarding raw JSON to another parser. */
+export function hasDuplicateRawJsonModel(buffer: ArrayBuffer): boolean {
+  let models = 0;
+  visitModelValues(new Uint8Array(buffer), () => models++);
+  return models > 1;
+}
+
 function visitModelValues(bytes: Uint8Array, visit: (start: number, end: number) => void): void {
   // TextDecoder accepts a UTF-8 BOM at the parsing boundary; preserve it here.
   const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;

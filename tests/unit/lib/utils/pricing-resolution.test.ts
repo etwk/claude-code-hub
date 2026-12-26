@@ -183,6 +183,62 @@ describe("resolvePricingForModelRecords", () => {
     expect(resolved?.priceData.output_cost_per_token_above_200k_tokens).toBeUndefined();
   });
 
+  test.each([
+    {
+      key: "openai",
+      name: "OpenAI",
+      url: "https://api.openai.com/v1",
+      selectedRates: { input_cost_per_page: 0.003, video_cost_per_second: { large: 2 } },
+      absentFields: ["input_cost_per_audio_second"],
+    },
+    {
+      key: "openrouter",
+      name: "OpenRouter",
+      url: "https://openrouter.ai/api/v1",
+      selectedRates: { input_cost_per_audio_second: 0.0001 },
+      absentFields: ["input_cost_per_page", "video_cost_per_second"],
+    },
+  ])(
+    "$name does not inherit stale measured rates from the default provider",
+    ({ key, name, url, selectedRates, absentFields }) => {
+      const modelName = "specialist";
+      const cloudRecord = makeRecord(
+        modelName,
+        {
+          input_cost_per_page: 0.02,
+          input_cost_per_audio_second: 0.004,
+          input_cost_per_request: 0.1,
+          video_cost_per_second: { small: 4 },
+          pricing: {
+            openai: {
+              input_cost_per_page: 0.003,
+              video_cost_per_second: { large: 2 },
+            },
+            openrouter: {
+              input_cost_per_audio_second: 0.0001,
+            },
+          },
+        },
+        "cloud"
+      );
+      const resolved = resolvePricingForModelRecords({
+        provider: { id: 1, name, url } as never,
+        primaryModelName: modelName,
+        fallbackModelName: null,
+        primaryRecord: cloudRecord,
+        fallbackRecord: null,
+      });
+
+      expect(resolved).toMatchObject({
+        resolvedPricingProviderKey: key,
+        priceData: { ...selectedRates, input_cost_per_request: 0.1 },
+      });
+      for (const field of absentFields) {
+        expect(resolved?.priceData).not.toHaveProperty(field);
+      }
+    }
+  );
+
   test("provider merge keeps shared top-level request fees and long_context_pricing", () => {
     const cloudRecord = makeRecord("gpt-5.5", {
       mode: "responses",

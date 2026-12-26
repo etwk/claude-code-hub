@@ -23,6 +23,10 @@ export interface ModelPriceData {
   input_cost_per_token?: number;
   output_cost_per_token?: number;
   input_cost_per_request?: number; // 按次调用固定费用（与 token 费用叠加）
+  /** USD per processed OCR page. */
+  input_cost_per_page?: number;
+  /** USD per second of decoded input audio. */
+  input_cost_per_audio_second?: number;
   // USD per generated second, keyed by the model's resolution tier.
   video_cost_per_second?: Record<string, number>;
 

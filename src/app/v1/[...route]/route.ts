@@ -7,6 +7,12 @@ import {
   handleCodexModels,
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
+import {
+  isOcrEndpointPath,
+  normalizeEndpointPath,
+  V1_ENDPOINT_PATHS,
+} from "@/app/v1/_lib/proxy/endpoint-paths";
+import { ProxyResponses } from "@/app/v1/_lib/proxy/responses";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
 import { isReservedVideoPath } from "@/app/v1/_lib/video/config";
 import { handleVideo } from "@/app/v1/_lib/video/handler";
@@ -56,11 +62,36 @@ app.post("/responses", handleProxyRequest);
 // 内部健康自检端点（不走 proxy，仅验证 Hono 中间件链可用）
 app.get("/_ping", (c) => c.json({ status: "pong" }));
 
-// Opt-in: these requests must never enter the whole-body chat parser, replay or retry loop.
 app.all("*", async (c) => {
+  // Match before generic dispatch using the raw URL, not Hono's decoded route path.
+  const pathname = new URL(c.req.url).pathname;
+  if (isOcrEndpointPath(pathname)) {
+    if (c.req.method === "POST") return handleProxyRequest(c);
+    const response = ProxyResponses.buildError(405, "OCR requires POST", "invalid_request_error");
+    response.headers.set("Allow", "POST");
+    return response;
+  }
+  // An upstream may decode a path that the generic proxy treats as opaque. Do not
+  // let encoded aliases or OCR subpaths reach it through the unknown/MCP route.
+  let decodedPath = pathname;
+  if (pathname.includes("%")) {
+    try {
+      decodedPath = decodeURIComponent(pathname);
+    } catch {
+      // Keep unrelated opaque paths on the existing fallback route.
+    }
+  }
+  const ocrCandidate = normalizeEndpointPath(decodedPath.replace(/\/{2,}/g, "/"));
+  if (
+    ocrCandidate === V1_ENDPOINT_PATHS.OCR ||
+    ocrCandidate.startsWith(`${V1_ENDPOINT_PATHS.OCR}/`)
+  ) {
+    return ProxyResponses.buildError(404, "Unknown OCR endpoint", "invalid_request_error");
+  }
+  // Opt-in: video requests must never enter the whole-body chat parser, replay or retry loop.
   if (
     (process.env.VIDEO_MODEL_ID || process.env.VIDEO_PROVIDER_ID) &&
-    isReservedVideoPath(new URL(c.req.url).pathname)
+    isReservedVideoPath(pathname)
   ) {
     return handleVideo(c);
   }
