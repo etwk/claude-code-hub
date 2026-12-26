@@ -66,10 +66,10 @@ async function lockBudget(tx: Transaction, providerId: number, userId: number) {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtext('video:user'), ${userId})`);
 }
 
-type RequestedSpec = Pick<VideoMetadata, "seconds" | "size">;
+type RequestedSpec = Required<Pick<VideoMetadata, "seconds" | "size">>;
 
 // Includes reservations where POST succeeded upstream but we never received its ID.
-// Compare only explicit dimensions; the original row owns any omitted defaults.
+// Check the effective dimensions of the outgoing request before releasing its last bytes.
 async function leaseExisting(
   tx: Transaction,
   actor: VideoActor,
@@ -90,20 +90,25 @@ async function leaseExisting(
     .for("update");
   if (!existing) return null;
   const { row } = existing;
-  const raw = requested.seconds ?? row.seconds;
+  const raw = requested.seconds;
   const duration = typeof raw === "string" && /^\+?\d+$/.test(raw.trim()) ? Number(raw) : raw;
   if (
     row.userId !== actor.user.id ||
     row.keyId !== actor.key.id ||
     row.providerId !== actor.provider.id ||
     row.model !== actor.model ||
-    row.seconds !== duration ||
-    row.size !== (requested.size || row.size).trim().toLowerCase() ||
     row.deletedAt ||
     row.deleteRequested ||
     existing.expiring
   ) {
     conflict();
+  }
+  if (row.seconds !== duration || row.size !== requested.size.trim().toLowerCase()) {
+    throw new VideoError(
+      409,
+      `Retry with the original seconds=${row.seconds} and size=${row.size} explicitly, or use a new Idempotency-Key.`,
+      "idempotency_conflict"
+    );
   }
   if (!existing.available) busy();
   await tx
@@ -134,7 +139,7 @@ export async function reserveJob(
   const timezone = await resolveSystemTimezone();
   return db.transaction(async (tx) => {
     await lockBudget(tx, providerId, userId);
-    const replay = await leaseExisting(tx, actor, id, admission, submissionToken);
+    const replay = await leaseExisting(tx, actor, id, quote, submissionToken);
     if (replay) return replay;
 
     const [held] = await tx

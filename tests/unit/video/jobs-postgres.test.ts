@@ -214,10 +214,12 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
 
   test("keeps the first admission if another caller wins while pricing a new key", async () => {
     const replay = await jobs.reserveJob(owner, "concurrent-defaults", {
+      seconds: quote.seconds,
+      size: quote.size,
       quote: async () => {
         const winner = await jobs.reserveJob(owner, "concurrent-defaults", quote);
         await jobs.releaseSubmission(winner);
-        return { ...quote, size: "480x640", seconds: 7, costUsd: "9" };
+        return { ...quote, costUsd: "9" };
       },
     });
     expect(replay).toMatchObject({
@@ -236,7 +238,11 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     });
     await jobs.releaseSubmission(matched);
     await expect(
-      jobs.reserveJob(otherKey, replay.id, { quote: unavailable })
+      jobs.reserveJob(otherKey, replay.id, {
+        seconds: quote.seconds,
+        size: quote.size,
+        quote: unavailable,
+      })
     ).rejects.toMatchObject({ status: 409 });
     expect(unavailable).not.toHaveBeenCalled();
   });
@@ -432,6 +438,32 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     expect(await jobs.findJob(owner, job.id)).toMatchObject({ status: "in_progress" });
     await jobs.updateJob(job, completed);
     expect(await sql`SELECT cost_usd FROM usage_ledger`).toEqual([{ cost_usd: quote.costUsd }]);
+  });
+
+  test("rejects mismatched provider dimensions before binding or settling a job", async () => {
+    // Load against the temporary database so the real settlement path is exercised.
+    const { syncVideo } = await import("@/app/v1/_lib/video/sync");
+    const pending = await jobs.reserveJob(owner, "drift", quote);
+    const data = {
+      ...completed,
+      object: "video",
+      model: owner.model,
+      seconds: quote.seconds,
+      size: quote.size,
+    };
+    await expect(syncVideo(pending, { ...data, seconds: 7 })).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(await jobs.findJob(owner, pending.id)).toBeNull();
+    const bound = await jobs.updateJob(pending, queued);
+    await expect(syncVideo(bound, { ...data, size: "480x640" })).rejects.toMatchObject({
+      status: 502,
+    });
+    expect(await jobs.findJob(owner, pending.id)).toMatchObject({ status: "queued" });
+    expect(await sql`SELECT id FROM usage_ledger`).toEqual([]);
+    expect(trackCost).not.toHaveBeenCalled();
+    expect(await syncVideo(bound, data)).toMatchObject({ status: "completed" });
+    expect(trackCost).toHaveBeenCalledOnce();
   });
 
   test("keeps cancellation terminal under repeated updates and releases the hold without charging", async () => {
@@ -703,7 +735,13 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       expect(await model.json()).toMatchObject({
         video: { seconds: { default: 7 }, default_size: "480x640" },
       });
-      for (const change of [{ seconds: 7 }, { size: "480x640" }]) {
+      for (const change of [
+        {},
+        { seconds: quote.seconds },
+        { size: quote.size },
+        { seconds: 7, size: quote.size },
+        { seconds: quote.seconds, size: "480x640" },
+      ]) {
         const different = JSON.stringify({ model: owner.model, prompt: "test", ...change });
         const mismatch = await app.request("/v1/videos", {
           method: "POST",
@@ -711,10 +749,26 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
           headers: { ...headers, "content-length": String(Buffer.byteLength(different)) },
         });
         expect(mismatch.status).toBe(409);
-        expect(await mismatch.json()).toMatchObject({ error: { code: "idempotency_conflict" } });
+        expect(await mismatch.json()).toMatchObject({
+          error: {
+            code: "idempotency_conflict",
+            message: expect.stringContaining("seconds=5 and size=640x480"),
+          },
+        });
       }
+      expect(received).toEqual([id]);
+      const explicit = JSON.stringify({
+        model: owner.model,
+        prompt: "test",
+        seconds: quote.seconds,
+        size: quote.size,
+      });
       for (let i = 0; i < 2; i++) {
-        const response = await app.request("/v1/videos", { method: "POST", body, headers });
+        const response = await app.request("/v1/videos", {
+          method: "POST",
+          body: explicit,
+          headers: { ...headers, "content-length": String(Buffer.byteLength(explicit)) },
+        });
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({
           status: "queued",
@@ -723,6 +777,7 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
           seconds: String(quote.seconds),
         });
       }
+      expect((await app.request("/v1/videos", { method: "POST", body, headers })).status).toBe(409);
       expect(received).toEqual([id, id, id]);
       changedDefaults = false;
       provider.updatedAt = new Date(2);

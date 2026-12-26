@@ -27,10 +27,8 @@ function parseUpdate(job: VideoJob, data: Record<string, unknown>): VideoUpdate 
   if (
     data.object !== "video" ||
     data.model !== job.model ||
-    typeof data.size !== "string" ||
-    !/^[1-9]\d{0,8}x[1-9]\d{0,8}$/.test(data.size) ||
-    (typeof data.seconds !== "string" && typeof data.seconds !== "number") ||
-    !/^[1-9]\d{0,9}$/.test(String(data.seconds)) ||
+    data.size !== job.size ||
+    (data.seconds !== job.seconds && data.seconds !== String(job.seconds)) ||
     typeof id !== "string" ||
     !/^[a-zA-Z0-9_-]{1,128}$/.test(id) ||
     (job.upstreamId && job.upstreamId !== id) ||
@@ -63,11 +61,8 @@ export function publicVideo(job: VideoJob, data?: Record<string, unknown>) {
     model: job.model,
     status: job.status,
     progress: job.progress,
-    // Defaults can change at the provider after admission. Never lose a valid
-    // upstream ID or reprice an accepted job. Polls show the delivered spec,
-    // while the durable quote remains the user's agreed billing basis.
-    seconds: String(data?.seconds ?? job.seconds),
-    size: data?.size ?? job.size,
+    seconds: String(job.seconds),
+    size: job.size,
     created_at: job.createdAt,
     completed_at: job.completedAt,
     expires_at: job.expiresAt,

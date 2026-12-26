@@ -59,8 +59,12 @@ async function submit(actor: VideoActor, request: Request) {
       async (metadata) => {
         if (metadata.model !== actor.model) throw new VideoError(400, "Unsupported video model.");
         await checkVideoPrompt(actor, metadata.prompt);
+        // The upload is forwarded byte-for-byte. Omitted values will use the
+        // provider's current defaults, not necessarily those of a prior POST.
+        const defaults =
+          metadata.seconds == null || !metadata.size ? await videoRules(actor, signal) : null;
         const quote = async () => {
-          const spec = resolveVideoSpec(await videoRules(actor, signal), metadata);
+          const spec = resolveVideoSpec(defaults ?? (await videoRules(actor, signal)), metadata);
           const price = await quoteVideo(actor, spec.seconds, spec.size, spec.tier);
           signal.throwIfAborted();
           return price;
@@ -70,7 +74,11 @@ async function submit(actor: VideoActor, request: Request) {
           actor,
           id,
           request.headers.has("idempotency-key")
-            ? { seconds: metadata.seconds, size: metadata.size, quote }
+            ? {
+                seconds: metadata.seconds ?? defaults!.seconds.default,
+                size: metadata.size || defaults!.default_size,
+                quote,
+              }
             : await quote()
         );
         await reservation;
