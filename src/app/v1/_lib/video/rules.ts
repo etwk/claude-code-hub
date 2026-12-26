@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { TTLMap } from "@/lib/cache/ttl-map";
 import { fetchVideo, invalidVideoResponse, readVideoJson } from "./client";
@@ -26,7 +27,9 @@ const rulesSchema = z.object({
 export type VideoRules = z.infer<typeof rulesSchema>;
 
 // Pricing depends on this snapshot. Never fall back to expired or partial rules.
-const cache = new TTLMap<string, VideoRules>({ ttlMs: 30_000, maxSize: 16 });
+const maxEntries = 16;
+const cache = new TTLMap<string, VideoRules>({ ttlMs: 30_000, maxSize: maxEntries });
+const inFlight = new Map<string, Promise<VideoRules>>();
 
 /** Each size must have exactly one price tier, and defaults must work at every size. */
 function parseRules(video: unknown) {
@@ -51,19 +54,46 @@ function parseRules(video: unknown) {
   return rules;
 }
 
-export async function videoRules({ provider, model }: VideoActor, signal: AbortSignal) {
-  signal.throwIfAborted();
-  const key = JSON.stringify([provider.id, provider.url, provider.updatedAt, model]);
-  const cached = cache.get(key);
-  if (cached) return cached;
-
+async function discover(provider: VideoActor["provider"], model: string, signal: AbortSignal) {
   const path = `/v1/models/${encodeURIComponent(model)}`;
   const response = await fetchVideo(provider, path, { method: "GET", signal });
   const data = await readVideoJson(response);
   if (data.object !== "model" || data.id !== model) throw invalidVideoResponse();
-  const rules = parseRules(data.video);
-  cache.set(key, rules);
-  return rules;
+  return parseRules(data.video);
+}
+
+// A caller can stop waiting, but cannot cancel another user's discovery or extend its deadline.
+function waitForRules(pending: Promise<VideoRules>, signal: AbortSignal): Promise<VideoRules> {
+  const { promise, resolve, reject } = Promise.withResolvers<VideoRules>();
+  const abort = () => reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  pending.then(resolve, reject);
+  return promise.finally(() => signal.removeEventListener("abort", abort));
+}
+
+export async function videoRules({ provider, model }: VideoActor, signal: AbortSignal) {
+  signal.throwIfAborted();
+  // Share only the same upstream identity. Retain neither credentials nor caller data in keys.
+  const key = createHash("sha256")
+    .update(JSON.stringify([provider.id, provider.url, provider.updatedAt, model]))
+    .update(provider.key)
+    .digest("hex");
+  const cached = cache.get(key);
+  if (cached) return cached;
+
+  let pending = inFlight.get(key);
+  if (!pending) {
+    if (inFlight.size >= maxEntries) throw new VideoError(503, "Video discovery is busy.");
+    const deadline = AbortSignal.timeout(10_000);
+    pending = waitForRules(discover(provider, model, deadline), deadline)
+      .then((rules) => {
+        cache.set(key, rules);
+        return rules;
+      })
+      .finally(() => inFlight.delete(key));
+    inFlight.set(key, pending);
+  }
+  return waitForRules(pending, signal);
 }
 
 export function resolveVideoSpec(rules: VideoRules, meta: VideoMetadata) {

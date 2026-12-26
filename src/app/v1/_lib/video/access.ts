@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { normalizeAllowedModelRule } from "@/lib/allowed-model-rules";
+import { TTLMap } from "@/lib/cache/ttl-map";
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
 import { RateLimitService } from "@/lib/rate-limit";
 import { sensitiveWordDetector } from "@/lib/sensitive-word-detector";
@@ -17,6 +18,21 @@ import { ProxySession } from "../proxy/session";
 import { ProxyVersionGuard } from "../proxy/version-guard";
 import { videoModelId, videoProviderId } from "./config";
 import { type VideoActor, VideoError } from "./types";
+
+// A downstream hub can discover capabilities while submitting at RPM 1. Give discovery
+// its own bounded per-worker user counter; never refresh the minute on subsequent hits.
+const discoveryWindows = new TTLMap<number, { count: number }>({ ttlMs: 60_000, maxSize: 4096 });
+
+function admitDiscovery(userId: number, limit: number): boolean {
+  const window = discoveryWindows.get(userId);
+  if (!window) {
+    discoveryWindows.set(userId, { count: 1 });
+    return true;
+  }
+  if (window.count >= limit) return false;
+  window.count++;
+  return true;
+}
 
 async function openAIProvider(id: number): Promise<Provider | null> {
   const provider = await findProviderById(id);
@@ -101,12 +117,13 @@ export async function authorizeVideo(c: Context, create: boolean): Promise<Video
 
   // Outstanding jobs and dollar reservations are enforced transactionally at submission.
   // Do not register a chat session or put a video body in the proxy's audit/replay pipeline.
-  // A second gateway may fetch model capabilities while its POST is still
-  // uploading. Discovery is not another inference; keep the ACL above.
-  const discovery = c.req.method === "GET" && new URL(c.req.url).pathname.startsWith("/v1/models/");
-  if (!discovery && user.rpm && user.rpm > 0) {
-    const rpm = await RateLimitService.checkRpmLimit(user.id, "user", user.rpm);
-    if (!rpm.allowed) return ProxyResponses.buildError(429, "Request rate limit exceeded.");
+  if (user.rpm && user.rpm > 0) {
+    const discovery =
+      c.req.method === "GET" && session.requestUrl.pathname.startsWith("/v1/models/");
+    const allowed = discovery
+      ? admitDiscovery(user.id, user.rpm)
+      : (await RateLimitService.checkRpmLimit(user.id, "user", user.rpm)).allowed;
+    if (!allowed) return ProxyResponses.buildError(429, "Request rate limit exceeded.");
   }
   return { user, key, provider, model };
 }
