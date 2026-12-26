@@ -49,6 +49,11 @@ export function createBudgetLease(params: BudgetLease): BudgetLease {
   return { ...params };
 }
 
+/** Maximum invalidated video window expiry. Keep this outside cost-cache scans. */
+export function fixed5hResetFenceKey(costKey: string): string {
+  return `cch:fixed5h-reset:${costKey}`;
+}
+
 /**
  * Build Redis key for a lease
  * Format: lease:{entityType}:{entityId}:{window}

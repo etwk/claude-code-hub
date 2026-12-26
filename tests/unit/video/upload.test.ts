@@ -472,15 +472,51 @@ describe("video upload deadlines and slots", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it("does not renew a maximum-size upload on the small-upload progress floor", async () => {
+    const { source, cancel, response } = sender(1, 200 * 1024 * 1024);
+    source.enqueue(Buffer.of(32));
+    const floor = Buffer.alloc(256 * 1024, 32);
+    for (let i = 0; i < 2; i++) {
+      await vi.advanceTimersByTimeAsync(6_000);
+      source.enqueue(floor);
+    }
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect((await response).status).toBe(408);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("requires the same stride late in the upload and bounds the last partial window", async () => {
+    const half = Buffer.alloc(160 * 1024, 32);
+    const { source, cancel, response } = sender(1, 18 * 2 * half.length - 1);
+    source.enqueue(Buffer.of(32));
+    // Reach each milestone just before its deadline, including the first preflight byte.
+    for (let i = 0; i < 17; i++) {
+      await vi.advanceTimersByTimeAsync(7_400);
+      source.enqueue(half);
+      await vi.advanceTimersByTimeAsync(7_400);
+      source.enqueue(i === 0 ? half.subarray(1) : half);
+    }
+    await vi.advanceTimersByTimeAsync(7_400);
+    source.enqueue(half);
+    await vi.advanceTimersByTimeAsync(7_400);
+    source.enqueue(half.subarray(2)); // one byte short, despite continuing traffic
+    expect(cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(200);
+    expect((await response).status).toBe(408);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
   it("renews on substantive progress but still requires EOF after the declared length", async () => {
     const bytes = Buffer.alloc(256 * 1024, 32);
-    const { source, response } = sender(1, bytes.length + VALID.length + 1);
+    const { source, response, cancel } = sender(1, bytes.length + VALID.length + 1);
     source.enqueue(Buffer.of(32));
     await vi.advanceTimersByTimeAsync(8_000);
     source.enqueue(bytes);
     await vi.advanceTimersByTimeAsync(8_000);
     source.enqueue(VALID);
-    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(cancel).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
     expect((await response).status).toBe(408);
   });
 

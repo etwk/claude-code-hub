@@ -255,7 +255,13 @@ describe("resetUser5hLimitOnly", () => {
         "@/app/[locale]/dashboard/_components/user/actions/reset-user-5h-limit"
       );
       expect(await resetUser5hLimitOnly(123)).toEqual({ ok: true, data: { resetMode: "fixed" } });
-      expect(clearUser5hCostCacheMock).toHaveBeenCalledWith({ userId: 123, resetMode: "fixed" });
+      expect(clearUser5hCostCacheMock).toHaveBeenCalledWith({
+        userId: 123,
+        resetMode: "fixed",
+        fixedResetAt: enabled
+          ? updateUserCostResetMarkersMock.mock.calls[0][1].limit5hCostResetAt
+          : undefined,
+      });
       if (enabled) {
         expect(updateUserCostResetMarkersMock).toHaveBeenCalledWith(123, {
           limit5hCostResetAt: expect.any(Date),

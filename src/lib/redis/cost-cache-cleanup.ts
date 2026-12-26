@@ -1,5 +1,5 @@
 import { logger } from "@/lib/logger";
-import { buildLeaseKey } from "@/lib/rate-limit/lease";
+import { buildLeaseKey, fixed5hResetFenceKey } from "@/lib/rate-limit/lease";
 import { getRedisClient } from "@/lib/redis";
 import { getKeyActiveSessionsKey, getUserActiveSessionsKey } from "@/lib/redis/active-session-keys";
 import { scanPattern } from "@/lib/redis/scan-helper";
@@ -33,6 +33,7 @@ export interface ClearSingleProviderCostCacheOptions {
 export interface ClearUser5hCostCacheOptions {
   userId: number;
   resetMode: "fixed" | "rolling";
+  fixedResetAt?: Date;
 }
 
 export interface ClearUser5hCostCacheResult {
@@ -259,6 +260,16 @@ export async function clearUserCostCache(
   };
 }
 
+// A pre-reset window cannot end later than resetAt + 5h. Publish this fence
+// atomically with deletion, and expire it when all stale callbacks expire.
+const RESET_FIXED_VIDEO_WINDOW_LUA = `
+  local previous = tonumber(redis.call('GET', KEYS[3]) or '0')
+  if previous >= tonumber(ARGV[1]) then return 0 end
+  redis.call('SET', KEYS[3], ARGV[1])
+  redis.call('PEXPIREAT', KEYS[3], ARGV[1])
+  return redis.call('DEL', KEYS[1], KEYS[2])
+`;
+
 export async function clearUser5hCostCache(
   options: ClearUser5hCostCacheOptions
 ): Promise<ClearUser5hCostCacheResult | null> {
@@ -274,8 +285,19 @@ export async function clearUser5hCostCache(
   const leaseKey = buildLeaseKey("user", userId, "5h", resetMode);
   const pipeline = redis.pipeline();
 
-  pipeline.del(costKey);
-  pipeline.del(leaseKey);
+  if (resetMode === "fixed" && options.fixedResetAt) {
+    pipeline.eval(
+      RESET_FIXED_VIDEO_WINDOW_LUA,
+      3,
+      costKey,
+      leaseKey,
+      fixed5hResetFenceKey(costKey),
+      options.fixedResetAt.getTime() + 5 * 60 * 60 * 1000
+    );
+  } else {
+    pipeline.del(costKey);
+    pipeline.del(leaseKey);
+  }
 
   try {
     const results = await pipeline.exec();
