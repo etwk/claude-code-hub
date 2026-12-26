@@ -8,6 +8,8 @@ import {
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
+import { isReservedVideoPath } from "@/app/v1/_lib/video/config";
+import { handleVideo } from "@/app/v1/_lib/video/handler";
 import { withDataDbScope } from "@/drizzle/db";
 import { logger } from "@/lib/logger";
 import { sensitiveWordDetector } from "@/lib/sensitive-word-detector";
@@ -54,8 +56,16 @@ app.post("/responses", handleProxyRequest);
 // 内部健康自检端点（不走 proxy，仅验证 Hono 中间件链可用）
 app.get("/_ping", (c) => c.json({ status: "pong" }));
 
-// Claude API 和其他所有请求（fallback）
-app.all("*", handleProxyRequest);
+// Opt-in: these requests must never enter the whole-body chat parser, replay or retry loop.
+app.all("*", async (c) => {
+  if (
+    (process.env.VIDEO_MODEL_ID || process.env.VIDEO_PROVIDER_ID) &&
+    isReservedVideoPath(new URL(c.req.url).pathname)
+  ) {
+    return handleVideo(c);
+  }
+  return handleProxyRequest(c);
+});
 
 export { app as v1App };
 

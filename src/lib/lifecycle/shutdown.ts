@@ -191,6 +191,12 @@ export async function runApplicationCleanup(
       clearTimeout(asyncTasksWarningTimer);
     }
 
+    if (process.env.VIDEO_PROVIDER_ID && process.env.VIDEO_MODEL_ID) {
+      // Shutdown state also runs in edge contexts; the worker requires Node streams.
+      const { stopVideoReconciler } = await import("@/app/v1/_lib/video/reconciler");
+      await awaitWithWarning(stopVideoReconciler(), stepMs, "stopVideoReconciler");
+    }
+
     // 7a. 可用性投影 worker 在 closeDbPools 前必须真正停住（含 backfill / 在飞 batch）。
     //     超时只告警，不能 detach；否则会在投影事务进行中关掉 DB。
     const availProjWarningTimer = setTimeout(() => {

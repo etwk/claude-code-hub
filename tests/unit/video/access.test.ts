@@ -1,0 +1,292 @@
+import { Hono } from "hono";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  handleAvailableModels,
+  handleOpenAICompatibleModels,
+} from "@/app/v1/_lib/models/available-models";
+import { authorizeVideo, checkVideoPrompt, videoProvider } from "@/app/v1/_lib/video/access";
+import type { VideoActor } from "@/app/v1/_lib/video/types";
+import type { Key } from "@/types/key";
+import type { Provider } from "@/types/provider";
+import type { User } from "@/types/user";
+
+const mocks = vi.hoisted(() => ({
+  resolveKey: vi.fn(),
+  find: vi.fn(),
+  all: vi.fn(),
+  rpm: vi.fn(),
+  upstream: vi.fn(),
+  detect: vi.fn(),
+  getStats: vi.fn(),
+  reload: vi.fn(),
+  warn: vi.fn(),
+}));
+vi.mock("@/repository/key", () => ({ resolveApiKeyAuthOutcome: mocks.resolveKey }));
+vi.mock("@/repository/user", () => ({ markUserExpired: async () => {} }));
+vi.mock("@/repository/provider", () => ({
+  findProviderById: mocks.find,
+  findAllProviders: mocks.all,
+}));
+vi.mock("@/lib/ip", () => ({ getClientIpWithFreshSettings: async () => null }));
+vi.mock("@/lib/logger", () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: mocks.warn, error: vi.fn() },
+}));
+vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: async () => "UTC" }));
+vi.mock("@/lib/rate-limit", () => ({ RateLimitService: { checkRpmLimit: mocks.rpm } }));
+vi.mock("@/lib/sensitive-word-detector", () => ({
+  sensitiveWordDetector: { detect: mocks.detect, getStats: mocks.getStats, reload: mocks.reload },
+}));
+vi.mock("@/repository/system-config", () => ({
+  getSystemSettings: async () => ({ enableClientVersionCheck: false }),
+}));
+vi.mock("@/lib/proxy-agent", () => ({ createProxyAgentForProvider: () => undefined }));
+vi.mock("undici", () => ({ request: mocks.upstream }));
+
+const app = new Hono();
+app.get("/v1/models", handleAvailableModels);
+app.get("/v1/chat/models", handleOpenAICompatibleModels);
+app.get("/v1/models/:model", async (c) => {
+  const result = await authorizeVideo(c, false);
+  return result instanceof Response ? result : c.json({ id: result.model });
+});
+app.all("/v1/videos", async (c) => {
+  const result = await authorizeVideo(c, c.req.method === "POST");
+  if (result instanceof Response) return result;
+  return c.json({
+    user: result.user.id,
+    key: result.key.id,
+    provider: result.provider.id,
+    model: result.model,
+    consumed: c.req.raw.bodyUsed,
+  });
+});
+const headers = { "x-api-key": "unit", "user-agent": "example-sdk/1" };
+const create = () => app.request("/v1/videos", { headers, method: "POST", body: "unread" });
+const read = () => app.request("/v1/videos", { headers });
+async function list(path = "/v1/models") {
+  const response = await app.request(path, { headers });
+  expect(response.status).toBe(200);
+  const body = (await response.json()) as { data: { id: string }[] };
+  return body.data.map((entry) => entry.id);
+}
+
+const model = "example-video";
+let actor: VideoActor;
+beforeEach(() => {
+  vi.stubEnv("VIDEO_PROVIDER_ID", "8");
+  vi.stubEnv("VIDEO_MODEL_ID", model);
+  actor = {
+    user: { id: 2, isEnabled: true, rpm: 20, providerGroup: "other" } as User,
+    key: { id: 3, providerGroup: "default,studio" } as Key,
+    provider: {
+      id: 8,
+      providerType: "openai-compatible",
+      isEnabled: true,
+      groupTag: "studio",
+      allowedModels: [{ matchType: "exact", pattern: model }, "unrelated"],
+      allowedClients: ["example-sdk"],
+      url: "https://example.invalid",
+    } as Provider,
+    model,
+  };
+  mocks.resolveKey.mockResolvedValue({ ok: true, user: actor.user, key: actor.key });
+  mocks.find.mockResolvedValue(actor.provider);
+  mocks.all.mockResolvedValue([
+    actor.provider,
+    { ...actor.provider, id: 7, groupTag: "default", allowedModels: ["chat", model] },
+  ]);
+  mocks.rpm.mockResolvedValue({ allowed: true });
+  mocks.getStats.mockReturnValue({ lastReloadTime: 1 });
+  mocks.detect.mockReturnValue({ matched: false });
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
+});
+
+describe("video authorization", () => {
+  it("pins the actor through the same key scope and case-insensitive user ACL before reading bytes", async () => {
+    actor.user.allowedModels = [model.toUpperCase()];
+    actor.user.allowedClients = ["example*"];
+    const response = await create();
+    expect(await response.json()).toEqual({ user: 2, key: 3, provider: 8, model, consumed: false });
+    expect(mocks.rpm).toHaveBeenCalledWith(2, "user", 20);
+    expect(mocks.rpm).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects missing and conflicting credentials, expired users and disabled keys before lookup", async () => {
+    expect((await app.request("/v1/videos")).status).toBe(401);
+    expect(
+      (
+        await app.request("/v1/videos", {
+          headers: { ...headers, "x-goog-api-key": "conflicting" },
+        })
+      ).status
+    ).toBe(401);
+    mocks.resolveKey.mockResolvedValueOnce({ ok: false, reason: "key_disabled" });
+    expect((await create()).status).toBe(401);
+    actor.user.expiresAt = new Date(0);
+    expect((await read()).status).toBe(401);
+    expect(mocks.find).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (actor: VideoActor) => void]>([
+    [
+      "user model ACL",
+      (a) => {
+        a.user.allowedModels = ["chat"];
+      },
+    ],
+    [
+      "user client allowlist",
+      (a) => {
+        a.user.allowedClients = ["other"];
+      },
+    ],
+    [
+      "user client blocklist",
+      (a) => {
+        a.user.blockedClients = ["example-sdk"];
+      },
+    ],
+    [
+      "provider client blocklist",
+      (a) => {
+        a.provider.blockedClients = ["example*"];
+      },
+    ],
+    [
+      "provider client allowlist",
+      (a) => {
+        a.provider.allowedClients = ["other"];
+      },
+    ],
+    [
+      "group mismatch",
+      (a) => {
+        a.provider.groupTag = "other";
+      },
+    ],
+    [
+      "default-only key",
+      (a) => {
+        a.key.providerGroup = null;
+        a.user.providerGroup = "studio";
+      },
+    ],
+    [
+      "missing explicit provider model",
+      (a) => {
+        a.provider.allowedModels = null;
+      },
+    ],
+    [
+      "different provider model",
+      (a) => {
+        a.provider.allowedModels = ["other"];
+      },
+    ],
+    [
+      "broad provider pattern",
+      (a) => {
+        a.provider.allowedModels = [{ matchType: "prefix", pattern: "example-" }];
+      },
+    ],
+  ])("protects submissions, reads, and catalog visibility: %s", async (_label, deny) => {
+    deny(actor);
+    expect((await create()).status).toBe(403);
+    expect((await read()).status).toBe(403);
+    expect(await list()).not.toContain(model);
+    expect(mocks.rpm).not.toHaveBeenCalled();
+    expect(mocks.upstream).not.toHaveBeenCalled();
+  });
+
+  it("authenticates capability requests without spending a submission RPM", async () => {
+    actor.user.rpm = 1;
+    expect((await app.request(`/v1/models/${model}`, { headers })).status).toBe(200);
+    expect(mocks.rpm).not.toHaveBeenCalled();
+    actor.user.allowedModels = ["chat"];
+    expect((await app.request(`/v1/models/${model}`, { headers })).status).toBe(403);
+  });
+
+  it("throttles submission and polling through the user RPM counter", async () => {
+    mocks.rpm.mockResolvedValue({ allowed: false });
+    expect((await create()).status).toBe(429);
+    expect((await read()).status).toBe(429);
+    actor.user.rpm = 0;
+    expect((await create()).status).toBe(200);
+    expect(mocks.rpm).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["disabled", "off schedule"])(
+    "keeps pinned jobs readable during drain: %s",
+    async (mode) => {
+      if (mode === "disabled") actor.provider.isEnabled = false;
+      else actor.provider.activeTimeStart = actor.provider.activeTimeEnd = "00:00";
+      expect((await create()).status).toBe(503);
+      expect((await read()).status).toBe(200);
+      expect(await list()).toEqual(["chat"]);
+      expect(await videoProvider(8, model)).toBe(actor.provider);
+    }
+  );
+
+  it("never moves pinned jobs to a different provider, model or protocol", async () => {
+    expect(await videoProvider(7, model)).toBeNull();
+    expect(await videoProvider(8, "other")).toBeNull();
+    expect(mocks.find).not.toHaveBeenCalled();
+    actor.provider.providerType = "codex";
+    expect(await videoProvider(8, model)).toBeNull();
+    expect((await create()).status).toBe(503);
+    expect(await list()).toEqual(["chat"]);
+  });
+
+  it("fails closed with incomplete configuration", async () => {
+    vi.stubEnv("VIDEO_MODEL_ID", undefined);
+    expect((await create()).status).toBe(503);
+    expect(await list()).not.toContain("unrelated");
+    vi.stubEnv("VIDEO_MODEL_ID", model);
+    vi.stubEnv("VIDEO_PROVIDER_ID", undefined);
+    expect((await read()).status).toBe(503);
+    expect(await list()).not.toContain(model);
+    expect(mocks.find).not.toHaveBeenCalled();
+  });
+});
+
+describe("video model discovery", () => {
+  it("aggregates the dedicated exact rule only in the authenticated generic OpenAI catalog", async () => {
+    expect((await app.request("/v1/models")).status).toBe(401);
+    expect(mocks.all).not.toHaveBeenCalled();
+    expect(await list()).toEqual(["chat", model]);
+    expect(await list("/v1/chat/models")).toEqual(["chat"]);
+    expect(await list("/v1/models?api_type=chat")).toEqual(["chat"]);
+    expect(mocks.upstream).not.toHaveBeenCalled();
+  });
+
+  it("preserves existing aggregation with video disabled", async () => {
+    vi.stubEnv("VIDEO_PROVIDER_ID", undefined);
+    vi.stubEnv("VIDEO_MODEL_ID", undefined);
+    expect(await list()).toEqual(["chat", model, "unrelated"]);
+  });
+});
+
+describe("video prompt policy", () => {
+  it("rejects a match without exposing any matched text", async () => {
+    mocks.detect.mockReturnValue({ matched: true, matchedText: "sample", word: "sample" });
+    await expect(checkVideoPrompt(actor, "sample")).rejects.toMatchObject({
+      status: 400,
+      code: "content_policy_violation",
+      message: expect.not.stringContaining("sample"),
+    });
+    expect(mocks.warn).not.toHaveBeenCalled();
+  });
+
+  it("does not silently bypass a cold or failed sensitive-word cache", async () => {
+    mocks.getStats.mockReturnValue({ lastReloadTime: 0 });
+    await expect(checkVideoPrompt(actor, "example")).rejects.toMatchObject({ status: 503 });
+    mocks.reload.mockImplementationOnce(async () =>
+      mocks.getStats.mockReturnValue({ lastReloadTime: 1 })
+    );
+    await expect(checkVideoPrompt(actor, "example")).resolves.toBeUndefined();
+    expect(mocks.detect).toHaveBeenCalledTimes(1);
+  });
+});

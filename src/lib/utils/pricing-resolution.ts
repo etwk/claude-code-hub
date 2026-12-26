@@ -67,9 +67,10 @@ const PROVIDER_DETAIL_FIELDS = [
   "input_cost_per_image",
   "output_cost_per_image_token",
   "input_cost_per_image_token",
+  "video_cost_per_second",
 ] as const;
 
-const DETAIL_SCORE_OBJECT_FIELDS = ["long_context_pricing"] as const;
+const DETAIL_SCORE_OBJECT_FIELDS = ["long_context_pricing", "video_cost_per_second"] as const;
 
 const DETAIL_TIE_BREAK_ORDER = [
   "openrouter",

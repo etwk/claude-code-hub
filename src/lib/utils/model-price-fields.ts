@@ -124,6 +124,8 @@ export function isPriceLikeFieldPath(path: string): boolean {
 function classifyField(path: string, key: string): ModelPriceFieldKind {
   if (
     SUPPORTED_TOP_LEVEL_BILLING_KEYS.has(key) ||
+    path.startsWith("video_cost_per_second.") ||
+    (path.startsWith("pricing.") && path.includes(".video_cost_per_second.")) ||
     (path.startsWith("long_context_pricing.") && SUPPORTED_LONG_CONTEXT_KEYS.has(key))
   ) {
     return "supported";
