@@ -7,11 +7,7 @@ import {
   handleCodexModels,
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
-import {
-  isOcrEndpointPath,
-  normalizeEndpointPath,
-  V1_ENDPOINT_PATHS,
-} from "@/app/v1/_lib/proxy/endpoint-paths";
+import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "@/app/v1/_lib/proxy/endpoint-paths";
 import { ProxyResponses } from "@/app/v1/_lib/proxy/responses";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
 import { isReservedVideoPath } from "@/app/v1/_lib/video/config";
@@ -62,17 +58,28 @@ app.post("/responses", handleProxyRequest);
 // 内部健康自检端点（不走 proxy，仅验证 Hono 中间件链可用）
 app.get("/_ping", (c) => c.json({ status: "pong" }));
 
+const POST_ONLY_ENDPOINTS = [
+  [V1_ENDPOINT_PATHS.OCR, "OCR"],
+  [V1_ENDPOINT_PATHS.AUDIO_SPEECH, "Audio speech"],
+] as const;
+
 app.all("*", async (c) => {
   // Match before generic dispatch using the raw URL, not Hono's decoded route path.
   const pathname = new URL(c.req.url).pathname;
-  if (isOcrEndpointPath(pathname)) {
+  const normalizedPath = normalizeEndpointPath(pathname);
+  const postOnlyEndpoint = POST_ONLY_ENDPOINTS.find(([path]) => path === normalizedPath);
+  if (postOnlyEndpoint) {
     if (c.req.method === "POST") return handleProxyRequest(c);
-    const response = ProxyResponses.buildError(405, "OCR requires POST", "invalid_request_error");
+    const response = ProxyResponses.buildError(
+      405,
+      `${postOnlyEndpoint[1]} requires POST`,
+      "invalid_request_error"
+    );
     response.headers.set("Allow", "POST");
     return response;
   }
   // An upstream may decode a path that the generic proxy treats as opaque. Do not
-  // let encoded aliases or OCR subpaths reach it through the unknown/MCP route.
+  // let encoded aliases or subpaths reach these endpoints through the unknown/MCP route.
   let decodedPath = pathname;
   if (pathname.includes("%")) {
     try {
@@ -81,12 +88,16 @@ app.all("*", async (c) => {
       // Keep unrelated opaque paths on the existing fallback route.
     }
   }
-  const ocrCandidate = normalizeEndpointPath(decodedPath.replace(/\/{2,}/g, "/"));
-  if (
-    ocrCandidate === V1_ENDPOINT_PATHS.OCR ||
-    ocrCandidate.startsWith(`${V1_ENDPOINT_PATHS.OCR}/`)
-  ) {
-    return ProxyResponses.buildError(404, "Unknown OCR endpoint", "invalid_request_error");
+  const candidate = normalizeEndpointPath(decodedPath.replace(/\/{2,}/g, "/"));
+  const reservedEndpoint = POST_ONLY_ENDPOINTS.find(
+    ([path]) => candidate === path || candidate.startsWith(`${path}/`)
+  );
+  if (reservedEndpoint) {
+    return ProxyResponses.buildError(
+      404,
+      `Unknown ${reservedEndpoint[1]} endpoint`,
+      "invalid_request_error"
+    );
   }
   // Opt-in: video requests must never enter the whole-body chat parser, replay or retry loop.
   if (

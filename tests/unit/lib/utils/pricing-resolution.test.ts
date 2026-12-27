@@ -189,13 +189,13 @@ describe("resolvePricingForModelRecords", () => {
       name: "OpenAI",
       url: "https://api.openai.com/v1",
       selectedRates: { input_cost_per_page: 0.003, video_cost_per_second: { large: 2 } },
-      absentFields: ["input_cost_per_audio_second"],
+      absentFields: ["input_cost_per_audio_second", "input_cost_per_character"],
     },
     {
       key: "openrouter",
       name: "OpenRouter",
       url: "https://openrouter.ai/api/v1",
-      selectedRates: { input_cost_per_audio_second: 0.0001 },
+      selectedRates: { input_cost_per_audio_second: 0.0001, input_cost_per_character: 0 },
       absentFields: ["input_cost_per_page", "video_cost_per_second"],
     },
   ])(
@@ -207,6 +207,7 @@ describe("resolvePricingForModelRecords", () => {
         {
           input_cost_per_page: 0.02,
           input_cost_per_audio_second: 0.004,
+          input_cost_per_character: 0.000025,
           input_cost_per_request: 0.1,
           video_cost_per_second: { small: 4 },
           pricing: {
@@ -216,6 +217,7 @@ describe("resolvePricingForModelRecords", () => {
             },
             openrouter: {
               input_cost_per_audio_second: 0.0001,
+              input_cost_per_character: 0,
             },
           },
         },
@@ -238,6 +240,34 @@ describe("resolvePricingForModelRecords", () => {
       }
     }
   );
+
+  test("counts character rates when choosing the most detailed provider fallback", () => {
+    const modelName = "specialist";
+    const record = makeRecord(
+      modelName,
+      {
+        pricing: {
+          openrouter: { input_cost_per_token: 0.000002 },
+          specialist: { input_cost_per_token: 0.000003, input_cost_per_character: 0.000025 },
+        },
+      },
+      "cloud"
+    );
+
+    expect(
+      resolvePricingForModelRecords({
+        provider: null,
+        primaryModelName: modelName,
+        fallbackModelName: null,
+        primaryRecord: record,
+        fallbackRecord: null,
+      })
+    ).toMatchObject({
+      source: "priority_fallback",
+      resolvedPricingProviderKey: "specialist",
+      priceData: { input_cost_per_character: 0.000025 },
+    });
+  });
 
   test("provider merge keeps shared top-level request fees and long_context_pricing", () => {
     const cloudRecord = makeRecord("gpt-5.5", {

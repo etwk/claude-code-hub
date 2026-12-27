@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   recordFailure: vi.fn<(providerId: number, error: Error) => Promise<void>>(),
   tasks: Array.from<Promise<void>>([]),
   trackerEnd: vi.fn(),
+  charge: vi.fn(),
 }));
 
 const replayControl = vi.hoisted(() => {
@@ -93,7 +94,7 @@ vi.mock("@/app/v1/_lib/proxy/replay/replay-spool", () => ({
 }));
 vi.mock("@/repository/message", () => ({
   addMessageRequestHedgeLoserCost: vi.fn(),
-  updateMessageRequestCostWithBreakdown: vi.fn(),
+  updateMessageRequestCostWithBreakdown: mocks.charge,
   updateMessageRequestDetails: vi.fn(),
   updateMessageRequestDetailsDurably: mocks.durable,
   updateMessageRequestDetailsIfUnfinalized: mocks.conditional,
@@ -229,6 +230,30 @@ async function createSession(
   return session;
 }
 
+async function speechSession(stream: boolean) {
+  const request = new Request("https://hub.test/v1/audio/speech", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "tts",
+      input: "音\u{20000}e\u0301 ",
+      voice: "test",
+      instructions: "slowly",
+      stream,
+    }),
+  });
+  const session = await ProxySession.fromContext(new Context(request));
+  session.setProvider(createProvider("openai-compatible"));
+  session.setMessageContext(MESSAGE);
+  vi.spyOn(session, "getResolvedPricingByBillingSource").mockResolvedValue({
+    resolvedModelName: "tts",
+    resolvedPricingProviderKey: "test",
+    source: "local_manual",
+    priceData: { input_cost_per_character: 0.00002 },
+  });
+  return session;
+}
+
 async function settleTasks(): Promise<PromiseSettledResult<void>[]> {
   const settlements = Array.from<PromiseSettledResult<void>>([]);
   while (mocks.tasks.length > 0) {
@@ -263,6 +288,66 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     replayControl.state.enabled = false;
     replayControl.state.terminal = false;
   });
+
+  it.each(["audio/mpeg", "audio/pcm;rate=24000"])(
+    "preserves %s bytes and charges only input code points at EOF",
+    async (type) => {
+      const session = await speechSession(type.startsWith("audio/pcm"));
+      const source = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = source.writable.getWriter();
+      const upstream = new Response(source.readable, { headers: { "content-type": type } });
+      const response = await ProxyResponseHandler.dispatch(session, upstream);
+      const reader = response.body!.getReader();
+      const bytes = new Uint8Array([0xff, 0x80, 0, 0x0d]);
+      await writer.write(bytes);
+      expect((await reader.read()).value).toEqual(bytes);
+      expect(mocks.charge).not.toHaveBeenCalled();
+      await writer.close();
+      expect((await reader.read()).done).toBe(true);
+      await settleTasks();
+      expect(mocks.charge).toHaveBeenCalledExactlyOnceWith(
+        41,
+        expect.anything(),
+        expect.objectContaining({ total: "0.0001" })
+      );
+      expect(mocks.durable).toHaveBeenCalledWith(
+        41,
+        expect.objectContaining({ statusCode: 200 }),
+        expect.anything()
+      );
+      expect(replayControl.create).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(["empty", "cancel", "truncated", "error"])(
+    "does not charge for %s speech",
+    async (mode) => {
+      const session = await speechSession(true);
+      const source = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = source.writable.getWriter();
+      const upstream =
+        mode === "error"
+          ? Response.json({ error: { message: "invalid voice" } }, { status: 400 })
+          : new Response(source.readable, { headers: { "content-type": "audio/pcm" } });
+      const response = await ProxyResponseHandler.dispatch(session, upstream);
+      const reader = response.body!.getReader();
+      if (mode === "empty") await writer.close();
+      if (mode === "cancel" || mode === "truncated")
+        await writer.write(new Uint8Array([0x80, 0x11]));
+      await reader.read();
+      if (mode === "cancel") await reader.cancel();
+      if (mode === "truncated") await writer.abort(new Error("disconnected"));
+      await settleTasks();
+      expect(mocks.charge).not.toHaveBeenCalled();
+      expect(mocks.durable).toHaveBeenCalledWith(
+        41,
+        expect.objectContaining({
+          statusCode: mode === "cancel" ? 499 : mode === "error" ? 400 : 502,
+        }),
+        expect.anything()
+      );
+    }
+  );
 
   it("uses conditional persistence before recording a nonstream provider failure", async () => {
     mocks.durable.mockRejectedValueOnce(new Error("primary unavailable"));

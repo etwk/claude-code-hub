@@ -114,11 +114,13 @@ export class ProxySessionGuard {
       const claudeMetadataCompletionEnabled =
         systemSettings.enableClaudeMetadataUserIdInjection ?? true;
       const requestMessage = session.request.message as Record<string, unknown>;
-      // Embedding batches also use input arrays. Their providers can reject
-      // Responses-only fields such as prompt_cache_key, even on a second hop.
+      // Native audio/embedding APIs must not receive Responses-only session fields.
+      const pathname = normalizeEndpointPath(session.requestUrl.pathname);
+      const isAudioSpeech = pathname === V1_ENDPOINT_PATHS.AUDIO_SPEECH;
       const isCodexRequest =
         Array.isArray(requestMessage.input) &&
-        normalizeEndpointPath(session.requestUrl.pathname) !== V1_ENDPOINT_PATHS.EMBEDDINGS;
+        pathname !== V1_ENDPOINT_PATHS.EMBEDDINGS &&
+        !isAudioSpeech;
 
       if (
         !allowRawSessionContext &&
@@ -155,7 +157,7 @@ export class ProxySessionGuard {
 
       // 1. 尝试从客户端提取 session_id（兼容 metadata.user_id / metadata.session_id）
       const clientSessionId = SessionManager.extractClientSessionId(
-        session.request.message,
+        isAudioSpeech ? {} : requestMessage,
         session.headers,
         session.userAgent
       );
@@ -180,7 +182,8 @@ export class ProxySessionGuard {
 
       if (
         systemSettings.affinityIgnoreClientSessionId &&
-        session.getEndpointPolicy().guardPreset === "chat"
+        session.getEndpointPolicy().guardPreset === "chat" &&
+        !isAudioSpeech
       ) {
         const chain = computeFingerprintChain(
           session.request.message as Record<string, unknown>,

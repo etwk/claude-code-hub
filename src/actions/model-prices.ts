@@ -94,6 +94,7 @@ function buildManualPriceDataFromProviderPricing(
     // Never inherit another provider's measured-unit rates when pinning a node.
     input_cost_per_page: undefined,
     input_cost_per_audio_second: undefined,
+    input_cost_per_character: undefined,
     video_cost_per_second: undefined,
     ...pricingNode,
     pricing: undefined,

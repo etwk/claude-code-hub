@@ -7,6 +7,7 @@ export const V1_ENDPOINT_PATHS = {
   RESPONSES_COMPACT: "/v1/responses/compact",
   CHAT_COMPLETIONS: "/v1/chat/completions",
   EMBEDDINGS: "/v1/embeddings",
+  AUDIO_SPEECH: "/v1/audio/speech",
   OCR: "/v1/ocr",
   RERANK: "/v1/rerank",
   SYSTEMONE: "/v1/systemone",
@@ -20,6 +21,7 @@ export const STANDARD_ENDPOINT_PATHS = [
   V1_ENDPOINT_PATHS.RESPONSES_COMPACT,
   V1_ENDPOINT_PATHS.CHAT_COMPLETIONS,
   V1_ENDPOINT_PATHS.EMBEDDINGS,
+  V1_ENDPOINT_PATHS.AUDIO_SPEECH,
   V1_ENDPOINT_PATHS.OCR,
   V1_ENDPOINT_PATHS.RERANK,
   V1_ENDPOINT_PATHS.SYSTEMONE,
@@ -32,6 +34,7 @@ export const STRICT_STANDARD_ENDPOINT_PATHS = [
   V1_ENDPOINT_PATHS.RESPONSES_COMPACT,
   V1_ENDPOINT_PATHS.CHAT_COMPLETIONS,
   V1_ENDPOINT_PATHS.EMBEDDINGS,
+  V1_ENDPOINT_PATHS.AUDIO_SPEECH,
   V1_ENDPOINT_PATHS.RERANK,
   V1_ENDPOINT_PATHS.SYSTEMONE,
 ] as const;
@@ -63,6 +66,10 @@ export function isCountTokensEndpointPath(pathname: string): boolean {
 
 export function isResponseCompactEndpointPath(pathname: string): boolean {
   return normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.RESPONSES_COMPACT;
+}
+
+export function isAudioSpeechEndpointPath(pathname: string): boolean {
+  return normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.AUDIO_SPEECH;
 }
 
 export function isOcrEndpointPath(pathname: string): boolean {

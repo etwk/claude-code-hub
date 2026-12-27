@@ -92,12 +92,25 @@ describe("calculateRequestCostBreakdown", () => {
       input_cost_per_request: 0.1,
       input_cost_per_page: 0.003,
       input_cost_per_audio_second: 0.0007,
+      input_cost_per_character: 0.000025,
       input_cost_per_token_priority: 0.00002,
     });
 
     test.each([
       { unit: "OCR pages", usage: { ocr_pages: 2 }, raw: 0.006, total: "0.015" },
       { unit: "audio seconds", usage: { audio_seconds: 10.02 }, raw: 0.007014, total: "0.017535" },
+      {
+        unit: "input characters",
+        usage: { input_characters: 25 },
+        raw: 0.000625,
+        total: "0.0015625",
+      },
+      {
+        unit: "all measured units together",
+        usage: { ocr_pages: 2, audio_seconds: 10.02, input_characters: 25 },
+        raw: 0.013639,
+        total: "0.0340975",
+      },
     ])("bills $unit instead of token, cache, image and request fees", ({ usage, raw, total }) => {
       const billableUsage = { ...legacyUsage, ...usage };
       expect(
@@ -145,24 +158,55 @@ describe("calculateRequestCostBreakdown", () => {
       });
     });
 
-    test("an explicit zero measured rate suppresses legacy fees", () => {
-      const usage = { ...legacyUsage, ocr_pages: 2 };
-      const prices = { ...priceData, input_cost_per_page: 0 };
-      expect(calculateRequestCost(usage, prices).isZero()).toBe(true);
-      expect(calculateRequestCostBreakdown(usage, prices).total).toBe(0);
+    test.each([
+      { characters: undefined, rate: 0.000025 },
+      { characters: 0, rate: 0.000025 },
+      { characters: -1, rate: 0.000025 },
+      { characters: 1.5, rate: 0.000025 },
+      { characters: Number.MAX_SAFE_INTEGER + 1, rate: 0.000025 },
+      { characters: Infinity, rate: 0.000025 },
+      { characters: 25, rate: undefined },
+      { characters: 25, rate: -0.000025 },
+      { characters: 25, rate: Infinity },
+    ])(
+      "retains legacy charges with $characters characters at rate $rate",
+      ({ characters, rate }) => {
+        const usage = { input_tokens: 100, input_characters: characters };
+        const prices = { ...priceData, input_cost_per_character: rate };
+        expect(calculateRequestCost(usage, prices).toString()).toBe("0.1003");
+        expect(calculateRequestCostBreakdown(usage, prices)).toMatchObject({
+          input: 0.1003,
+          input_token_cost: 0.0003,
+          total: 0.1003,
+        });
+      }
+    );
+
+    test.each([
+      { usage: { ocr_pages: 2 }, rate: { input_cost_per_page: 0 } },
+      { usage: { input_characters: 25 }, rate: { input_cost_per_character: 0 } },
+    ])("an explicit zero measured rate $rate suppresses legacy fees", ({ usage, rate }) => {
+      const billableUsage = { ...legacyUsage, ...usage };
+      const prices = { ...priceData, ...rate };
+      expect(calculateRequestCost(billableUsage, prices).isZero()).toBe(true);
+      expect(calculateRequestCostBreakdown(billableUsage, prices).total).toBe(0);
     });
 
-    test("retains sub-scale rates until after quantity and both multipliers are applied", () => {
-      const usage = { audio_seconds: 10.25 };
-      const prices = { input_cost_per_audio_second: 1.25e-16 };
-      expect(calculateRequestCostBreakdown(usage, prices).input).toBe(1e-15);
-      expect(
-        calculateRequestCost(usage, prices, {
-          multiplier: 2,
-          groupMultiplier: 1.4,
-        }).toString()
-      ).toBe("0.000000000000004");
-    });
+    test.each([
+      { usage: { audio_seconds: 10.25 }, prices: { input_cost_per_audio_second: 1.25e-16 } },
+      { usage: { input_characters: 11 }, prices: { input_cost_per_character: 1.25e-16 } },
+    ])(
+      "retains sub-scale rates $prices until quantity and both multipliers are applied",
+      ({ usage, prices }) => {
+        expect(calculateRequestCostBreakdown(usage, prices).input).toBe(1e-15);
+        expect(
+          calculateRequestCost(usage, prices, {
+            multiplier: 2,
+            groupMultiplier: 1.4,
+          }).toString()
+        ).toBe("0.000000000000004");
+      }
+    );
   });
 
   test("context1mApplied alone does not change breakdown without explicit long-context price fields", () => {

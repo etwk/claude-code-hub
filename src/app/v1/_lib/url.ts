@@ -14,6 +14,7 @@ const targetEndpoints = [
   "/rerank", // OpenAI Compatible Rerank
   "/systemone", // TypeSafe System One
   "/images", // OpenAI Compatible Images API
+  "/audio/speech", // OpenAI Compatible Audio API
   "/audio/transcriptions", // OpenAI Compatible Audio API
   "/audio/translations", // OpenAI Compatible Audio API
   "/files", // OpenAI Compatible Files API
@@ -114,7 +115,11 @@ export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
   // Legacy query authentication is consumed at this hop, not forwarded as an
   // upstream API key alongside the provider's Authorization header.
   let requestSearch = requestUrl.search;
-  if (normalizedPath === V1_ENDPOINT_PATHS.OCR && requestUrl.searchParams.has("key")) {
+  if (
+    (normalizedPath === V1_ENDPOINT_PATHS.OCR ||
+      normalizedPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH) &&
+    requestUrl.searchParams.has("key")
+  ) {
     const search = new URLSearchParams(requestSearch);
     search.delete("key");
     const query = search.toString();
@@ -123,7 +128,8 @@ export function buildProxyUrl(baseUrl: string, requestUrl: URL): string {
   const requestPath =
     normalizedPath === V1_ENDPOINT_PATHS.RERANK ||
     normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE ||
-    normalizedPath === V1_ENDPOINT_PATHS.OCR
+    normalizedPath === V1_ENDPOINT_PATHS.OCR ||
+    normalizedPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH
       ? normalizedPath
       : requestUrl.pathname;
   try {

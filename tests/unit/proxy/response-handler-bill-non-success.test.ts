@@ -109,9 +109,9 @@ describe("resolveBillableUsageMetricsForCost — bill-non-success toggle", () =>
     expect(result).toEqual(usage);
   });
 
-  it("charges only reported tokens, never pages or decoded audio, on incomplete requests", async () => {
+  it("charges only reported tokens, never measured units, on incomplete requests", async () => {
     mockGetCachedSystemSettings.mockResolvedValue({ billNonSuccessfulRequests: true });
-    const usage = { input_tokens: 7, audio_seconds: 24 };
+    const usage = { input_tokens: 7, audio_seconds: 24, input_characters: 8 };
     // The failed-request path only requires the endpoint and model accessors.
     const session = makeSession() as unknown as ProxySession;
     expect(await resolveBillableUsageMetricsForCost(session, null, usage, 499)).toEqual({

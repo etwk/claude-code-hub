@@ -326,10 +326,10 @@ const KNOWN_ENDPOINT_FAMILIES: readonly EndpointFamily[] = Object.freeze([
   {
     id: "openai-audio-generation",
     surface: "openai",
-    accountingTier: "none",
-    modelRequired: false,
+    accountingTier: "optional_usage",
+    modelRequired: true,
     rawPassthrough: false,
-    match: (pathname) => pathname === "/v1/audio/speech",
+    match: (pathname) => pathname === V1_ENDPOINT_PATHS.AUDIO_SPEECH,
   },
   {
     id: "openai-audio-transcription",
