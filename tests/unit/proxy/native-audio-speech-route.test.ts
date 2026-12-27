@@ -229,7 +229,13 @@ describe("native audio speech public API", () => {
       expect((await v1App.request("/v1/realtime")).status).toBe(426);
       expect((await v1App.request("/v1/realtime", { method: "POST" })).status).toBe(426);
       expect((await v1App.request("/v1/%72ealtime")).status).toBe(404);
-      expect((await v1App.request("/v1/realtime/other")).status).toBe(404);
+      // The separate OpenAI sessions API still reaches normal proxy authentication.
+      const sessions = await v1App.request("/v1/realtime/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "tts-public" }),
+      });
+      expect(sessions.status).toBe(401);
       expect(ProxyMessageService.ensureContext).not.toHaveBeenCalled();
       expect(forwarder.fetchWithoutAutoDecode).not.toHaveBeenCalled();
     } finally {

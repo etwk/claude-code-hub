@@ -92,7 +92,7 @@ app.all("*", async (c) => {
   }
   const candidate = normalizeEndpointPath(decodedPath.replace(/\/{2,}/g, "/"));
   const speechModel = process.env.REALTIME_SPEECH_MODEL?.trim();
-  if (speechModel && (candidate === "/v1/realtime" || candidate.startsWith("/v1/realtime/"))) {
+  if (speechModel && candidate === "/v1/realtime") {
     if (pathname !== "/v1/realtime") {
       return ProxyResponses.buildError(404, "Unknown realtime endpoint", "invalid_request_error");
     }

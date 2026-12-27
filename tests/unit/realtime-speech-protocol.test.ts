@@ -266,7 +266,7 @@ describe("realtime speech protocol", () => {
     const h = harness();
     await h.start();
     await h.update({ ...PRESET, mode: "commit" });
-    expect(await h.append("😀".repeat(16_384))).toBe(false);
+    expect(await h.append("\u{20000}".repeat(16_384))).toBe(false);
     await expect(h.append("a")).rejects.toThrow("Text buffer limit reached.");
     expect(h.bodies).toEqual([]);
 
