@@ -16,6 +16,9 @@ const mocks = vi.hoisted(() => ({
   durable:
     vi.fn<(id: number, details: object, options?: TerminalWriterOptions) => Promise<boolean>>(),
   recordFailure: vi.fn<(providerId: number, error: Error) => Promise<void>>(),
+  recordSuccess: vi.fn(),
+  endpointSuccess: vi.fn(),
+  endpointFailure: vi.fn(),
   tasks: Array.from<Promise<void>>([]),
   trackerEnd: vi.fn(),
   charge: vi.fn(),
@@ -69,7 +72,11 @@ vi.mock("@/lib/async-task-manager", () => ({
 }));
 vi.mock("@/lib/circuit-breaker", () => ({
   recordFailure: mocks.recordFailure,
-  recordSuccess: vi.fn(),
+  recordSuccess: mocks.recordSuccess,
+}));
+vi.mock("@/lib/endpoint-circuit-breaker", () => ({
+  recordEndpointSuccess: mocks.endpointSuccess,
+  recordEndpointFailure: mocks.endpointFailure,
 }));
 vi.mock("@/lib/config/system-settings-cache", () => ({
   getCachedSystemSettings: vi.fn(async () => ({ billNonSuccessfulRequests: false })),
@@ -245,6 +252,12 @@ async function speechSession(stream: boolean) {
   const session = await ProxySession.fromContext(new Context(request));
   session.setProvider(createProvider("openai-compatible"));
   session.setMessageContext(MESSAGE);
+  session.speechAttempt = {
+    endpointId: 17,
+    endpointUrl: "https://provider.test",
+    attemptNumber: 1,
+    retry: false,
+  };
   vi.spyOn(session, "getResolvedPricingByBillingSource").mockResolvedValue({
     resolvedModelName: "tts",
     resolvedPricingProviderKey: "test",
@@ -302,9 +315,13 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
       await writer.write(bytes);
       expect((await reader.read()).value).toEqual(bytes);
       expect(mocks.charge).not.toHaveBeenCalled();
+      expect(mocks.recordSuccess).not.toHaveBeenCalled();
+      expect(mocks.endpointSuccess).not.toHaveBeenCalled();
       await writer.close();
       expect((await reader.read()).done).toBe(true);
       await settleTasks();
+      await vi.waitFor(() => expect(mocks.recordSuccess).toHaveBeenCalledExactlyOnceWith(7));
+      expect(mocks.endpointSuccess).toHaveBeenCalledExactlyOnceWith(17);
       expect(mocks.charge).toHaveBeenCalledExactlyOnceWith(
         41,
         expect.anything(),
@@ -338,6 +355,17 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
       if (mode === "cancel") await reader.cancel();
       if (mode === "truncated") await writer.abort(new Error("disconnected"));
       await settleTasks();
+      if (mode === "empty" || mode === "truncated") {
+        await vi.waitFor(() =>
+          expect(mocks.recordFailure).toHaveBeenCalledExactlyOnceWith(7, expect.any(Error))
+        );
+        expect(mocks.endpointFailure).toHaveBeenCalledExactlyOnceWith(17, expect.any(Error));
+      } else if (mode === "cancel") {
+        expect(mocks.recordFailure).not.toHaveBeenCalled();
+        expect(mocks.endpointFailure).not.toHaveBeenCalled();
+      }
+      expect(mocks.recordSuccess).not.toHaveBeenCalled();
+      expect(mocks.endpointSuccess).not.toHaveBeenCalled();
       expect(mocks.charge).not.toHaveBeenCalled();
       expect(mocks.durable).toHaveBeenCalledWith(
         41,

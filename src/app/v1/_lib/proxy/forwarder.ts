@@ -163,6 +163,7 @@ import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./respon
 import {
   finalizeHedgeLoserBilling,
   isCodexResponsesStreamRequest,
+  isSpeechAudio,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
 import type { ProxySession } from "./session";
@@ -2397,15 +2398,18 @@ export class ProxyForwarder {
             isJson &&
             hasValidContentLength &&
             contentLengthBytes <= NON_STREAM_BODY_INSPECTION_MAX_BYTES;
+          if (isAudioSpeechEndpointPath(requestPath) && isSpeechAudio(session, response)) {
+            // Do not preview audio or commit provider/endpoint health on headers alone.
+            session.speechAttempt = {
+              ...endpointAudit,
+              attemptNumber: attemptCount,
+              retry: totalProvidersAttempted !== 1 || attemptCount !== 1,
+            };
+            return response;
+          }
           // Fake-200 detection is a core failover guard, so it remains active in
           // high-concurrency mode even though optional diagnostics are disabled.
-          let shouldInspectBody = isHtml || !hasValidContentLength || shouldInspectJson;
-          if (shouldInspectBody && requestPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH) {
-            // A chunked audio response may be long-lived; don't wait for a text preview.
-            const mediaType = normalizedContentType.split(";", 1)[0].trim();
-            shouldInspectBody =
-              !mediaType.startsWith("audio/") && mediaType !== "application/octet-stream";
-          }
+          const shouldInspectBody = isHtml || !hasValidContentLength || shouldInspectJson;
           if (shouldStrictValidateReplayJson) {
             const validationLimit = getEnvConfig().REPLAY_MAX_PAYLOAD_BYTES;
             if (contentLengthBytes !== null && contentLengthBytes > validationLimit) {

@@ -202,6 +202,13 @@ export class ProxySession {
 
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
+  // Binary audio is not successful until the response pump observes a nonempty EOF.
+  speechAttempt?: {
+    endpointId: number | null;
+    endpointUrl: string;
+    attemptNumber: number;
+    retry: boolean;
+  };
 
   /** 仅在请求内存被强制归还后调用：此时响应早已结束，正文不再属于任何受管额度。 */
   dropRequestBodyAfterForcedMemoryRelease(): void {

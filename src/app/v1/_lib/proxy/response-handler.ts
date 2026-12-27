@@ -6,8 +6,10 @@ import { ResponseFixer } from "@/app/v1/_lib/proxy/response-fixer";
 import { findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { AsyncTaskManager } from "@/lib/async-task-manager";
 import { computeCacheScoreFields } from "@/lib/cache-effectiveness/gate";
+import * as providerHealth from "@/lib/circuit-breaker";
 import { type EnvConfig, getEnvConfig } from "@/lib/config/env.schema";
 import { getCachedSystemSettings } from "@/lib/config/system-settings-cache";
+import * as endpointHealth from "@/lib/endpoint-circuit-breaker";
 import { emitProxyLangfuseTrace } from "@/lib/langfuse/emit-proxy-trace";
 import { logger } from "@/lib/logger";
 import { recordDiscoveryControlEvent } from "@/lib/observability/discovery-metrics";
@@ -2823,7 +2825,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
 
 // Speech is a binary body, including when a provider sends PCM incrementally.
 // Never clone it into a text decoder, debug snapshot, rectifier or replay buffer.
-function isSpeechAudio(session: ProxySession, response: Response): boolean {
+export function isSpeechAudio(session: ProxySession, response: Response): boolean {
   return (
     session.provider?.providerType === "openai-compatible" &&
     /^\s*(?:audio\/[^;\s]+|application\/octet-stream)\s*(?:;|$)/i.test(
@@ -2831,6 +2833,47 @@ function isSpeechAudio(session: ProxySession, response: Response): boolean {
     ) &&
     normalizeEndpointPath(session.requestUrl.pathname) === V1_ENDPOINT_PATHS.AUDIO_SPEECH
   );
+}
+
+function finalizeSpeechAttempt(
+  session: ProxySession,
+  provider: Provider,
+  status: number,
+  error?: Error
+) {
+  const attempt = session.speechAttempt;
+  const cancelled = status === 499;
+  session.addProviderToChain(provider, {
+    endpointId: attempt?.endpointId,
+    endpointUrl: attempt?.endpointUrl,
+    attemptNumber: attempt?.attemptNumber,
+    statusCode: status,
+    reason: cancelled
+      ? "client_abort"
+      : error
+        ? "retry_failed"
+        : attempt?.retry
+          ? "retry_success"
+          : "request_success",
+  });
+  if (cancelled || session.isProbeRequest()) return [];
+  const effects: Array<() => Promise<void>> = [];
+  const endpointId = attempt?.endpointId;
+  if (endpointId != null) {
+    effects.push(() =>
+      error
+        ? endpointHealth.recordEndpointFailure(endpointId, error)
+        : endpointHealth.recordEndpointSuccess(endpointId)
+    );
+  }
+  if (session.getEndpointPolicy().allowCircuitBreakerAccounting) {
+    effects.push(() =>
+      error
+        ? providerHealth.recordFailure(provider.id, error)
+        : providerHealth.recordSuccess(provider.id)
+    );
+  }
+  return effects;
 }
 
 function speechUsage(input: unknown): UsageMetrics | null {
@@ -3497,18 +3540,18 @@ export class ProxyResponseHandler {
           sessionWithCleanup.clearResponseTimeout();
         }
         if (speechAudio && (!audioResult?.streamEndedNormally || !receivedAudio)) {
+          const cancelled = speechCancelled || session.clientAbortSignal?.aborted;
+          const status = cancelled ? 499 : statusCode >= 400 ? statusCode : 502;
+          const error = audioResult?.error ?? new Error("Empty audio response");
           await finalizeNonStreamAbort({
-            statusCode:
-              speechCancelled || session.clientAbortSignal?.aborted
-                ? 499
-                : statusCode >= 400
-                  ? statusCode
-                  : 502,
-            error: audioResult?.error ?? new Error("Empty audio response"),
+            statusCode: status,
+            error,
+            postTerminalSideEffects: finalizeSpeechAttempt(session, provider, status, error),
           });
           return;
         }
-        const postTerminalSideEffects: Array<() => Promise<void>> = [];
+        const postTerminalSideEffects: Array<() => Promise<void>> =
+          speechAudio && response.ok ? finalizeSpeechAttempt(session, provider, statusCode) : [];
         if (replaySpool) {
           const replayMalformedJson = isMalformedJsonResponseBody(
             finalResponse.headers.get("content-type"),
