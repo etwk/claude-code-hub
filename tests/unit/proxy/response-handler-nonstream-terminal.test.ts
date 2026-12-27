@@ -370,46 +370,66 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     );
   });
 
-  it.each(["empty", "cancel", "truncated", "error"])(
-    "does not charge for %s speech",
-    async (mode) => {
+  it.each([false, true])(
+    "charges cancellation only after downstream delivery: %s",
+    async (read) => {
       const session = await speechSession(true);
       const source = new TransformStream<Uint8Array, Uint8Array>();
       const writer = source.writable.getWriter();
-      const upstream =
-        mode === "error"
-          ? Response.json({ error: { message: "invalid voice" } }, { status: 400 })
-          : new Response(source.readable, { headers: { "content-type": "audio/pcm" } });
-      const response = await ProxyResponseHandler.dispatch(session, upstream);
+      const response = await ProxyResponseHandler.dispatch(
+        session,
+        new Response(source.readable, { headers: { "content-type": "audio/pcm" } })
+      );
       const reader = response.body!.getReader();
-      if (mode === "empty") await writer.close();
-      if (mode === "cancel" || mode === "truncated")
-        await writer.write(new Uint8Array([0x80, 0x11]));
-      await reader.read();
-      if (mode === "cancel") await reader.cancel();
-      if (mode === "truncated") await writer.abort(new Error("disconnected"));
+      await writer.write(new Uint8Array([0x80, 0x11]));
+      if (read) await reader.read();
+      await reader.cancel();
       await settleTasks();
-      if (mode === "empty" || mode === "truncated") {
-        await vi.waitFor(() =>
-          expect(mocks.recordFailure).toHaveBeenCalledExactlyOnceWith(7, expect.any(Error))
-        );
-        expect(mocks.endpointFailure).toHaveBeenCalledExactlyOnceWith(17, expect.any(Error));
-      } else if (mode === "cancel") {
-        expect(mocks.recordFailure).not.toHaveBeenCalled();
-        expect(mocks.endpointFailure).not.toHaveBeenCalled();
-      }
+      expect(mocks.charge).toHaveBeenCalledTimes(read ? 1 : 0);
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+      expect(mocks.endpointFailure).not.toHaveBeenCalled();
       expect(mocks.recordSuccess).not.toHaveBeenCalled();
       expect(mocks.endpointSuccess).not.toHaveBeenCalled();
-      expect(mocks.charge).not.toHaveBeenCalled();
       expect(mocks.durable).toHaveBeenCalledWith(
         41,
-        expect.objectContaining({
-          statusCode: mode === "cancel" ? 499 : mode === "error" ? 400 : 502,
-        }),
+        expect.objectContaining({ statusCode: 499 }),
         expect.anything()
       );
     }
   );
+
+  it.each(["empty", "truncated", "error"])("does not charge for %s speech", async (mode) => {
+    const session = await speechSession(true);
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = source.writable.getWriter();
+    const upstream =
+      mode === "error"
+        ? Response.json({ error: { message: "invalid voice" } }, { status: 400 })
+        : new Response(source.readable, { headers: { "content-type": "audio/pcm" } });
+    const response = await ProxyResponseHandler.dispatch(session, upstream);
+    const reader = response.body!.getReader();
+    if (mode === "empty") await writer.close();
+    if (mode === "truncated") await writer.write(new Uint8Array([0x80, 0x11]));
+    await reader.read();
+    if (mode === "truncated") await writer.abort(new Error("disconnected"));
+    await settleTasks();
+    if (mode === "empty" || mode === "truncated") {
+      await vi.waitFor(() =>
+        expect(mocks.recordFailure).toHaveBeenCalledExactlyOnceWith(7, expect.any(Error))
+      );
+      expect(mocks.endpointFailure).toHaveBeenCalledExactlyOnceWith(17, expect.any(Error));
+    }
+    expect(mocks.recordSuccess).not.toHaveBeenCalled();
+    expect(mocks.endpointSuccess).not.toHaveBeenCalled();
+    expect(mocks.charge).not.toHaveBeenCalled();
+    expect(mocks.durable).toHaveBeenCalledWith(
+      41,
+      expect.objectContaining({
+        statusCode: mode === "error" ? 400 : 502,
+      }),
+      expect.anything()
+    );
+  });
 
   it("uses conditional persistence before recording a nonstream provider failure", async () => {
     mocks.durable.mockRejectedValueOnce(new Error("primary unavailable"));

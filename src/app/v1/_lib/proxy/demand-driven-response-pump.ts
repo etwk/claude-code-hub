@@ -17,6 +17,8 @@ export interface DemandDrivenResponsePumpOptions {
   source: ReadableStream<Uint8Array>;
   onReadStart?: () => void;
   onChunk: (chunk: Uint8Array) => void;
+  /** Downstream delivery only, excluding prefetch and detached drain. */
+  onDelivery?: (chunk: Uint8Array) => void;
   onClientCancel?: (reason: unknown) => void;
 }
 
@@ -280,7 +282,10 @@ export function createDemandDrivenResponsePump(
         clearPendingChunkDeadline();
         pendingChunk = null;
         try {
-          clientController?.enqueue(chunk);
+          if (clientController) {
+            clientController.enqueue(chunk);
+            options.onDelivery?.(chunk);
+          }
         } catch (error) {
           finishWithError(error);
           return;

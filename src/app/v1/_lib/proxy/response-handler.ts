@@ -3415,9 +3415,9 @@ export class ProxyResponseHandler {
       speechAudio && response.body
         ? createDemandDrivenResponsePump({
             source: response.body,
-            onChunk: (chunk) => {
+            onChunk: () => AsyncTaskManager.touch(taskId),
+            onDelivery: (chunk) => {
               if (chunk.byteLength) receivedAudio = true;
-              AsyncTaskManager.touch(taskId);
             },
             onClientCancel: () => {
               speechCancelled = true;
@@ -3565,6 +3565,21 @@ export class ProxyResponseHandler {
           const cancelled = speechCancelled || session.clientAbortSignal?.aborted;
           const status = cancelled ? 499 : statusCode >= 400 ? statusCode : 502;
           const error = audioResult?.error ?? new Error("Empty audio response");
+          // A client that has already received speech owes the input charge even
+          // when it stops playback. A prefetched chunk alone is not delivery.
+          if (cancelled && receivedAudio && speechMetrics && messageContext) {
+            const billing = sessionBillingInputs(session, provider, false);
+            const cost = await updateRequestCostFromUsage(
+              messageContext.id,
+              session,
+              speechMetrics,
+              billing
+            );
+            await trackCostToRedis(session, speechMetrics, billing, {
+              resolvedPricing: cost.resolvedPricing,
+              longContextPricing: cost.longContextPricing,
+            });
+          }
           await finalizeNonStreamAbort({
             statusCode: status,
             error,

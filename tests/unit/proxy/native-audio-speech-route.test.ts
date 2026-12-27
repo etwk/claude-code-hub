@@ -48,16 +48,18 @@ vi.mock("@/lib/circuit-breaker", async (importOriginal) => ({
 vi.mock("@/lib/request-filter-engine", () => ({
   requestFilterEngine: {
     applyGlobal: vi.fn(async (session: ProxySession) => {
-      session.request.message.input = "global filter edit";
+      if (typeof session.request.message.input === "string") {
+        session.request.message.input = session.request.message.input.replace("Déjà", "filtered");
+      }
       session.headers.set("x-global-filter", "applied");
     }),
     applyForProvider: vi.fn(async (session: ProxySession) => {
-      delete session.request.message.input;
+      session.request.message.input = String(session.request.message.input).replace("Two", "Three");
       session.headers.set("x-provider-filter", "applied");
     }),
     applyFinal: vi.fn(
       async (_session: ProxySession, body: Record<string, unknown>, headers: Headers) => {
-        body.input = "final filter edit";
+        body.input = String(body.input).replace("words", "syllables");
         body.speed = 1.25;
         headers.set("x-final-filter", "applied");
       }
@@ -129,7 +131,7 @@ beforeEach(() => {
 });
 
 describe("native audio speech public API", () => {
-  it("streams binary bytes across two guarded hops without changing the metered input", async ({
+  it("streams binary bytes across two guarded hops and meters the filtered input", async ({
     onTestFinished,
   }) => {
     const first = new Uint8Array([0x00, 0xfd, 0x80, 0x11]);
@@ -179,15 +181,16 @@ describe("native audio speech public API", () => {
       "Bearer inter-layer-key",
       "Bearer worker-key",
     ]);
+    const filtered = "  filtered 音\n\nThree\tsyllables.  ";
     for (const { body, headers } of outgoing) {
-      expect(body).toEqual({ ...payload, model: "tts-upstream", speed: 1.25 });
+      expect(body).toEqual({ ...payload, input: filtered, model: "tts-upstream", speed: 1.25 });
       expect(headers.get("x-goog-api-key")).toBeNull();
       for (const phase of ["global", "provider", "final"]) {
         expect(headers.get(`x-${phase}-filter`)).toBe("applied");
       }
     }
     for (const [session] of vi.mocked(requestFilterEngine.applyFinal).mock.calls) {
-      expect(session.request.message.input).toBe(payload.input);
+      expect(session.request.message.input).toBe(filtered);
       expect(session.forwardedRequestBody).not.toContain(payload.reference.data);
     }
   });

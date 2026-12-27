@@ -3484,11 +3484,9 @@ export class ProxyForwarder {
 
     session.beginProviderAttempt();
     const isAudioSpeech = isAudioSpeechEndpointPath(session.requestUrl.pathname);
-    const speechInput = isAudioSpeech ? session.request.message.input : undefined;
     await ProxyProviderRequestFilter.ensure(session);
     session.applyProviderRetryRectifiers(provider.id);
     session.enforceUpstreamRequestMode();
-    if (typeof speechInput === "string") session.request.message.input = speechInput;
 
     const resolvedCacheTtl = resolveCacheTtlPreference(
       session.authState?.key?.cacheTtlPreference,
@@ -3944,7 +3942,6 @@ export class ProxyForwarder {
             const { requestFilterEngine } = await import("@/lib/request-filter-engine");
             await requestFilterEngine.applyFinal(session, messageToSend, processedHeaders);
           }
-          if (typeof speechInput === "string") messageToSend.input = speechInput;
           session.enforceUpstreamRequestMode(messageToSend);
           session.synchronizeRequestModel(messageToSend);
 
@@ -3970,6 +3967,13 @@ export class ProxyForwarder {
               provider.id,
               extractNativeThinkingConfigFromRequestBody(messageToSend, "anthropic")
             );
+          }
+          if (isAudioSpeech) {
+            // Measure the text actually sent, including global, provider and final edits.
+            if (typeof messageToSend.input !== "string" || !messageToSend.input) {
+              throw new ProxyError("input must be a non-empty string", 400);
+            }
+            session.request.message.input = messageToSend.input;
           }
           const bodyString = JSON.stringify(messageToSend);
           if (audioMultipart) {

@@ -1,6 +1,5 @@
 import { logger } from "@/lib/logger";
 import { requestFilterEngine } from "@/lib/request-filter-engine";
-import { isAudioSpeechEndpointPath } from "./endpoint-paths";
 import type { ProxySession } from "./session";
 
 /**
@@ -17,17 +16,12 @@ export class ProxyRequestFilter {
       return;
     }
 
-    // Speech sends (and meters) the caller's exact text; other fields and headers remain filterable.
-    const speechInput = isAudioSpeechEndpointPath(session.requestUrl.pathname)
-      ? session.request.message.input
-      : undefined;
     try {
       await requestFilterEngine.applyGlobal(session);
     } catch (error) {
       // Fail-open: 过滤失败不阻塞主流程
       logger.error("[ProxyRequestFilter] Failed to apply global request filters", { error });
     }
-    if (typeof speechInput === "string") session.request.message.input = speechInput;
     // Identity errors are request failures, not fail-open filter engine errors.
     session.synchronizeRequestModel();
     session.captureRoutingModel();
