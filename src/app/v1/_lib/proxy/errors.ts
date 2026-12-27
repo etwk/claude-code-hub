@@ -96,8 +96,19 @@ export class ProxyError extends Error {
    */
   static async fromUpstreamResponse(
     response: Response,
-    provider: { id: number; name: string }
+    provider: { id: number; name: string },
+    options?: { omitBody?: boolean }
   ): Promise<ProxyError> {
+    if (options?.omitBody) {
+      void response.body?.cancel().catch(() => undefined);
+      return new ProxyError(`Provider returned HTTP ${response.status}`, response.status, {
+        body: "",
+        providerId: provider.id,
+        providerName: provider.name,
+        requestId: ProxyError.extractRequestIdFromHeaders(response.headers),
+      });
+    }
+
     const contentType = response.headers.get("content-type") || "";
     let body = "";
     let parsed: unknown;

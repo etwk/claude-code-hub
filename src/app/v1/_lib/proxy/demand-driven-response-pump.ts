@@ -17,6 +17,9 @@ export interface DemandDrivenResponsePumpOptions {
   source: ReadableStream<Uint8Array>;
   onReadStart?: () => void;
   onChunk: (chunk: Uint8Array) => void;
+  /** Downstream delivery only, excluding prefetch and detached drain. */
+  onDelivery?: (chunk: Uint8Array) => void;
+  onDeliveryTimeout?: () => void;
   onClientCancel?: (reason: unknown) => void;
 }
 
@@ -194,7 +197,7 @@ export function createDemandDrivenResponsePump(
         "AbortError"
       );
       startDrain(error, false);
-      cancelSource(error);
+      if (cancelSource(error)) options.onDeliveryTimeout?.();
     }, PENDING_CHUNK_DEADLINE_MS);
   };
 
@@ -280,7 +283,10 @@ export function createDemandDrivenResponsePump(
         clearPendingChunkDeadline();
         pendingChunk = null;
         try {
-          clientController?.enqueue(chunk);
+          if (clientController) {
+            clientController.enqueue(chunk);
+            options.onDelivery?.(chunk);
+          }
         } catch (error) {
           finishWithError(error);
           return;

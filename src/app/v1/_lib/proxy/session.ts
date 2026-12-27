@@ -9,6 +9,7 @@ import {
 } from "@/app/v1/_lib/gemini/model";
 import { resolveEndpointFamilyByPath } from "@/app/v1/_lib/proxy/endpoint-family-catalog";
 import {
+  isAudioSpeechEndpointPath,
   isCountTokensEndpointPath,
   isOcrEndpointPath,
   normalizeEndpointPath,
@@ -201,6 +202,14 @@ export class ProxySession {
 
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
+  // Binary audio is not successful until the response pump observes a nonempty EOF.
+  speechAttempt?: {
+    endpointId: number | null;
+    endpointUrl: string;
+    attemptNumber: number;
+    retry: boolean;
+    failover: boolean;
+  };
 
   /** 仅在请求内存被强制归还后调用：此时响应早已结束，正文不再属于任何受管额度。 */
   dropRequestBodyAfterForcedMemoryRelease(): void {
@@ -421,8 +430,10 @@ export class ProxySession {
     const headers = new Headers(c.req.header());
     const headerLog = formatHeadersForLog(headers);
     const isOcr = isOcrEndpointPath(requestUrl.pathname);
-    const bodyResult = await parseRequestBody(c, isOcr);
+    const isAudioSpeech = isAudioSpeechEndpointPath(requestUrl.pathname);
+    const bodyResult = await parseRequestBody(c, isOcr, isAudioSpeech);
     if (isOcr) requestUrl.pathname = V1_ENDPOINT_PATHS.OCR;
+    if (isAudioSpeech) requestUrl.pathname = V1_ENDPOINT_PATHS.AUDIO_SPEECH;
 
     // 已在代理内解压请求体：剥离 content-encoding，避免上游对明文再次解码
     // （raw passthrough 也会转发解压后的字节；content-length 由出站黑名单重算）。
@@ -468,7 +479,7 @@ export class ProxySession {
       modelFromBody ??
       modelFromImageRequest ??
       modelFromPath ??
-      (isLikelyGeminiRequest ? "gemini-2.5-flash" : null);
+      (isLikelyGeminiRequest && !isAudioSpeech ? "gemini-2.5-flash" : null);
     const resolvedModel =
       extractedModel !== null && isNativeGeminiModelPath(requestUrl.pathname)
         ? normalizeGeminiModelName(extractedModel)
@@ -490,6 +501,7 @@ export class ProxySession {
       !resolvedModel &&
       isLargeRequestBody &&
       !isOcr &&
+      !isAudioSpeech &&
       normalizeEndpointPath(requestUrl.pathname) !== V1_ENDPOINT_PATHS.SYSTEMONE
     ) {
       logger.warn("[ProxySession] Missing model for large request body", {
@@ -718,8 +730,9 @@ export class ProxySession {
   }
 
   shouldPersistSessionRequestArtifacts(): boolean {
-    // OCR input can contain an entire private document; keep routing metadata only.
-    if (isOcrEndpointPath(this.requestUrl.pathname)) return false;
+    // Keep routing metadata only for requests that may carry an entire document or audio reference.
+    const pathname = this.requestUrl.pathname;
+    if (isOcrEndpointPath(pathname) || isAudioSpeechEndpointPath(pathname)) return false;
     const byteSize = getSessionRequestArtifactByteSize(
       this.request.message,
       this.isOpenAIImageMultipartRequest() ? undefined : this.request.buffer?.byteLength
@@ -903,7 +916,8 @@ export class ProxySession {
    * 获取 messages 数组长度（支持 Claude、Codex 和 Gemini 格式）
    */
   getMessagesLength(): number {
-    if (isOcrEndpointPath(this.requestUrl.pathname)) return 0;
+    const pathname = this.requestUrl.pathname;
+    if (isOcrEndpointPath(pathname) || isAudioSpeechEndpointPath(pathname)) return 0;
     const msg = this.request.message as Record<string, unknown>;
     // Claude 格式: messages[]
     if (Array.isArray(msg.messages)) {
@@ -929,7 +943,8 @@ export class ProxySession {
    * 获取 messages 数组（支持 Claude、Codex 和 Gemini 格式）
    */
   getMessages(): unknown {
-    if (isOcrEndpointPath(this.requestUrl.pathname)) return undefined;
+    const pathname = this.requestUrl.pathname;
+    if (isOcrEndpointPath(pathname) || isAudioSpeechEndpointPath(pathname)) return undefined;
     const msg = this.request.message as Record<string, unknown>;
     // Claude 格式优先
     if (msg.messages !== undefined) {
@@ -1980,8 +1995,13 @@ function parseContentLengthHeader(value: string | undefined): number | null {
 }
 
 const MAX_OCR_REQUEST_BYTES = Math.min(64 * 1024 * 1024, MAX_DECOMPRESSED_REQUEST_BYTES);
+const MAX_SPEECH_REQUEST_BYTES = Math.min(3 * 1024 * 1024, MAX_DECOMPRESSED_REQUEST_BYTES);
 
-async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBodyResult> {
+async function parseRequestBody(
+  c: Context,
+  isOcr: boolean,
+  isAudioSpeech: boolean
+): Promise<RequestBodyResult> {
   const method = c.req.method.toUpperCase();
   const hasBody = method !== "GET" && method !== "HEAD";
 
@@ -1992,6 +2012,10 @@ async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBody
   const contentLength = parseContentLengthHeader(c.req.header("content-length"));
   const contentType = c.req.header("content-type") ?? null;
   const pathname = new URL(c.req.url).pathname;
+  const jsonEndpoint = isOcr ? "OCR" : isAudioSpeech ? "Audio speech" : null;
+  if (isAudioSpeech && contentType?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
+    throw new ProxyError("Audio speech requires application/json", 415);
+  }
   // 原始（可能被压缩的）入站字节：用于截断检测与 multipart 透传。
   const multipart = Boolean(
     isOpenAIImageMultipartContentType(contentType) &&
@@ -2000,13 +2024,13 @@ async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBody
   const loaded = await loadRequestBody(
     c.req.raw,
     !multipart,
-    isOcr ? MAX_OCR_REQUEST_BYTES : undefined
+    isOcr ? MAX_OCR_REQUEST_BYTES : isAudioSpeech ? MAX_SPEECH_REQUEST_BYTES : undefined
   );
   retainRequestMemory(c.req.raw, loaded.lease);
-  if (isOcr) {
+  if (jsonEndpoint) {
     const encoding = c.req.header("content-encoding")?.trim().toLowerCase();
     if (encoding && encoding !== "identity" && !loaded.encoding) {
-      throw new ProxyError("Unsupported OCR request Content-Encoding", 400);
+      throw new ProxyError(`Unsupported ${jsonEndpoint} request Content-Encoding`, 400);
     }
   }
   const rawBodyBuffer = loaded.buffer;
@@ -2127,7 +2151,9 @@ async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBody
   const requestBodyBuffer = loaded.buffer;
   let requestBodyText = "";
   try {
-    requestBodyText = new TextDecoder("utf-8", { fatal: isOcr }).decode(requestBodyBuffer);
+    requestBodyText = new TextDecoder("utf-8", { fatal: jsonEndpoint !== null }).decode(
+      requestBodyBuffer
+    );
     const parsedMessage: unknown = JSON.parse(requestBodyText);
     if (
       parsedMessage === null ||
@@ -2139,7 +2165,8 @@ async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBody
     requestMessage = parsedMessage as Record<string, unknown>;
     requestBodyLog = ""; // 有消费者读取 request.log 时才生成日志视图。
   } catch {
-    if (isOcr) throw new ProxyError("OCR request body must be a JSON object", 400);
+    if (jsonEndpoint)
+      throw new ProxyError(`${jsonEndpoint} request body must be a JSON object`, 400);
     requestMessage = { raw: requestBodyText };
     requestBodyLog = requestBodyText;
     requestBodyLogNote = "请求体不是合法 JSON，已记录原始文本。";
@@ -2148,6 +2175,7 @@ async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBody
     throw new ProxyError("OCR request must not contain duplicate model fields", 400);
   }
   if (isOcr) requestBodyLog = "(OCR document omitted)";
+  if (isAudioSpeech) requestBodyLog = "(audio speech request body omitted)";
   // 解析峰值已结束。请求剩余生命周期（含长时间流式响应、过滤、重试与后台消费者）按正文结构
   // 估算的实际持有量占用额度；密集小对象的 V8 开销计入 structureBytes，不能只按字节数估算。
   loaded.lease.shrinkTo(loaded.retainedBytes);
@@ -2157,7 +2185,7 @@ async function parseRequestBody(c: Context, isOcr: boolean): Promise<RequestBody
     requestBodyLog,
     requestBodyLogNote,
     requestBodyBuffer,
-    lazyLog: !isOcr && requestBodyLogNote === undefined,
+    lazyLog: jsonEndpoint === null && requestBodyLogNote === undefined,
     contentLength,
     // 维持原语义：actualBodyBytes 表示「接收到的原始（线上）字节」，供
     // isLargeRequestBody 的截断提示判断使用，不受解压后体积影响。

@@ -48,7 +48,11 @@ describe("model-price-fields", () => {
   });
 
   test("reports measured rates as supported without hiding them from editable extras", () => {
-    const measuredRates = { input_cost_per_page: 0.004, input_cost_per_audio_second: 0.0002 };
+    const measuredRates = {
+      input_cost_per_page: 0.004,
+      input_cost_per_audio_second: 0.0002,
+      input_cost_per_character: 0.000025,
+    };
     const entries = collectModelPriceFieldEntries({
       ...measuredRates,
       pricing: { openai: measuredRates },

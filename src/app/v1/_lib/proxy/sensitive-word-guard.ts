@@ -41,10 +41,16 @@ export class ProxySensitiveWordGuard {
 
       // 提取所有需要检测的文本
       const normalizedPath = normalizeEndpointPath(session.requestUrl.pathname);
-      const texts =
-        normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE
-          ? extractTextFromSystemOneRequest(session.request.message)
-          : extractTextFromMessages(session.request.message);
+      const isAudioSpeech = normalizedPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH;
+      const input = session.request.message.input;
+      let texts: string[];
+      if (isAudioSpeech) {
+        texts = typeof input === "string" ? [input] : [];
+      } else if (normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE) {
+        texts = extractTextFromSystemOneRequest(session.request.message);
+      } else {
+        texts = extractTextFromMessages(session.request.message);
+      }
       if (normalizedPath === V1_ENDPOINT_PATHS.RERANK) {
         texts.push(...extractTextFromRerankRequest(session.request.message));
       }

@@ -27,6 +27,8 @@ export interface ModelPriceData {
   input_cost_per_page?: number;
   /** USD per second of decoded input audio. */
   input_cost_per_audio_second?: number;
+  /** USD per Unicode code point of input text. */
+  input_cost_per_character?: number;
   // USD per generated second, keyed by the model's resolution tier.
   video_cost_per_second?: Record<string, number>;
 

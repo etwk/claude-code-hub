@@ -3,7 +3,7 @@ import { ProxyResponses } from "./responses";
 import type { ProxySession } from "./session";
 
 /**
- * Require a model for native OCR, rerank and System One scheduling, then enforce user model restrictions.
+ * Require models for native inference endpoints, then enforce user model restrictions.
  * Other endpoints retain their existing optional-model behavior when unrestricted.
  * User allowlists use case-insensitive exact matching.
  */
@@ -19,7 +19,8 @@ export class ProxyModelGuard {
     if (
       normalizedPath === V1_ENDPOINT_PATHS.RERANK ||
       normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE ||
-      normalizedPath === V1_ENDPOINT_PATHS.OCR
+      normalizedPath === V1_ENDPOINT_PATHS.OCR ||
+      normalizedPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH
     ) {
       const model = session.request.message.model;
       if (typeof model !== "string" || model.trim() === "") {
@@ -33,6 +34,17 @@ export class ProxyModelGuard {
         return ProxyResponses.buildError(
           400,
           "document must be an object",
+          "invalid_request_error"
+        );
+      }
+    }
+
+    if (normalizedPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH) {
+      const input = session.request.message.input;
+      if (typeof input !== "string" || input.length === 0) {
+        return ProxyResponses.buildError(
+          400,
+          "input must be a non-empty string",
           "invalid_request_error"
         );
       }

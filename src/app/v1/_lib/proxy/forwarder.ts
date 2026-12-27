@@ -114,6 +114,7 @@ import { startDiscoveryLeaseHeartbeat } from "./discovery-lease-heartbeat";
 import { type DiscoveryProtocol, DiscoveryValidityParser } from "./discovery-validity";
 import { isStandardProxyEndpointPath } from "./endpoint-family-catalog";
 import {
+  isAudioSpeechEndpointPath,
   isOcrEndpointPath,
   isSystemOneEndpointPath,
   normalizeEndpointPath,
@@ -162,6 +163,7 @@ import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./respon
 import {
   finalizeHedgeLoserBilling,
   isCodexResponsesStreamRequest,
+  isSpeechAudio,
   shouldForceCodexResponsesStreamHandling,
 } from "./response-handler";
 import type { ProxySession } from "./session";
@@ -2145,6 +2147,28 @@ export class ProxyForwarder {
           // ========== 空响应检测（仅非流式）==========
           const contentType = response.headers.get("content-type") || "";
           const normalizedContentType = contentType.toLowerCase();
+          if (isAudioSpeechEndpointPath(requestPath) && isSpeechAudio(session, response)) {
+            // Only binary synthesis is supported. Never forward a successful speech
+            // body to generic text/SSE processing, even with an unusual audio MIME.
+            if (
+              /^\s*text\//.test(normalizedContentType) ||
+              isJsonResponseContentType(contentType) ||
+              normalizedContentType.includes("xml")
+            ) {
+              void response.body?.cancel().catch(() => {});
+              throw new ProxyError("Expected binary speech audio", 502);
+            }
+            if (!response.body || response.headers.get("content-length")?.trim() === "0") {
+              throw new EmptyResponseError(currentProvider.id, currentProvider.name, "empty_body");
+            }
+            session.speechAttempt = {
+              ...endpointAudit,
+              attemptNumber: attemptCount,
+              retry: totalProvidersAttempted !== 1 || attemptCount !== 1,
+              failover: totalProvidersAttempted > 1,
+            };
+            return response;
+          }
           const forceCodexResponsesStream = shouldForceCodexResponsesStreamHandling(
             session,
             response
@@ -2450,15 +2474,17 @@ export class ProxyForwarder {
             if (isStrongFake200) {
               const inferredStatus = inferUpstreamErrorStatusCodeFromText(inspectedText);
               const inferredStatusCode = inferredStatus?.statusCode;
+              // Speech errors may echo a full audio reference from the request.
+              const omitBody = requestPath === V1_ENDPOINT_PATHS.AUDIO_SPEECH;
 
               throw new ProxyError(detected.code, inferredStatusCode ?? 502, {
-                body: detected.detail ?? "",
+                body: omitBody ? "" : (detected.detail ?? ""),
                 providerId: currentProvider.id,
                 providerName: currentProvider.name,
-                // 注意：rawBody 仅用于“本次错误响应”向客户端提供更多排查信息（受系统设置控制），
-                // 不参与规则匹配/持久化，避免污染数据库或误触发覆写规则。
-                rawBody: inspectedText,
-                rawBodyTruncated: inspectedTruncated,
+                // rawBody is only used for verbose client errors, not for rule matching.
+                ...(omitBody
+                  ? {}
+                  : { rawBody: inspectedText, rawBodyTruncated: inspectedTruncated }),
                 isSyntheticFake200: true,
                 statusCodeInferred: inferredStatusCode !== undefined,
                 statusCodeInferenceMatcherId: inferredStatus?.matcherId,
@@ -2484,7 +2510,7 @@ export class ProxyForwarder {
 
           // 对于缺失或非法 Content-Length 的情况，需要 clone 并检查响应体
           // 注意：这会增加一定的性能开销，但对于非流式响应是可接受的
-          if ((!contentLength || !hasValidContentLength) && !replayJsonValidationExceededLimit) {
+          if (shouldInspectBody && !hasValidContentLength && !replayJsonValidationExceededLimit) {
             const responseText = inspectedText ?? "";
 
             if (!responseText || responseText.trim() === "") {
@@ -2663,6 +2689,15 @@ export class ProxyForwarder {
             !lastError.isLocalAbort
               ? ErrorCategory.PROVIDER_ERROR
               : await categorizeErrorAsync(lastError);
+          // Speech error bodies are intentionally omitted: classify input rejections
+          // by status rather than trying to match potentially sensitive response text.
+          if (
+            lastError instanceof ProxyError &&
+            isAudioSpeechEndpointPath(requestPath) &&
+            [400, 411, 413, 415, 422].includes(lastError.statusCode)
+          ) {
+            errorCategory = ErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
+          }
           const databaseError = findSafeDatabaseError(lastError);
           if (databaseError) {
             errorCategory = ErrorCategory.LOCAL_OVERLOAD;
@@ -3469,6 +3504,7 @@ export class ProxyForwarder {
     const retainForwardedBody = session.shouldPersistSessionDebugArtifacts() || isLangfuseEnabled();
 
     session.beginProviderAttempt();
+    const isAudioSpeech = isAudioSpeechEndpointPath(session.requestUrl.pathname);
     await ProxyProviderRequestFilter.ensure(session);
     session.applyProviderRetryRectifiers(provider.id);
     session.enforceUpstreamRequestMode();
@@ -3888,11 +3924,12 @@ export class ProxyForwarder {
             });
           }
         } else {
-          // Rerank documents and System One inference fields are opaque application data.
+          // Native inference fields may contain opaque application data.
           const normalizedPath = normalizeEndpointPath(requestPath);
           const filteredMessage = filterPrivateParameters(
             session.request.message,
-            normalizedPath !== V1_ENDPOINT_PATHS.RERANK &&
+            !isAudioSpeech &&
+              normalizedPath !== V1_ENDPOINT_PATHS.RERANK &&
               normalizedPath !== V1_ENDPOINT_PATHS.SYSTEMONE
           ) as Record<string, unknown>;
 
@@ -3952,6 +3989,13 @@ export class ProxyForwarder {
               extractNativeThinkingConfigFromRequestBody(messageToSend, "anthropic")
             );
           }
+          if (isAudioSpeech) {
+            // Measure the text actually sent, including global, provider and final edits.
+            if (typeof messageToSend.input !== "string" || !messageToSend.input) {
+              throw new ProxyError("input must be a non-empty string", 400);
+            }
+            session.request.message.input = messageToSend.input;
+          }
           const bodyString = JSON.stringify(messageToSend);
           if (audioMultipart) {
             requestBody = serializeAudioMultipartBody(
@@ -3968,8 +4012,10 @@ export class ProxyForwarder {
           } else {
             requestBody = bodyString;
           }
-          session.forwardedRequestBody = retainForwardedBody ? bodyString : null;
+          const bodyLog = isAudioSpeech ? session.request.log : bodyString;
+          session.forwardedRequestBody = retainForwardedBody ? bodyLog : null;
           isStreaming =
+            !isAudioSpeech &&
             !isSystemOneEndpointPath(requestPath) &&
             (messageToSend.stream === true ||
               (audioMultipart != null && messageToSend.stream === "true"));
@@ -3983,7 +4029,7 @@ export class ProxyForwarder {
               format: session.originalFormat,
               method: session.method,
               bodyLength: bodyString.length,
-              bodyPreview: bodyString.slice(0, 1000),
+              ...(isAudioSpeech ? {} : { bodyPreview: bodyString.slice(0, 1000) }),
               isStreaming,
             });
           }
@@ -4851,10 +4897,12 @@ export class ProxyForwarder {
       //
       // 正确策略：保留 response timeout 继续监控 body 读取，并在 finally 里清理定时器。
       try {
-        throw await ProxyError.fromUpstreamResponse(response, {
-          id: provider.id,
-          name: provider.name,
-        });
+        throw await ProxyError.fromUpstreamResponse(
+          response,
+          { id: provider.id, name: provider.name },
+          // Validation errors from speech providers can echo reference audio.
+          isAudioSpeech ? { omitBody: true } : undefined
+        );
       } finally {
         clearScheduledResponseTimeout();
         // Release agent ref count (response-handler will never run for error responses)
@@ -4953,6 +5001,7 @@ export class ProxyForwarder {
     if (
       isSystemOneEndpointPath(session.requestUrl.pathname) ||
       isOcrEndpointPath(session.requestUrl.pathname) ||
+      isAudioSpeechEndpointPath(session.requestUrl.pathname) ||
       session.isStreamingHedgeDisabled()
     ) {
       return false;
@@ -4979,7 +5028,11 @@ export class ProxyForwarder {
     if (!endpointPolicy.allowRetry) return { status: "skipped", reason: "retry_not_allowed" };
     if (!endpointPolicy.allowProviderSwitch)
       return { status: "skipped", reason: "provider_switch_not_allowed" };
-    if (message?.stream !== true || isSystemOneEndpointPath(session.requestUrl.pathname)) {
+    if (
+      message?.stream !== true ||
+      isSystemOneEndpointPath(session.requestUrl.pathname) ||
+      isAudioSpeechEndpointPath(session.requestUrl.pathname)
+    ) {
       return { status: "skipped", reason: "non_streaming" };
     }
     if (endpointPolicy.bypassForwarderPreprocessing)
@@ -9607,8 +9660,12 @@ export class ProxyForwarder {
       );
     }
 
+    const blacklist = [...OUTBOUND_TRANSPORT_HEADER_BLACKLIST, "x-api-key"];
+    if (isAudioSpeechEndpointPath(session.requestUrl.pathname)) {
+      blacklist.push(GEMINI_PROTOCOL.HEADERS.API_KEY);
+    }
     const headerProcessor = HeaderProcessor.createForProxy({
-      blacklist: [...OUTBOUND_TRANSPORT_HEADER_BLACKLIST, "x-api-key"],
+      blacklist,
       preserveClientIpHeaders: preserveClientIp,
       overrides,
     });

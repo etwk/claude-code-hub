@@ -23,6 +23,15 @@ describe("hasValidPriceData: generic price-like fields", () => {
     ).toBe(true);
   });
 
+  test.each([
+    { rate: 0, valid: true },
+    { rate: 0.000025, valid: true },
+    { rate: -0.000025, valid: false },
+    { rate: Infinity, valid: false },
+  ])("recognizes standalone character pricing at $rate: $valid", ({ rate, valid }) => {
+    expect(hasValidPriceData({ input_cost_per_character: rate })).toBe(valid);
+  });
+
   test("ignores non price-like numeric metadata", () => {
     expect(
       hasValidPriceData({

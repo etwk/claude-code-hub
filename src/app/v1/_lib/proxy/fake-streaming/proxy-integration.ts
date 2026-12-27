@@ -65,6 +65,7 @@ export async function tryFakeStreamingPath(
     endpointFamilyId === "openai-systemone" ||
     endpointFamilyId === "openai-ocr" ||
     endpointFamilyId === "openai-embeddings" ||
+    endpointFamilyId === "openai-audio-generation" ||
     normalizeEndpointPath(pathname) === "/v1/audio/transcriptions"
   ) {
     return null;

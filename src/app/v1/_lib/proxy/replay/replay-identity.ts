@@ -1,7 +1,7 @@
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { buildScopeTag, sha256Hex, stableStringify } from "@/lib/request-identity";
 import { getCachedProxyRuntimeSettings } from "@/lib/system-settings/proxy-runtime";
-import { isSystemOneEndpointPath } from "../endpoint-paths";
+import { isAudioSpeechEndpointPath, isSystemOneEndpointPath } from "../endpoint-paths";
 import type { ClientFormat } from "../format-mapper";
 import type { ProxySession } from "../session";
 
@@ -55,7 +55,7 @@ export function deriveReplayIdentity(session: ProxySession): ReplayIdentity | nu
     const message = session.request.message;
     if ((message as Record<string, unknown>).stream !== true) return null;
     const endpoint = session.getEndpoint() ?? "/";
-    if (isSystemOneEndpointPath(endpoint)) return null;
+    if (isSystemOneEndpointPath(endpoint) || isAudioSpeechEndpointPath(endpoint)) return null;
 
     const keyId = session.authState?.key?.id;
     const userId = session.authState?.user?.id;

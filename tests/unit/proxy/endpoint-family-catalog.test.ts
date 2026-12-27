@@ -102,8 +102,8 @@ const FAMILY_SAMPLES = [
     id: "openai-audio-generation",
     path: "/v1/audio/speech",
     format: "openai",
-    accountingTier: "none",
-    modelRequired: false,
+    accountingTier: "optional_usage",
+    modelRequired: true,
   },
   {
     id: "openai-audio-transcription",

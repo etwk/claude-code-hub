@@ -7,6 +7,7 @@ const OPENAI_LONG_CONTEXT_TOKEN_THRESHOLD = 272000;
 type UsageMetrics = {
   ocr_pages?: number;
   audio_seconds?: number;
+  input_characters?: number;
   input_tokens?: number;
   output_tokens?: number;
   cache_creation_input_tokens?: number;
@@ -113,27 +114,36 @@ function multiplyCost(quantity: number | undefined, unitCost: number | undefined
   return qtyDecimal.mul(costDecimal);
 }
 
+const MEASURED_INPUT_UNITS = [
+  { quantityKey: "ocr_pages", rateKey: "input_cost_per_page", wholeUnits: true },
+  { quantityKey: "audio_seconds", rateKey: "input_cost_per_audio_second", wholeUnits: false },
+  { quantityKey: "input_characters", rateKey: "input_cost_per_character", wholeUnits: true },
+] as const;
+
 /** A valid measurement with a configured rate (including zero) replaces legacy billing. */
 function calculateMeasuredInputCost(
   usage: UsageMetrics,
   priceData: ModelPriceData
 ): Decimal | null {
-  const { ocr_pages: pages, audio_seconds: seconds } = usage;
-  const { input_cost_per_page: pageRate, input_cost_per_audio_second: audioRate } = priceData;
-  const pageCost =
-    isFiniteNonNegativeNumber(pages) &&
-    pages > 0 &&
-    Number.isSafeInteger(pages) &&
-    isFiniteNonNegativeNumber(pageRate)
-      ? new Decimal(pages).mul(pageRate)
-      : null;
+  let total: Decimal | null = null;
+  for (const { quantityKey, rateKey, wholeUnits } of MEASURED_INPUT_UNITS) {
+    const quantity = usage[quantityKey];
+    if (
+      !isFiniteNonNegativeNumber(quantity) ||
+      quantity === 0 ||
+      (wholeUnits && !Number.isSafeInteger(quantity))
+    ) {
+      continue;
+    }
 
-  if (isFiniteNonNegativeNumber(seconds) && seconds > 0 && isFiniteNonNegativeNumber(audioRate)) {
-    const audioCost = new Decimal(seconds).mul(audioRate);
-    return pageCost?.add(audioCost) ?? audioCost;
+    const rate = priceData[rateKey];
+    if (!isFiniteNonNegativeNumber(rate)) continue;
+
+    const cost = new Decimal(quantity).mul(rate);
+    total = total === null ? cost : cost.add(total);
   }
 
-  return pageCost;
+  return total;
 }
 
 function resolveLongContextThreshold(priceData: ModelPriceData): number {

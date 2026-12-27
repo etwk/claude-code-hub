@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { pinModelPricingProviderAsManual } from "@/actions/model-prices";
+import { pinModelPricingProviderAsManual, upsertSingleModelPrice } from "@/actions/model-prices";
 import type { ModelPrice, ModelPriceData } from "@/types/model-price";
 
 // Mock dependencies
@@ -266,6 +266,38 @@ describe("Model Price Actions", () => {
       );
     });
 
+    it.each([
+      { value: "0.000025", rate: 0.000025 },
+      { value: 0, rate: 0 },
+    ])("should save an advanced character rate of $value", async ({ value, rate }) => {
+      upsertModelPriceMock.mockResolvedValueOnce(
+        makeMockPrice("speech-model", { input_cost_per_character: rate })
+      );
+      const result = await upsertSingleModelPrice({
+        modelName: "speech-model",
+        mode: "completion",
+        extraFieldsJson: JSON.stringify({ input_cost_per_character: value }),
+      });
+
+      expect(result.ok).toBe(true);
+      expect(upsertModelPriceMock).toHaveBeenCalledWith(
+        "speech-model",
+        expect.objectContaining({ input_cost_per_character: rate })
+      );
+    });
+
+    it("should reject a negative advanced character rate", async () => {
+      const result = await upsertSingleModelPrice({
+        modelName: "speech-model",
+        mode: "completion",
+        extraFieldsJson: JSON.stringify({ input_cost_per_character: -0.000025 }),
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("input_cost_per_character");
+      expect(upsertModelPriceMock).not.toHaveBeenCalled();
+    });
+
     it("should reject invalid extra JSON", async () => {
       const { upsertSingleModelPrice } = await import("@/actions/model-prices");
       const result = await upsertSingleModelPrice({
@@ -472,37 +504,50 @@ describe("Model Price Actions", () => {
     });
   });
 
-  it("pins the selected provider's rates without inheriting measured rates from the default", async () => {
-    findLatestPriceByModelAndSourceMock.mockResolvedValue(
-      makeMockPrice(
+  it.each([undefined, 0.000025])(
+    "pins the selected provider's character rate %s without inheriting the default's rates",
+    async (characterRate) => {
+      upsertModelPriceMock.mockResolvedValueOnce(
+        makeMockPrice("specialist", { input_cost_per_character: characterRate })
+      );
+      findLatestPriceByModelAndSourceMock.mockResolvedValue(
+        makeMockPrice(
+          "specialist",
+          {
+            input_cost_per_page: 0.03,
+            input_cost_per_audio_second: 0.01,
+            input_cost_per_character: 0.0001,
+            video_cost_per_second: { small: 4 },
+            input_cost_per_request: 0.25,
+            pricing: {
+              openrouter: {
+                input_cost_per_audio_second: 0.001,
+                ...(characterRate === undefined ? {} : { input_cost_per_character: characterRate }),
+              },
+            },
+          },
+          "cloud"
+        )
+      );
+
+      const result = await pinModelPricingProviderAsManual({
+        modelName: "specialist",
+        pricingProviderKey: "openrouter",
+      });
+
+      expect(result.ok).toBe(true);
+      expect(upsertModelPriceMock).toHaveBeenCalledWith(
         "specialist",
-        {
-          input_cost_per_page: 0.03,
-          input_cost_per_audio_second: 0.01,
-          video_cost_per_second: { small: 4 },
+        expect.objectContaining({
+          input_cost_per_page: undefined,
+          input_cost_per_audio_second: 0.001,
+          input_cost_per_character: characterRate,
+          video_cost_per_second: undefined,
           input_cost_per_request: 0.25,
-          pricing: { openrouter: { input_cost_per_audio_second: 0.001 } },
-        },
-        "cloud"
-      )
-    );
-
-    const result = await pinModelPricingProviderAsManual({
-      modelName: "specialist",
-      pricingProviderKey: "openrouter",
-    });
-
-    expect(result.ok).toBe(true);
-    expect(upsertModelPriceMock).toHaveBeenCalledWith(
-      "specialist",
-      expect.objectContaining({
-        input_cost_per_page: undefined,
-        input_cost_per_audio_second: 0.001,
-        video_cost_per_second: undefined,
-        input_cost_per_request: 0.25,
-      })
-    );
-  });
+        })
+      );
+    }
+  );
 
   describe("processPriceTableInternal - source handling", () => {
     it("should skip manual prices during sync by default", async () => {

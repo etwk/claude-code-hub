@@ -76,7 +76,7 @@ function createMockSession(overrides: Partial<ProxySession> = {}): ProxySession 
     },
     headers: new Headers(),
     userAgent: "claude_cli/1.0",
-    requestUrl: "http://localhost/v1/messages",
+    requestUrl: new URL("http://localhost/v1/messages"),
     method: "POST",
     originalFormat: "claude",
     highConcurrencyModeEnabled: false,

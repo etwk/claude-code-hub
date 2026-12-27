@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GeminiAdapter } from "@/app/v1/_lib/gemini/adapter";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
+import { SessionManager } from "@/lib/session-manager";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
@@ -16,8 +17,12 @@ const mocks = vi.hoisted(() => ({
   durable:
     vi.fn<(id: number, details: object, options?: TerminalWriterOptions) => Promise<boolean>>(),
   recordFailure: vi.fn<(providerId: number, error: Error) => Promise<void>>(),
+  recordSuccess: vi.fn(),
+  endpointSuccess: vi.fn(),
+  endpointFailure: vi.fn(),
   tasks: Array.from<Promise<void>>([]),
   trackerEnd: vi.fn(),
+  charge: vi.fn(),
 }));
 
 const replayControl = vi.hoisted(() => {
@@ -68,7 +73,11 @@ vi.mock("@/lib/async-task-manager", () => ({
 }));
 vi.mock("@/lib/circuit-breaker", () => ({
   recordFailure: mocks.recordFailure,
-  recordSuccess: vi.fn(),
+  recordSuccess: mocks.recordSuccess,
+}));
+vi.mock("@/lib/endpoint-circuit-breaker", () => ({
+  recordEndpointSuccess: mocks.endpointSuccess,
+  recordEndpointFailure: mocks.endpointFailure,
 }));
 vi.mock("@/lib/config/system-settings-cache", () => ({
   getCachedSystemSettings: vi.fn(async () => ({ billNonSuccessfulRequests: false })),
@@ -93,7 +102,7 @@ vi.mock("@/app/v1/_lib/proxy/replay/replay-spool", () => ({
 }));
 vi.mock("@/repository/message", () => ({
   addMessageRequestHedgeLoserCost: vi.fn(),
-  updateMessageRequestCostWithBreakdown: vi.fn(),
+  updateMessageRequestCostWithBreakdown: mocks.charge,
   updateMessageRequestDetails: vi.fn(),
   updateMessageRequestDetailsDurably: mocks.durable,
   updateMessageRequestDetailsIfUnfinalized: mocks.conditional,
@@ -229,6 +238,37 @@ async function createSession(
   return session;
 }
 
+async function speechSession(stream: boolean) {
+  const request = new Request("https://hub.test/v1/audio/speech", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "tts",
+      input: "音\u{20000}e\u0301 ",
+      voice: "test",
+      instructions: "slowly",
+      stream,
+    }),
+  });
+  const session = await ProxySession.fromContext(new Context(request));
+  session.setProvider(createProvider("openai-compatible"));
+  session.setMessageContext(MESSAGE);
+  session.speechAttempt = {
+    endpointId: 17,
+    endpointUrl: "https://provider.test",
+    attemptNumber: 1,
+    retry: false,
+    failover: false,
+  };
+  vi.spyOn(session, "getResolvedPricingByBillingSource").mockResolvedValue({
+    resolvedModelName: "tts",
+    resolvedPricingProviderKey: "test",
+    source: "local_manual",
+    priceData: { input_cost_per_character: 0.00002 },
+  });
+  return session;
+}
+
 async function settleTasks(): Promise<PromiseSettledResult<void>[]> {
   const settlements = Array.from<PromiseSettledResult<void>>([]);
   while (mocks.tasks.length > 0) {
@@ -262,6 +302,157 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     mocks.recordFailure.mockResolvedValue(undefined);
     replayControl.state.enabled = false;
     replayControl.state.terminal = false;
+  });
+
+  it.each(["audio/mpeg", "audio/pcm;rate=24000", "application/x-wav"])(
+    "preserves %s bytes and charges only input code points at EOF",
+    async (type) => {
+      const session = await speechSession(type.startsWith("audio/pcm"));
+      const source = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = source.writable.getWriter();
+      const upstream = new Response(source.readable, { headers: { "content-type": type } });
+      const response = await ProxyResponseHandler.dispatch(session, upstream);
+      const reader = response.body!.getReader();
+      const bytes = new Uint8Array([0xff, 0x80, 0, 0x0d]);
+      await writer.write(bytes);
+      expect((await reader.read()).value).toEqual(bytes);
+      expect(mocks.charge).not.toHaveBeenCalled();
+      expect(mocks.recordSuccess).not.toHaveBeenCalled();
+      expect(mocks.endpointSuccess).not.toHaveBeenCalled();
+      await writer.close();
+      expect((await reader.read()).done).toBe(true);
+      await settleTasks();
+      await vi.waitFor(() => expect(mocks.recordSuccess).toHaveBeenCalledExactlyOnceWith(7));
+      expect(mocks.endpointSuccess).toHaveBeenCalledExactlyOnceWith(17);
+      expect(mocks.charge).toHaveBeenCalledExactlyOnceWith(
+        41,
+        expect.anything(),
+        expect.objectContaining({ total: "0.0001" })
+      );
+      expect(mocks.durable).toHaveBeenCalledWith(
+        41,
+        expect.objectContaining({ statusCode: 200 }),
+        expect.anything()
+      );
+      expect(replayControl.create).not.toHaveBeenCalled();
+    }
+  );
+
+  it("only moves a speech session to its fallback after nonempty EOF", async () => {
+    const session = await speechSession(true);
+    const bind = vi
+      .spyOn(SessionManager, "updateSessionBindingSmart")
+      .mockResolvedValue({ updated: true, reason: "bound" });
+    const update = vi.spyOn(SessionManager, "updateSessionProvider").mockResolvedValue(undefined);
+    vi.spyOn(SessionManager, "updateSessionUsage").mockResolvedValue(undefined);
+    session.sessionId = "speech-failover";
+    session.setSessionBindingAllowed(true);
+    session.speechAttempt = {
+      endpointId: 17,
+      endpointUrl: "https://provider.test",
+      attemptNumber: 1,
+      retry: true,
+      failover: true,
+    };
+    const upstream = new Response(new Uint8Array([0x41, 0x80]), {
+      headers: { "content-type": "audio/pcm" },
+    });
+    const response = await ProxyResponseHandler.dispatch(session, upstream);
+    expect(bind).not.toHaveBeenCalled();
+    await response.arrayBuffer();
+    await settleTasks();
+    await vi.waitFor(() =>
+      expect(bind).toHaveBeenCalledExactlyOnceWith("speech-failover", 7, 1, false, true, null)
+    );
+    expect(update).toHaveBeenCalledWith(
+      "speech-failover",
+      expect.objectContaining({ providerId: 7 })
+    );
+  });
+
+  it.each([false, true])(
+    "charges cancellation only after downstream delivery: %s",
+    async (read) => {
+      const session = await speechSession(true);
+      const source = new TransformStream<Uint8Array, Uint8Array>();
+      const writer = source.writable.getWriter();
+      const response = await ProxyResponseHandler.dispatch(
+        session,
+        new Response(source.readable, { headers: { "content-type": "audio/pcm" } })
+      );
+      const reader = response.body!.getReader();
+      await writer.write(new Uint8Array([0x80, 0x11]));
+      if (read) await reader.read();
+      await reader.cancel();
+      await settleTasks();
+      expect(mocks.charge).toHaveBeenCalledTimes(read ? 1 : 0);
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+      expect(mocks.endpointFailure).not.toHaveBeenCalled();
+      expect(mocks.recordSuccess).not.toHaveBeenCalled();
+      expect(mocks.endpointSuccess).not.toHaveBeenCalled();
+      expect(mocks.durable).toHaveBeenCalledWith(
+        41,
+        expect.objectContaining({ statusCode: 499 }),
+        expect.anything()
+      );
+    }
+  );
+
+  it("does not penalize the provider when the speech consumer stalls", async () => {
+    const session = await speechSession(true);
+    vi.useFakeTimers();
+    try {
+      const response = await ProxyResponseHandler.dispatch(
+        session,
+        new Response(new Uint8Array([0x41, 0x80]), { headers: { "content-type": "audio/pcm" } })
+      );
+      await vi.advanceTimersByTimeAsync(60_001);
+      await expect(response.arrayBuffer()).rejects.toThrow(/not consumed/);
+      await settleTasks();
+      expect(mocks.durable).toHaveBeenCalledWith(
+        41,
+        expect.objectContaining({ statusCode: 499 }),
+        expect.anything()
+      );
+      expect(mocks.charge).not.toHaveBeenCalled();
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+      expect(mocks.endpointFailure).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["empty", "truncated", "error"])("does not charge for %s speech", async (mode) => {
+    const session = await speechSession(true);
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = source.writable.getWriter();
+    const upstream =
+      mode === "error"
+        ? Response.json({ error: { message: "invalid voice" } }, { status: 400 })
+        : new Response(source.readable, { headers: { "content-type": "audio/pcm" } });
+    const response = await ProxyResponseHandler.dispatch(session, upstream);
+    const reader = response.body!.getReader();
+    if (mode === "empty") await writer.close();
+    if (mode === "truncated") await writer.write(new Uint8Array([0x80, 0x11]));
+    await reader.read();
+    if (mode === "truncated") await writer.abort(new Error("disconnected"));
+    await settleTasks();
+    if (mode === "empty" || mode === "truncated") {
+      await vi.waitFor(() =>
+        expect(mocks.recordFailure).toHaveBeenCalledExactlyOnceWith(7, expect.any(Error))
+      );
+      expect(mocks.endpointFailure).toHaveBeenCalledExactlyOnceWith(17, expect.any(Error));
+    }
+    expect(mocks.recordSuccess).not.toHaveBeenCalled();
+    expect(mocks.endpointSuccess).not.toHaveBeenCalled();
+    expect(mocks.charge).not.toHaveBeenCalled();
+    expect(mocks.durable).toHaveBeenCalledWith(
+      41,
+      expect.objectContaining({
+        statusCode: mode === "error" ? 400 : 502,
+      }),
+      expect.anything()
+    );
   });
 
   it("uses conditional persistence before recording a nonstream provider failure", async () => {

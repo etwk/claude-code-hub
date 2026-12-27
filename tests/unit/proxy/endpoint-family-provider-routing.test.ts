@@ -95,7 +95,7 @@ const ENDPOINT_PROVIDER_CASES = [
   {
     id: "openai-audio-generation",
     path: "/v1/audio/speech",
-    requestedModel: "",
+    requestedModel: "speech-example",
     expectedProviderType: "openai-compatible",
   },
   {
