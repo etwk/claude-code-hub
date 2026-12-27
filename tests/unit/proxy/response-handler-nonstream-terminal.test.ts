@@ -304,7 +304,7 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     replayControl.state.terminal = false;
   });
 
-  it.each(["audio/mpeg", "audio/pcm;rate=24000"])(
+  it.each(["audio/mpeg", "audio/pcm;rate=24000", "application/x-wav"])(
     "preserves %s bytes and charges only input code points at EOF",
     async (type) => {
       const session = await speechSession(type.startsWith("audio/pcm"));

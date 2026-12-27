@@ -2827,10 +2827,8 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
 // Never clone it into a text decoder, debug snapshot, rectifier or replay buffer.
 export function isSpeechAudio(session: ProxySession, response: Response): boolean {
   return (
+    response.ok &&
     session.provider?.providerType === "openai-compatible" &&
-    /^\s*(?:audio\/[^;\s]+|application\/octet-stream)\s*(?:;|$)/i.test(
-      response.headers.get("content-type") ?? ""
-    ) &&
     normalizeEndpointPath(session.requestUrl.pathname) === V1_ENDPOINT_PATHS.AUDIO_SPEECH
   );
 }

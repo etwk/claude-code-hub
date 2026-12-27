@@ -195,6 +195,15 @@ describe("native audio speech public API", () => {
     }
   });
 
+  it("does not return a JSON error as successful audio", async () => {
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async () =>
+      Response.json({ error: { message: "speech unavailable" } })
+    );
+    const response = await post(JSON.stringify(payload));
+    expect(response.status).toBeGreaterThanOrEqual(500);
+    expect(await response.text()).not.toContain("speech unavailable");
+  });
+
   it("requires POST without forwarding unsupported methods or encoded aliases", async () => {
     const notAllowed = await v1App.request(endpoint);
     expect(notAllowed.status).toBe(405);

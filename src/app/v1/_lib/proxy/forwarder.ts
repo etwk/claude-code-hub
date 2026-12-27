@@ -2147,6 +2147,28 @@ export class ProxyForwarder {
           // ========== 空响应检测（仅非流式）==========
           const contentType = response.headers.get("content-type") || "";
           const normalizedContentType = contentType.toLowerCase();
+          if (isAudioSpeechEndpointPath(requestPath) && isSpeechAudio(session, response)) {
+            // Only binary synthesis is supported. Never forward a successful speech
+            // body to generic text/SSE processing, even with an unusual audio MIME.
+            if (
+              /^\s*text\//.test(normalizedContentType) ||
+              isJsonResponseContentType(contentType) ||
+              normalizedContentType.includes("xml")
+            ) {
+              void response.body?.cancel().catch(() => {});
+              throw new ProxyError("Expected binary speech audio", 502);
+            }
+            if (!response.body || response.headers.get("content-length")?.trim() === "0") {
+              throw new EmptyResponseError(currentProvider.id, currentProvider.name, "empty_body");
+            }
+            session.speechAttempt = {
+              ...endpointAudit,
+              attemptNumber: attemptCount,
+              retry: totalProvidersAttempted !== 1 || attemptCount !== 1,
+              failover: totalProvidersAttempted > 1,
+            };
+            return response;
+          }
           const forceCodexResponsesStream = shouldForceCodexResponsesStreamHandling(
             session,
             response
@@ -2398,16 +2420,6 @@ export class ProxyForwarder {
             isJson &&
             hasValidContentLength &&
             contentLengthBytes <= NON_STREAM_BODY_INSPECTION_MAX_BYTES;
-          if (isAudioSpeechEndpointPath(requestPath) && isSpeechAudio(session, response)) {
-            // Do not preview audio or commit provider/endpoint health on headers alone.
-            session.speechAttempt = {
-              ...endpointAudit,
-              attemptNumber: attemptCount,
-              retry: totalProvidersAttempted !== 1 || attemptCount !== 1,
-              failover: totalProvidersAttempted > 1,
-            };
-            return response;
-          }
           // Fake-200 detection is a core failover guard, so it remains active in
           // high-concurrency mode even though optional diagnostics are disabled.
           const shouldInspectBody = isHtml || !hasValidContentLength || shouldInspectJson;
