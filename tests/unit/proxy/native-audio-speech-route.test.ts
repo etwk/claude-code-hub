@@ -214,6 +214,29 @@ describe("native audio speech public API", () => {
     expect(await response.text()).not.toContain("speech unavailable");
   });
 
+  it("guards the realtime handshake without forwarding or billing a synthetic prompt", async () => {
+    const admission = (key?: string) =>
+      v1App.request("/v1/realtime", {
+        method: "HEAD",
+        headers: key ? { authorization: `Bearer ${key}` } : {},
+      });
+    vi.stubEnv("REALTIME_SPEECH_MODEL", "tts-public");
+    try {
+      expect((await admission()).status).toBe(401);
+      expect((await admission("client-key")).status).toBe(204);
+      vi.stubEnv("REALTIME_SPEECH_MODEL", "restricted");
+      expect((await admission("client-key")).status).toBe(400);
+      expect((await v1App.request("/v1/realtime")).status).toBe(426);
+      expect((await v1App.request("/v1/realtime", { method: "POST" })).status).toBe(426);
+      expect((await v1App.request("/v1/%72ealtime")).status).toBe(404);
+      expect((await v1App.request("/v1/realtime/other")).status).toBe(404);
+      expect(ProxyMessageService.ensureContext).not.toHaveBeenCalled();
+      expect(forwarder.fetchWithoutAutoDecode).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("requires POST without forwarding unsupported methods or encoded aliases", async () => {
     const notAllowed = await v1App.request(endpoint);
     expect(notAllowed.status).toBe(405);

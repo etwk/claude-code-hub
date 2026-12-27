@@ -8,7 +8,9 @@ import {
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
 import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "@/app/v1/_lib/proxy/endpoint-paths";
+import { GuardPipelineBuilder } from "@/app/v1/_lib/proxy/guard-pipeline";
 import { ProxyResponses } from "@/app/v1/_lib/proxy/responses";
+import { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
 import { isReservedVideoPath } from "@/app/v1/_lib/video/config";
 import { handleVideo } from "@/app/v1/_lib/video/handler";
@@ -89,6 +91,24 @@ app.all("*", async (c) => {
     }
   }
   const candidate = normalizeEndpointPath(decodedPath.replace(/\/{2,}/g, "/"));
+  const speechModel = process.env.REALTIME_SPEECH_MODEL?.trim();
+  if (speechModel && (candidate === "/v1/realtime" || candidate.startsWith("/v1/realtime/"))) {
+    if (pathname !== "/v1/realtime") {
+      return ProxyResponses.buildError(404, "Unknown realtime endpoint", "invalid_request_error");
+    }
+    if (c.req.method !== "HEAD") {
+      return ProxyResponses.buildError(426, "WebSocket upgrade required", "invalid_request_error");
+    }
+    // Bodyless admission before accepting a WebSocket. Do not select a provider, reserve
+    // concurrency or record a billable request for an idle socket. Each utterance runs
+    // the complete /v1/audio/speech pipeline, including re-authentication and limits.
+    const session = ProxySession.forAccessCheck(c, speechModel);
+    const admission = GuardPipelineBuilder.build({ steps: ["auth", "client", "model", "version"] });
+    const rejection = await admission.run(session);
+    return (
+      rejection ?? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
+    );
+  }
   const reservedEndpoint = POST_ONLY_ENDPOINTS.find(
     ([path]) => candidate === path || candidate.startsWith(`${path}/`)
   );

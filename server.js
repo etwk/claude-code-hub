@@ -2,8 +2,9 @@
 //
 // Purpose: add WebSocket upgrade support on /v1/responses so clients that speak
 // the OpenAI Responses WebSocket protocol (text JSON frames with
-// type=response.create) can proxy through CCH. All other HTTP traffic is
-// delegated to the Next.js App Router handler unchanged.
+// type=response.create) can proxy through CCH. Optional speech sessions on
+// /v1/realtime use the same private worker listener for admission and for
+// each committed utterance. Ordinary HTTP stays in the Next.js App Router.
 //
 // Architecture: this server is a thin tunnel. For each client WebSocket frame,
 // we build an equivalent HTTP POST against the same app's /v1/responses
@@ -1155,8 +1156,12 @@ function createNextAppWithPrivateServer(nextFactory, options) {
   return { app, internalServer };
 }
 
-function createPublicUpgradeHandler({ dev, internalServer, wss, internalHttpTarget }) {
+function createPublicUpgradeHandler({ dev, internalServer, wss, internalHttpTarget, speech }) {
   return (req, socket, head) => {
+    if (speech && req.url?.split("?", 1)[0] === "/v1/realtime") {
+      speech.upgrade(req, socket, head);
+      return;
+    }
     if (!isResponsesWsUpgrade(req)) {
       try {
         // Browser page/asset requests initialize Next's private upgrade listener.
@@ -1279,7 +1284,15 @@ async function main() {
   const wss = WebSocketServer
     ? new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES })
     : null;
-  server.on("upgrade", createPublicUpgradeHandler({ dev, internalServer, wss, internalHttpTarget }));
+  const speechModel = process.env.REALTIME_SPEECH_MODEL?.trim();
+  const speech = WebSocketServer && speechModel
+    ? require("./server-lib/realtime-speech.cjs").createSpeechGateway({
+        WebSocketServer,
+        model: speechModel,
+        internalHttpTarget,
+      })
+    : null;
+  server.on("upgrade", createPublicUpgradeHandler({ dev, internalServer, wss, internalHttpTarget, speech }));
 
   try {
     await listenServer(server, { port, host: hostname });
@@ -1288,7 +1301,7 @@ async function main() {
     throw error;
   }
 
-  registerOrchestratedShutdown(server, wss, [internalServer]);
+  registerOrchestratedShutdown(server, wss, [internalServer, speech]);
   log("info", "server_listening", {
     hostname,
     port,
