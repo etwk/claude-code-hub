@@ -2689,6 +2689,15 @@ export class ProxyForwarder {
             !lastError.isLocalAbort
               ? ErrorCategory.PROVIDER_ERROR
               : await categorizeErrorAsync(lastError);
+          // Speech error bodies are intentionally omitted: classify input rejections
+          // by status rather than trying to match potentially sensitive response text.
+          if (
+            lastError instanceof ProxyError &&
+            isAudioSpeechEndpointPath(requestPath) &&
+            [400, 411, 413, 415, 422].includes(lastError.statusCode)
+          ) {
+            errorCategory = ErrorCategory.NON_RETRYABLE_CLIENT_ERROR;
+          }
           const databaseError = findSafeDatabaseError(lastError);
           if (databaseError) {
             errorCategory = ErrorCategory.LOCAL_OVERLOAD;

@@ -195,6 +195,16 @@ describe("native audio speech public API", () => {
     }
   });
 
+  it.each([400, 422])("does not retry or echo speech input rejected with %i", async (status) => {
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async () =>
+      Response.json({ error: { message: payload.reference.data } }, { status })
+    );
+    const response = await post(JSON.stringify(payload));
+    expect(response.status).toBe(status);
+    expect(await response.text()).not.toContain(payload.reference.data);
+    expect(forwarder.fetchWithoutAutoDecode).toHaveBeenCalledOnce();
+  });
+
   it("does not return a JSON error as successful audio", async () => {
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async () =>
       Response.json({ error: { message: "speech unavailable" } })
