@@ -214,6 +214,45 @@ describe("native audio speech public API", () => {
     expect(await response.text()).not.toContain("speech unavailable");
   });
 
+  it("guards the realtime handshake without forwarding or billing a synthetic prompt", async () => {
+    const admission = (key?: string) =>
+      v1App.request("/v1/realtime", {
+        method: "HEAD",
+        headers: {
+          ...(key ? { authorization: `Bearer ${key}` } : {}),
+          "x-cch-internal-secret": "test-local-tunnel",
+          "x-cch-responses-ws-forward": "1",
+        },
+      });
+    vi.stubEnv("CCH_RESPONSES_WS_INTERNAL_SECRET", "test-local-tunnel");
+    vi.stubEnv("REALTIME_SPEECH_MODEL", "tts-public");
+    try {
+      expect((await admission()).status).toBe(401);
+      const admitted = await admission("client-key");
+      expect(admitted.status).toBe(204);
+      expect(admitted.headers.get("x-cch-speech-principal")).toBe("1");
+      const external = await v1App.request("/v1/realtime", { method: "HEAD" });
+      expect(external.status).toBe(426);
+      expect(external.headers.has("x-cch-speech-principal")).toBe(false);
+      vi.stubEnv("REALTIME_SPEECH_MODEL", "restricted");
+      expect((await admission("client-key")).status).toBe(400);
+      expect((await v1App.request("/v1/realtime")).status).toBe(426);
+      expect((await v1App.request("/v1/realtime", { method: "POST" })).status).toBe(426);
+      expect((await v1App.request("/v1/%72ealtime")).status).toBe(404);
+      // The separate OpenAI sessions API still reaches normal proxy authentication.
+      const sessions = await v1App.request("/v1/realtime/sessions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "tts-public" }),
+      });
+      expect(sessions.status).toBe(401);
+      expect(ProxyMessageService.ensureContext).not.toHaveBeenCalled();
+      expect(forwarder.fetchWithoutAutoDecode).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("requires POST without forwarding unsupported methods or encoded aliases", async () => {
     const notAllowed = await v1App.request(endpoint);
     expect(notAllowed.status).toBe(405);
