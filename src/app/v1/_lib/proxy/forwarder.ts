@@ -2404,6 +2404,7 @@ export class ProxyForwarder {
               ...endpointAudit,
               attemptNumber: attemptCount,
               retry: totalProvidersAttempted !== 1 || attemptCount !== 1,
+              failover: totalProvidersAttempted > 1,
             };
             return response;
           }

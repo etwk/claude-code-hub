@@ -208,6 +208,7 @@ export class ProxySession {
     endpointUrl: string;
     attemptNumber: number;
     retry: boolean;
+    failover: boolean;
   };
 
   /** 仅在请求内存被强制归还后调用：此时响应早已结束，正文不再属于任何受管额度。 */

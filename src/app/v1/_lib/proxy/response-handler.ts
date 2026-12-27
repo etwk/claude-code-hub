@@ -2873,6 +2873,28 @@ function finalizeSpeechAttempt(
         : providerHealth.recordSuccess(provider.id)
     );
   }
+  if (!error && attempt) {
+    const sessionId = session.sessionId;
+    if (sessionId && isSessionBindingMutationAllowed(session)) {
+      effects.push(async () => {
+        await SessionManager.updateSessionBindingSmart(
+          sessionId,
+          provider.id,
+          provider.priority || 0,
+          !attempt.retry,
+          attempt.failover,
+          session.authState?.key?.id ?? null
+        );
+        if (session.shouldTrackSessionObservability()) {
+          await SessionManager.updateSessionProvider(sessionId, {
+            providerId: provider.id,
+            providerName: provider.name,
+          });
+        }
+      });
+    }
+    effects.push(() => recordAffinityWinner(session, provider.id));
+  }
   return effects;
 }
 

@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GeminiAdapter } from "@/app/v1/_lib/gemini/adapter";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
+import { SessionManager } from "@/lib/session-manager";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
@@ -257,6 +258,7 @@ async function speechSession(stream: boolean) {
     endpointUrl: "https://provider.test",
     attemptNumber: 1,
     retry: false,
+    failover: false,
   };
   vi.spyOn(session, "getResolvedPricingByBillingSource").mockResolvedValue({
     resolvedModelName: "tts",
@@ -335,6 +337,38 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
       expect(replayControl.create).not.toHaveBeenCalled();
     }
   );
+
+  it("only moves a speech session to its fallback after nonempty EOF", async () => {
+    const session = await speechSession(true);
+    const bind = vi
+      .spyOn(SessionManager, "updateSessionBindingSmart")
+      .mockResolvedValue({ updated: true, reason: "bound" });
+    const update = vi.spyOn(SessionManager, "updateSessionProvider").mockResolvedValue(undefined);
+    vi.spyOn(SessionManager, "updateSessionUsage").mockResolvedValue(undefined);
+    session.sessionId = "speech-failover";
+    session.setSessionBindingAllowed(true);
+    session.speechAttempt = {
+      endpointId: 17,
+      endpointUrl: "https://provider.test",
+      attemptNumber: 1,
+      retry: true,
+      failover: true,
+    };
+    const upstream = new Response(new Uint8Array([0x41, 0x80]), {
+      headers: { "content-type": "audio/pcm" },
+    });
+    const response = await ProxyResponseHandler.dispatch(session, upstream);
+    expect(bind).not.toHaveBeenCalled();
+    await response.arrayBuffer();
+    await settleTasks();
+    await vi.waitFor(() =>
+      expect(bind).toHaveBeenCalledExactlyOnceWith("speech-failover", 7, 1, false, true, null)
+    );
+    expect(update).toHaveBeenCalledWith(
+      "speech-failover",
+      expect.objectContaining({ providerId: 7 })
+    );
+  });
 
   it.each(["empty", "cancel", "truncated", "error"])(
     "does not charge for %s speech",
