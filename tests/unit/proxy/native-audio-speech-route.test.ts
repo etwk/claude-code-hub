@@ -218,12 +218,22 @@ describe("native audio speech public API", () => {
     const admission = (key?: string) =>
       v1App.request("/v1/realtime", {
         method: "HEAD",
-        headers: key ? { authorization: `Bearer ${key}` } : {},
+        headers: {
+          ...(key ? { authorization: `Bearer ${key}` } : {}),
+          "x-cch-internal-secret": "test-local-tunnel",
+          "x-cch-responses-ws-forward": "1",
+        },
       });
+    vi.stubEnv("CCH_RESPONSES_WS_INTERNAL_SECRET", "test-local-tunnel");
     vi.stubEnv("REALTIME_SPEECH_MODEL", "tts-public");
     try {
       expect((await admission()).status).toBe(401);
-      expect((await admission("client-key")).status).toBe(204);
+      const admitted = await admission("client-key");
+      expect(admitted.status).toBe(204);
+      expect(admitted.headers.get("x-cch-speech-principal")).toBe("1");
+      const external = await v1App.request("/v1/realtime", { method: "HEAD" });
+      expect(external.status).toBe(426);
+      expect(external.headers.has("x-cch-speech-principal")).toBe(false);
       vi.stubEnv("REALTIME_SPEECH_MODEL", "restricted");
       expect((await admission("client-key")).status).toBe(400);
       expect((await v1App.request("/v1/realtime")).status).toBe(426);

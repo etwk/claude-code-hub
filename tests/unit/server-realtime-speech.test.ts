@@ -26,14 +26,28 @@ async function serve(onSpeech: http.RequestListener) {
   const internalServer = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, headers: req.headers });
     if (req.method === "HEAD") {
-      res.writeHead(req.headers.authorization === auth.authorization ? 204 : 401);
+      const key = req.headers.authorization;
+      const user =
+        key === auth.authorization || key === "Bearer other-key"
+          ? "1"
+          : key === "Bearer second"
+            ? "2"
+            : null;
+      if (user && req.headers["x-cch-internal-secret"] === "test-tunnel") {
+        res.writeHead(204, { "x-cch-speech-principal": user });
+      } else res.writeHead(401);
       res.end();
       return;
     }
     onSpeech(req, res);
   });
   const internalHttpTarget = await listenOnPrivateLoopback(internalServer);
-  const speech = createSpeechGateway({ WebSocketServer, internalHttpTarget, model: "tts" });
+  const speech = createSpeechGateway({
+    WebSocketServer,
+    internalHttpTarget,
+    model: "tts",
+    internalSecret: "test-tunnel",
+  });
   const server = http.createServer();
   server.on(
     "upgrade",
@@ -89,6 +103,33 @@ describe("speech WebSocket gateway", () => {
     expect(requests.map((req) => req.method)).toEqual(["HEAD"]);
   });
 
+  it("shares a single slot across keys for one user while allowing another user", async () => {
+    const { open } = await serve(() => {
+      throw new Error("unexpected synthesis");
+    });
+    const { client } = open();
+    await once(client, "open");
+    const duplicate = open({ authorization: "Bearer other-key" });
+    expect((await once(duplicate.client, "error"))[0].message).toContain("429");
+    const other = open({ authorization: "Bearer second" });
+    await once(other.client, "open");
+    send(other.client, update, finish);
+    expect((await once(other.client, "close"))[0]).toBe(1000);
+  });
+
+  it("limits repeated starts independently of synthesis", async () => {
+    const { open } = await serve(() => {
+      throw new Error("unexpected synthesis");
+    });
+    for (let i = 0; i < 12; i++) {
+      const { client } = open();
+      await once(client, "open");
+      send(client, update, finish);
+      expect((await once(client, "close"))[0]).toBe(1000);
+    }
+    expect((await once(open().client, "error"))[0].message).toContain("429");
+  });
+
   it("streams before EOF, preserves sample boundaries, and serializes pipelined utterances", async () => {
     const bodies: unknown[] = [];
     let complete!: () => void;
@@ -103,7 +144,12 @@ describe("speech WebSocket gateway", () => {
       } else res.end(Buffer.from([5, 6]));
     });
     const { client, events } = open(
-      { ...auth, "x-cch-internal-secret": "untrusted", cookie: "private" },
+      {
+        ...auth,
+        "x-cch-internal-secret": "untrusted",
+        cookie: "private",
+        "true-client-ip": "192.0.2.1",
+      },
       ""
     );
     await once(client, "open");
@@ -137,8 +183,11 @@ describe("speech WebSocket gateway", () => {
       ["POST", "/v1/audio/speech"],
     ]);
     for (const request of requests) {
-      expect(request.headers).toMatchObject(auth);
-      expect(request.headers["x-cch-internal-secret"]).toBeUndefined();
+      expect(request.headers).toMatchObject({ ...auth, "true-client-ip": "192.0.2.1" });
+      if (request.method === "POST") {
+        expect(request.headers["x-cch-internal-secret"]).toBeUndefined();
+        expect(request.headers["x-cch-responses-ws-forward"]).toBeUndefined();
+      }
       expect(request.headers.cookie).toBeUndefined();
     }
   });

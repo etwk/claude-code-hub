@@ -1290,6 +1290,7 @@ async function main() {
         WebSocketServer,
         model: speechModel,
         internalHttpTarget,
+        internalSecret: process.env[INTERNAL_SECRET_ENV],
       })
     : null;
   server.on("upgrade", createPublicUpgradeHandler({ dev, internalServer, wss, internalHttpTarget, speech }));

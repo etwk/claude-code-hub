@@ -10,6 +10,8 @@ const { createSpeechSession, SpeechProtocolError } = require("./realtime-speech-
 // including during authentication and before the client acknowledges a close.
 const MAX_FRAME = 3 << 20;
 const MAX_SESSIONS = 2;
+const MAX_STARTS_PER_MINUTE = 12;
+const MAX_SESSION_MS = 15 * 60_000;
 const MAX_PENDING_UPGRADES = 16;
 const MAX_QUEUED_FRAMES = 64;
 const MAX_QUEUED_BYTES = MAX_FRAME + (64 << 10);
@@ -17,7 +19,11 @@ const MAX_QUEUED_BYTES = MAX_FRAME + (64 << 10);
 function proxyHeaders(req) {
   const headers = {};
   for (const name of [
-    "authorization", "x-api-key", "user-agent", "x-forwarded-for", "x-real-ip", "cf-connecting-ip",
+    "authorization", "x-api-key", "user-agent",
+    // Preserve all candidates from src/lib/ip. The worker's configured extraction
+    // policy, not the WebSocket server, decides which forwarding header to trust.
+    "x-forwarded-for", "x-real-ip", "cf-connecting-ip", "true-client-ip",
+    "x-client-ip", "x-cluster-client-ip", "forwarded",
   ]) {
     const value = req.headers[name];
     if (typeof value === "string") headers[name] = value;
@@ -69,8 +75,10 @@ function runSession(ws, base, headers, model) {
   let bytes = 0;
   let idle;
   let running = false;
+  const lifetime = setTimeout(() => close(1008), MAX_SESSION_MS);
 
   function stop() {
+    clearTimeout(lifetime);
     clearTimeout(idle);
     queue.length = 0;
     controller.abort();
@@ -162,10 +170,14 @@ function rejectUpgrade(socket, status) {
   }
 }
 
-function createSpeechGateway({ WebSocketServer, internalHttpTarget, model }) {
+function createSpeechGateway({ WebSocketServer, internalHttpTarget, model, internalSecret }) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false });
   const base = `http://${internalHttpTarget.hostname}:${internalHttpTarget.port}`;
   const pending = new Set();
+  const active = new Set();
+  // One live slot per authenticated user, across all of their keys. Entries
+  // expire a minute after the first start; no request payload or key retained.
+  const starts = new Map();
   let closed = false;
 
   async function upgrade(req, socket, head) {
@@ -189,15 +201,28 @@ function createSpeechGateway({ WebSocketServer, internalHttpTarget, model }) {
       const response = await fetch(`${base}/v1/realtime`, {
         ...LOOPBACK_OPTIONS,
         method: "HEAD",
-        headers,
+        headers: {
+          ...headers,
+          "x-cch-internal-secret": internalSecret,
+          "x-cch-responses-ws-forward": "1",
+        },
         signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
       });
       if (closed || socket.destroyed || controller.signal.aborted) return socket.destroy();
       if (response.status !== 204) {
         return rejectUpgrade(socket, [400, 401, 403, 429].includes(response.status) ? response.status : 503);
       }
-      if (wss.clients.size >= MAX_SESSIONS) return rejectUpgrade(socket, 429);
+      const principal = response.headers.get("x-cch-speech-principal");
+      if (!principal) return rejectUpgrade(socket, 503);
+      const count = starts.get(principal) ?? 0;
+      if (active.has(principal) || active.size >= MAX_SESSIONS || count >= MAX_STARTS_PER_MINUTE) {
+        return rejectUpgrade(socket, 429);
+      }
       wss.handleUpgrade(req, socket, head, (ws) => {
+        active.add(principal);
+        ws.once("close", () => active.delete(principal));
+        if (!count) setTimeout(() => starts.delete(principal), 60_000).unref();
+        starts.set(principal, count + 1);
         runSession(ws, base, headers, model);
         socket.resume();
       });

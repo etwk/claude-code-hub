@@ -12,6 +12,7 @@ import { GuardPipelineBuilder } from "@/app/v1/_lib/proxy/guard-pipeline";
 import { ProxyResponses } from "@/app/v1/_lib/proxy/responses";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
+import { verifyInternalRequest } from "@/app/v1/_lib/responses-ws/internal-secret";
 import { isReservedVideoPath } from "@/app/v1/_lib/video/config";
 import { handleVideo } from "@/app/v1/_lib/video/handler";
 import { withDataDbScope } from "@/drizzle/db";
@@ -96,7 +97,7 @@ app.all("*", async (c) => {
     if (pathname !== "/v1/realtime") {
       return ProxyResponses.buildError(404, "Unknown realtime endpoint", "invalid_request_error");
     }
-    if (c.req.method !== "HEAD") {
+    if (c.req.method !== "HEAD" || !verifyInternalRequest(c.req.raw.headers)) {
       return ProxyResponses.buildError(426, "WebSocket upgrade required", "invalid_request_error");
     }
     // Bodyless admission before accepting a WebSocket. Do not select a provider, reserve
@@ -105,9 +106,13 @@ app.all("*", async (c) => {
     const session = ProxySession.forAccessCheck(c, speechModel);
     const admission = GuardPipelineBuilder.build({ steps: ["auth", "client", "model", "version"] });
     const rejection = await admission.run(session);
-    return (
-      rejection ?? new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } })
-    );
+    if (rejection) return rejection;
+    const user = session.authState?.user;
+    if (!user) return ProxyResponses.buildError(401, "Authentication required");
+    return new Response(null, {
+      status: 204,
+      headers: { "Cache-Control": "no-store", "x-cch-speech-principal": String(user.id) },
+    });
   }
   const reservedEndpoint = POST_ONLY_ENDPOINTS.find(
     ([path]) => candidate === path || candidate.startsWith(`${path}/`)
