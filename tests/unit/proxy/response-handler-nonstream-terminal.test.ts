@@ -398,6 +398,30 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     }
   );
 
+  it("does not penalize the provider when the speech consumer stalls", async () => {
+    const session = await speechSession(true);
+    vi.useFakeTimers();
+    try {
+      const response = await ProxyResponseHandler.dispatch(
+        session,
+        new Response(new Uint8Array([0x41, 0x80]), { headers: { "content-type": "audio/pcm" } })
+      );
+      await vi.advanceTimersByTimeAsync(60_001);
+      await expect(response.arrayBuffer()).rejects.toThrow(/not consumed/);
+      await settleTasks();
+      expect(mocks.durable).toHaveBeenCalledWith(
+        41,
+        expect.objectContaining({ statusCode: 499 }),
+        expect.anything()
+      );
+      expect(mocks.charge).not.toHaveBeenCalled();
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+      expect(mocks.endpointFailure).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["empty", "truncated", "error"])("does not charge for %s speech", async (mode) => {
     const session = await speechSession(true);
     const source = new TransformStream<Uint8Array, Uint8Array>();

@@ -3419,6 +3419,9 @@ export class ProxyResponseHandler {
             onDelivery: (chunk) => {
               if (chunk.byteLength) receivedAudio = true;
             },
+            onDeliveryTimeout: () => {
+              speechCancelled = true;
+            },
             onClientCancel: () => {
               speechCancelled = true;
               abortController.abort();
