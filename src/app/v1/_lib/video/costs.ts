@@ -18,7 +18,7 @@ import { resolveBillingProviderGroups } from "@/lib/utils/provider-group";
 import { LEDGER_BILLING_CONDITION } from "@/repository/_shared/ledger-conditions";
 import { findLatestPriceByModel } from "@/repository/model-price";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
-import { type VideoActor, VideoError, type VideoJob, type VideoQuote } from "./types";
+import { type VideoActor, VideoError, type VideoQuote } from "./types";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -303,7 +303,7 @@ function resetFields(table: typeof keys | typeof users | typeof providers) {
 /** Only the transaction winning the terminal transition invokes this. The
  * message_request trigger projects one durable usage_ledger row; jobs persist
  * its request ID atomically. Redis is derived state, never the settlement fence. */
-export async function settleVideo(tx: Transaction, job: VideoJob) {
+export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferSelect) {
   const [settings] = await tx
     .select({
       key: resetFields(keys),
@@ -319,7 +319,10 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
     .where(and(eq(keys.id, job.keyId), eq(users.id, job.userId)));
   if (!settings) throw new VideoError(503, "Video accounting unavailable");
 
+  // Measure this hub's reservation through settlement, not clip length or the
+  // provider's second-resolution clock. Keep billing anchored at settlement.
   const createdAt = new Date();
+  const elapsedMs = createdAt.getTime() - job.createdAt.getTime();
   const [{ requestId }] = await tx
     .insert(messageRequest)
     .values({
@@ -331,9 +334,11 @@ export async function settleVideo(tx: Transaction, job: VideoJob) {
       endpoint: "/v1/videos",
       apiType: "openai",
       statusCode: 200,
+      // A late reconciliation must not overflow the integer column and block a charge.
+      durationMs: Math.min(2_147_483_647, Math.max(0, elapsedMs)),
       costUsd: job.costUsd,
-      costMultiplier: String(job.costMultiplier ?? 1),
-      groupCostMultiplier: String(job.groupCostMultiplier ?? 1),
+      costMultiplier: job.costMultiplier,
+      groupCostMultiplier: job.groupCostMultiplier,
       createdAt,
     })
     .returning({ requestId: messageRequest.id });

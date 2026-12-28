@@ -113,6 +113,7 @@ export class ProxySensitiveWordGuard {
         model: session.request.model ?? undefined,
         sessionId: session.sessionId ?? undefined,
         statusCode: 400,
+        durationMs: Math.max(0, Date.now() - session.startTime),
         costUsd: "0", // 不计费
         blockedBy: "sensitive_word",
         blockedReason: JSON.stringify({

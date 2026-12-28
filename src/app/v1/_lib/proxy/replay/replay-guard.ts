@@ -651,6 +651,8 @@ export class ProxyReplayGuard {
           affinityFingerprintChain: sessionIdentity.fingerprints,
           requestSequence: session.requestSequence,
           statusCode: statusCode || 200,
+          // Measure this hit at response readiness (live: subscriber completion), not its owner.
+          durationMs: Math.max(0, Date.now() - session.startTime),
           costUsd: "0",
           blockedBy: null,
           isReplay: true,

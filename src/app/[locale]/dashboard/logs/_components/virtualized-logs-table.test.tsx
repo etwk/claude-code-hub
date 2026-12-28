@@ -652,6 +652,29 @@ describe("virtualized-logs-table multiplier badge", () => {
     expect(html).toContain("logs.table.loadingMore");
   });
 
+  test("shows elapsed time without token or first-byte metrics for a video", () => {
+    mockIsLoading = false;
+    mockIsError = false;
+    mockError = null;
+    mockHasNextPage = false;
+    mockIsFetchingNextPage = false;
+    mockLogs = [
+      makeLog({
+        endpoint: "/v1/videos",
+        durationMs: 12_340,
+        ttftMs: null,
+        firstByteMs: null,
+        inputTokens: null,
+        outputTokens: null,
+      }),
+    ];
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} />
+    );
+    expect(html).toContain("12.34s");
+    expect(html).not.toContain("tok/s");
+  });
+
   test("hides tok/s when TTFB is close to duration and rate is abnormally high", () => {
     mockIsLoading = false;
     mockIsError = false;

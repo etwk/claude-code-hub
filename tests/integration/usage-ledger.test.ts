@@ -135,6 +135,7 @@ async function selectLedgerRowByRequestId(requestId: number) {
       isReplay: usageLedger.isReplay,
       replaySourceRequestId: usageLedger.replaySourceRequestId,
       statusCode: usageLedger.statusCode,
+      durationMs: usageLedger.durationMs,
       isSuccess: usageLedger.isSuccess,
       successRateOutcome: usageLedger.successRateOutcome,
       blockedBy: usageLedger.blockedBy,
@@ -379,6 +380,7 @@ run("usage ledger integration", () => {
       const userId = nextUserId();
       const providerId = nextProviderId();
       const session = {
+        startTime: Date.now(),
         method: "POST",
         headers: new Headers(),
         request: {
@@ -513,8 +515,10 @@ run("usage ledger integration", () => {
             sessionId: "replay-delivery-session",
           });
           expect(toNumber(audit.costUsd)).toBe(0);
+          expect(audit.durationMs).toBeGreaterThanOrEqual(0);
           const ledger = await selectLedgerRowByRequestId(audit.id);
           expect(ledger).toMatchObject({
+            durationMs: audit.durationMs,
             providerId: source.providerId,
             model: "routed-model",
             originalModel: "requested-model",
