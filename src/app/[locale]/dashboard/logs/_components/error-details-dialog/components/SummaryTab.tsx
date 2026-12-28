@@ -252,7 +252,7 @@ export function SummaryTab({
       </div>
 
       {/* Key Metrics Grid */}
-      {(costUsd || totalTokens > 0 || durationMs || (outputRate && !hideRate)) && (
+      {(costUsd || totalTokens > 0 || durationMs != null || (outputRate && !hideRate)) && (
         <div className="space-y-2">
           <h4 className="text-sm font-semibold text-muted-foreground">{t("summary.keyMetrics")}</h4>
           <div className="grid grid-cols-2 gap-3">

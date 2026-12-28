@@ -117,6 +117,7 @@ interface GuardSessionOverrides {
 
 function makeSession(overrides: GuardSessionOverrides = {}): ProxySession {
   return {
+    startTime: Date.now(),
     method: "POST",
     headers: new Headers(overrides.headers ?? {}),
     request: {
@@ -450,6 +451,7 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
         affinityFingerprint: "current",
         affinityFingerprintChain: ["current", "parent"],
         statusCode: 200,
+        durationMs: 30_000,
         costUsd: "0",
         blockedBy: null,
         isReplay: true,
@@ -588,6 +590,7 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
     await expect(response?.text()).resolves.toBe("data: durable\n\n");
     expect(dbControl.rows[0]).toMatchObject({
       statusCode: 201,
+      durationMs: expect.any(Number),
       blockedBy: null,
       isReplay: true,
       replaySourceRequestId: 103,
@@ -644,6 +647,7 @@ describe("ProxyReplayGuard：owning attach-live 跟尾", () => {
     expect(dbControl.rows[0]).toMatchObject({
       blockedBy: null,
       costUsd: "0",
+      durationMs: expect.any(Number),
       providerId: 0,
       isReplay: true,
     });

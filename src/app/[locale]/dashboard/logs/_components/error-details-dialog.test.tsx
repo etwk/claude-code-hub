@@ -965,6 +965,21 @@ describe("error-details-dialog layout", () => {
     expect(html).toContain("Total Cost");
   });
 
+  test("shows zero duration even when it is the only metric", () => {
+    const html = renderWithIntl(
+      <ErrorDetailsDialog
+        externalOpen
+        statusCode={400}
+        errorMessage={null}
+        providerChain={null}
+        sessionId={null}
+        durationMs={0}
+      />
+    );
+    expect(html).toContain("Key Metrics");
+    expect(html).toContain(">0ms<");
+  });
+
   test("renders billing info when cost is present", () => {
     const html = renderWithIntl(
       <ErrorDetailsDialog

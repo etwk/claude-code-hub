@@ -1,9 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
+const insertValues = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("@/drizzle/db", () => ({
   db: {
     insert: vi.fn(() => ({
-      values: vi.fn(async () => undefined),
+      values: insertValues,
     })),
   },
 }));
@@ -142,10 +143,17 @@ describe("ProxySensitiveWordGuard - multipart image logical body", () => {
       apiKey: "sk-test",
     };
 
-    const response = await ProxySensitiveWordGuard.ensure(session);
-
-    expect(response?.status).toBe(400);
-    expect(await response?.text()).toContain("sensitive word");
+    const clock = vi.spyOn(Date, "now").mockReturnValue(session.startTime + 23);
+    try {
+      const response = await ProxySensitiveWordGuard.ensure(session);
+      expect(response?.status).toBe(400);
+      expect(await response?.text()).toContain("sensitive word");
+      expect(insertValues).toHaveBeenCalledWith(
+        expect.objectContaining({ durationMs: 23, statusCode: 400, costUsd: "0" })
+      );
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("inspects repeated multipart prompt fields via the logical body array view", async () => {

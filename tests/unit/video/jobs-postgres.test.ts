@@ -682,6 +682,8 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
 
   test("settles concurrent completion exactly once and keeps the linked ledger after log and job deletion", async () => {
     const job = await bind("bill", owner, queued.id);
+    // Job views expose only Unix seconds. Settlement needs the locked row's precise timestamp.
+    await sql`UPDATE video_jobs SET created_at = date_trunc('second', now()) - interval '12.345 seconds'`;
     const results = await Promise.all(
       Array.from({ length: 6 }, () => jobs.updateJob(job, completed))
     );
@@ -689,7 +691,18 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     expect(trackCost).toHaveBeenCalledOnce();
     expect(settleLeaseBudgets).toHaveBeenCalledOnce();
     expect(await jobs.updateJob(job, queued)).toMatchObject({ status: "completed", progress: 100 });
-    const [request] = await sql`SELECT id FROM message_request`;
+    const [request] = await sql`
+      SELECT m.id, m.duration_ms, l.duration_ms AS ledger_ms, m.ttfb_ms, m.first_byte_ms,
+        (extract(epoch FROM m.created_at - j.created_at) * 1000)::int AS elapsed_ms
+      FROM video_jobs j JOIN usage_ledger l USING (request_id)
+      JOIN message_request m ON m.id = j.request_id`;
+    expect(request.elapsed_ms).toBeGreaterThanOrEqual(12_345);
+    expect(request).toMatchObject({
+      duration_ms: request.elapsed_ms,
+      ledger_ms: request.elapsed_ms,
+      ttfb_ms: null,
+      first_byte_ms: null,
+    });
     await sql`DELETE FROM message_request WHERE id = ${request.id}`;
     const lock = await jobs.beginDelete(job);
     await jobs.removeJob(lock);
@@ -710,6 +723,15 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         group_cost_multiplier: "1.2500",
         endpoint: "/v1/videos",
       },
+    ]);
+  });
+
+  test("settles very late completions without overflowing the usage duration", async () => {
+    const job = await bind("late", owner, queued.id);
+    await sql`UPDATE video_jobs SET created_at = now() - interval '30 days'`;
+    await jobs.updateJob(job, completed);
+    expect(await sql`SELECT duration_ms, cost_usd FROM usage_ledger`).toEqual([
+      { duration_ms: 2_147_483_647, cost_usd: quote.costUsd },
     ]);
   });
 

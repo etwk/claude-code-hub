@@ -231,7 +231,7 @@ export async function updateJob(job: VideoJob, update: VideoUpdate): Promise<Vid
       completedAt: terminal ? (update.completedAt ?? seconds(new Date())) : null,
       expiresAt: update.expiresAt ?? (row.expiresAt && seconds(row.expiresAt)),
     };
-    const settlement = status === "completed" ? await settleVideo(tx, current) : undefined;
+    const settlement = status === "completed" ? await settleVideo(tx, row) : undefined;
     await tx
       .update(videoJobs)
       .set({
