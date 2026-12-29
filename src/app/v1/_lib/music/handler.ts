@@ -20,7 +20,13 @@ import {
   reserveJob,
   restoreDelete,
 } from "../video/jobs";
-import { type VideoActor, VideoError, type VideoJob } from "../video/types";
+import {
+  notCancellable,
+  rethrowCancelRefusal,
+  type VideoActor,
+  VideoError,
+  type VideoJob,
+} from "../video/types";
 import { MUSIC_FORMATS, type MusicFormat, musicRules, resolveMusicRequest } from "./rules";
 import { refreshMusic, syncMusic } from "./sync";
 
@@ -200,9 +206,7 @@ async function send(actor: VideoActor, request: Request, id: string, signal: Abo
 async function cancelMusic(actor: VideoActor, job: VideoJob, signal: AbortSignal) {
   if (job.status === "failed" && job.cancelled)
     return json(await refreshMusic(actor.provider, job, signal));
-  if (job.status !== "queued") {
-    throw new VideoError(409, "Only queued songs can be cancelled.", "music_not_cancellable");
-  }
+  if (job.status !== "queued") throw notCancellable("music");
   // The provider decides atomically whether its worker already started the song.
   // A refusal, timeout or lost reply must never release the reservation here.
   const response = await fetchVideo(
@@ -211,7 +215,7 @@ async function cancelMusic(actor: VideoActor, job: VideoJob, signal: AbortSignal
     { method: "POST", signal },
     "music"
   );
-  const data = await readVideoJson(response, "music");
+  const data = await readVideoJson(response, "music").catch(rethrowCancelRefusal("music"));
   if (data.status !== "cancelled") throw invalidVideoResponse("music");
   return json(await syncMusic(job, data));
 }

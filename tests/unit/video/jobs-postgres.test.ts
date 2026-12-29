@@ -51,12 +51,16 @@ function docker(...args: string[]) {
 const owner = {
   kind: "video",
   user: { id: 1 },
-  key: { id: 1, providerGroup: "default" },
+  key: { id: 1, key: "first", providerGroup: "default" },
   provider: { id: 1, providerType: "openai-compatible", costMultiplier: 1 },
   model: "test-video",
 } as VideoActor;
-const otherKey = { ...owner, key: { ...owner.key, id: 2 } };
-const otherUser = { ...owner, user: { ...owner.user, id: 2 }, key: { ...owner.key, id: 3 } };
+const otherKey = { ...owner, key: { ...owner.key, id: 2, key: "second" } };
+const otherUser = {
+  ...owner,
+  user: { ...owner.user, id: 2 },
+  key: { ...owner.key, id: 3, key: "third" },
+};
 const quote: VideoQuote = {
   seconds: 5,
   size: "640x480",
@@ -1000,8 +1004,10 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         expect(await replay.json()).toMatchObject({ id, status });
         const refused = await app.request(`/v1/videos/${id}/cancel`, { method: "POST" });
         expect(refused.status).toBe(409);
-        expect(await refused.json()).toMatchObject({ error: { code: "video_not_cancellable" } });
-        // Queued reaches the provider; once in progress the local preflight refuses.
+        // Queued reaches the provider; once in progress the local preflight refuses. Both read alike.
+        expect(await refused.json()).toMatchObject({
+          error: { code: "video_not_cancellable", message: "Only queued videos can be cancelled." },
+        });
         expect(cancelRequests).toEqual([0]);
       }
       await expect(

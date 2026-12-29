@@ -500,6 +500,34 @@ describe("music jobs", () => {
     expect(sent).toHaveLength(1);
   });
 
+  it("refuses, in the hub's words, a song the provider started after the hub saw it queued", async () => {
+    const stale = job();
+    local.set(stale.id, stale);
+    provider(
+      reply(409, { error: { code: "music_not_cancellable", message: "worker 3 claimed it" } }),
+      reply(409, { error: { code: "other_conflict", message: "worker 3 claimed it" } })
+    );
+    const refused = await call(`/v1/music/${stale.id}/cancel`, { method: "POST" });
+    expect(refused.status).toBe(409);
+    expect(await error(refused)).toMatchObject({
+      code: "music_not_cancellable",
+      message: "Only queued songs can be cancelled.",
+    });
+    // Another provider conflict is still a provider failure, without the provider's words.
+    const other = await call(`/v1/music/${stale.id}/cancel`, { method: "POST" });
+    expect(other.status).toBe(409);
+    expect(await error(other)).toMatchObject({
+      code: "other_conflict",
+      message: "Music provider request failed.",
+    });
+    expect(sent.map((entry) => entry.path)).toEqual([
+      `/v1/music/${UPSTREAM}/cancel`,
+      `/v1/music/${UPSTREAM}/cancel`,
+    ]);
+    // The provider still has the song: nothing is released or settled.
+    expect(mocks.update).not.toHaveBeenCalled();
+  });
+
   it("deletes only a finished song, and restores it when the provider refuses", async () => {
     const running = job({ status: "in_progress" });
     local.set(running.id, running);

@@ -67,7 +67,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   actor = {
     kind: "video",
-    key: { id: 2, providerGroup: "green,blue", ...resets },
+    key: { id: 2, key: "first", providerGroup: "green,blue", ...resets },
     user: { id: 3, providerGroup: "orange", ...resets },
     provider: { id: 5, costMultiplier: 1, groupTag: "blue,green,orange", ...resets },
     model: "video-example",
@@ -497,6 +497,20 @@ describe("video reservation budgets", () => {
       await expect(admit("2.01")).rejects.toMatchObject({ status: 429 });
     }
   );
+
+  it("sends the key's own string to its ledger sum, so Postgres plans for that key", async () => {
+    // A key read by subquery is unknown when Postgres plans, which scanned the whole ledger.
+    actor.key.limitTotalUsd = 100;
+    const execute = vi.spyOn(tx, "execute");
+    await expect(admit()).resolves.toBeUndefined();
+    const ledger = execute.mock.calls
+      .map(([query]) => dialect.sqlToQuery(query as SQL))
+      .filter((query) => query.sql.includes('"usage_ledger"'));
+    execute.mockRestore();
+    expect(ledger).toHaveLength(1);
+    expect(ledger[0].params).toContain("first");
+    expect(ledger[0].sql).not.toContain('"keys"');
+  });
 
   it("applies the later key/user reset to ledger spend but never to outstanding holds", async () => {
     actor.key.limitTotalUsd = 4;
