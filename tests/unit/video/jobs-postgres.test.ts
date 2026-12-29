@@ -1004,8 +1004,10 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         expect(await replay.json()).toMatchObject({ id, status });
         const refused = await app.request(`/v1/videos/${id}/cancel`, { method: "POST" });
         expect(refused.status).toBe(409);
-        expect(await refused.json()).toMatchObject({ error: { code: "video_not_cancellable" } });
-        // Queued reaches the provider; once in progress the local preflight refuses.
+        // Queued reaches the provider; once in progress the local preflight refuses. Both read alike.
+        expect(await refused.json()).toMatchObject({
+          error: { code: "video_not_cancellable", message: "Only queued videos can be cancelled." },
+        });
         expect(cancelRequests).toEqual([0]);
       }
       await expect(

@@ -39,6 +39,22 @@ export class VideoError extends Error {
   }
 }
 
+export function notCancellable(kind: JobKind): VideoError {
+  const { items } = JOB_WORDS[kind];
+  return new VideoError(409, `Only queued ${items} can be cancelled.`, `${kind}_not_cancellable`);
+}
+
+/** A job can start after the hub last saw it queued. The provider then refuses the cancel, and
+ * the caller gets the hub's own refusal rather than a provider failure. */
+export function rethrowCancelRefusal(kind: JobKind) {
+  return (error: unknown): never => {
+    const refusal = notCancellable(kind);
+    const refused =
+      error instanceof VideoError && error.status === 409 && error.code === refusal.code;
+    throw refused ? refusal : error;
+  };
+}
+
 export interface VideoActor {
   kind: JobKind;
   user: User;

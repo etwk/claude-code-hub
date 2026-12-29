@@ -23,7 +23,13 @@ import {
 } from "./jobs";
 import { resolveVideoSpec, videoRules } from "./rules";
 import { isCancelledVideo, publicVideo, refreshVideo, syncVideo } from "./sync";
-import { type VideoActor, VideoError, type VideoJob } from "./types";
+import {
+  notCancellable,
+  rethrowCancelRefusal,
+  type VideoActor,
+  VideoError,
+  type VideoJob,
+} from "./types";
 import { createUpload } from "./upload";
 
 // Bound first-byte waits separately so idle senders cannot reserve streaming slots.
@@ -190,16 +196,14 @@ async function download(
 
 async function cancelVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal) {
   if (job.cancelled) return json(publicVideo(job));
-  if (job.status !== "queued") {
-    throw new VideoError(409, "Only queued videos can be cancelled.", "video_not_cancellable");
-  }
+  if (job.status !== "queued") throw notCancellable("video");
   // The provider decides atomically whether a worker already claimed the job.
   // A refusal, timeout or lost reply must never release the reservation here.
   const response = await fetchVideo(actor.provider, `/v1/videos/${job.upstreamId}/cancel`, {
     method: "POST",
     signal,
   });
-  const data = await readVideoJson(response);
+  const data = await readVideoJson(response).catch(rethrowCancelRefusal("video"));
   if (!isCancelledVideo(data)) throw invalidVideoResponse();
   return json(await syncVideo(job, data));
 }
