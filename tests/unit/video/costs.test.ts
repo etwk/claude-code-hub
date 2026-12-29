@@ -10,7 +10,12 @@ import Redis from "ioredis";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProxyRateLimitGuard } from "@/app/v1/_lib/proxy/rate-limit-guard";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
-import { checkVideoQuota, quoteVideo, sharedVideoLimit } from "@/app/v1/_lib/video/costs";
+import {
+  checkVideoQuota,
+  quoteMusic,
+  quoteVideo,
+  sharedVideoLimit,
+} from "@/app/v1/_lib/video/costs";
 import type { VideoActor, VideoQuote } from "@/app/v1/_lib/video/types";
 import { RateLimitService } from "@/lib/rate-limit";
 import { buildLeaseKey } from "@/lib/rate-limit/lease";
@@ -61,6 +66,7 @@ let actor: VideoActor;
 beforeEach(() => {
   vi.clearAllMocks();
   actor = {
+    kind: "video",
     key: { id: 2, providerGroup: "green,blue", ...resets },
     user: { id: 3, providerGroup: "orange", ...resets },
     provider: { id: 5, costMultiplier: 1, groupTag: "blue,green,orange", ...resets },
@@ -79,6 +85,42 @@ function price(priceData: ModelPriceData, source: ModelPrice["source"] = "manual
     updatedAt: now,
   });
 }
+
+describe("music price per delivered second", () => {
+  beforeEach(() => {
+    actor = { ...actor, kind: "music", model: "music-example" };
+  });
+
+  it("holds a song's cap at one rate per second, with both multipliers", async () => {
+    actor.provider.costMultiplier = 1.25;
+    vi.mocked(getGroupCostMultiplier).mockResolvedValue(1.5);
+    price({ music_cost_per_second: 0.002, video_cost_per_second: { music: 9 } });
+    expect(await quoteMusic(actor, 360, "flac")).toEqual({
+      seconds: 360,
+      size: "flac",
+      tier: "music",
+      costUsd: "1.350000000000000",
+      costMultiplier: 1.25,
+      groupCostMultiplier: 1.5,
+    });
+    expect(collectModelPriceFieldEntries({ music_cost_per_second: 0.002 })).toContainEqual(
+      expect.objectContaining({ path: "music_cost_per_second", kind: "supported" })
+    );
+  });
+
+  it.each([
+    ["no music rate, only a video tier", { video_cost_per_second: { music: 1 } }],
+    ["a zero rate", { music_cost_per_second: 0 }],
+    ["a tiered rate", { music_cost_per_second: { flac: 1 } }],
+  ])("refuses a song priced by %s", async (_name, data) => {
+    price(data as ModelPriceData);
+    await expect(quoteMusic(actor, 30, "mp3")).rejects.toMatchObject({
+      status: 503,
+      code: "music_price_unavailable",
+      message: "Music pricing unavailable",
+    });
+  });
+});
 
 describe("video price per generated second", () => {
   it("uses the requested tier, duration and both multipliers without fixed request charges", async () => {

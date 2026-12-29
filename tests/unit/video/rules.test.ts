@@ -32,6 +32,7 @@ let providerId = 0;
 
 function actor(model = metadata.model) {
   return {
+    kind: "video",
     provider: {
       id: ++providerId,
       url: "https://video.example",
@@ -136,10 +137,12 @@ describe("video capability discovery", () => {
       )
     );
     const rules = await videoRules(owner, signal);
-    expect(fetch).toHaveBeenCalledWith(owner.provider, "/v1/models/studio%2Fmovie%3A1", {
-      method: "GET",
-      signal: expect.any(AbortSignal),
-    });
+    expect(fetch).toHaveBeenCalledWith(
+      owner.provider,
+      "/v1/models/studio%2Fmovie%3A1",
+      { method: "GET", signal: expect.any(AbortSignal) },
+      "video"
+    );
     expect(rules).toEqual(alternate);
     expect(resolveVideoSpec(rules, { ...metadata, model: owner.model })).toEqual({
       seconds: 2,

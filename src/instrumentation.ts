@@ -3,6 +3,7 @@
  * 在服务器启动时自动执行数据库迁移
  */
 
+import { jobConfigConflict, jobsConfigured } from "@/app/v1/_lib/video/config";
 import { findSafeDatabaseError } from "@/drizzle/admitted-client";
 import { startCacheCleanup } from "@/lib/cache/session-cache";
 import { getBenignBrokenPipeCode } from "@/lib/lifecycle/benign-errors";
@@ -487,6 +488,11 @@ export async function register() {
     // - crash handlers：兜底 uncaughtException / unhandledRejection，并触发 Node 诊断报告
     logStartupMarker();
     registerCrashDiagnostics();
+    const jobConflict = jobConfigConflict();
+    if (jobConflict) {
+      logger.error(`[Instrumentation] ${jobConflict}`);
+      process.exit(1);
+    }
 
     // Initialize Langfuse observability (no-op if env vars not set)
     try {
@@ -787,7 +793,7 @@ export async function register() {
 
       await startCacheEffectivenessScheduler();
       await startReplayCleanupScheduler();
-      if (process.env.VIDEO_PROVIDER_ID && process.env.VIDEO_MODEL_ID) {
+      if (jobsConfigured()) {
         // The Node transport and PostgreSQL are unavailable in the edge instrumentation bundle.
         const { startVideoReconciler } = await import("@/app/v1/_lib/video/reconciler");
         startVideoReconciler();
@@ -961,7 +967,7 @@ export async function register() {
 
         await startCacheEffectivenessScheduler();
         await startReplayCleanupScheduler();
-        if (process.env.VIDEO_PROVIDER_ID && process.env.VIDEO_MODEL_ID) {
+        if (jobsConfigured()) {
           // Keep the Node-only worker out of edge instrumentation.
           const { startVideoReconciler } = await import("@/app/v1/_lib/video/reconciler");
           startVideoReconciler();

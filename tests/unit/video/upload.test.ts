@@ -9,7 +9,8 @@ import { createUpload } from "@/app/v1/_lib/video/upload";
 // Use the real handler and stream without touching storage or opening an HTTP connection.
 vi.mock("@/app/v1/_lib/video/access", () => ({
   checkVideoPrompt: async () => {},
-  authorizeVideo: (c: Context) => ({
+  authorizeJob: (c: Context, kind: string) => ({
+    kind,
     user: { id: Number(c.req.raw.headers.get("x-test-user")) },
     key: { id: 1 },
     model: "video-demo",

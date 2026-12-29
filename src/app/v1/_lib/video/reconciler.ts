@@ -1,4 +1,5 @@
 import { logger } from "@/lib/logger";
+import { refreshMusic } from "../music/sync";
 import { videoProvider } from "./access";
 import { pendingJobs, retireMissingJob } from "./jobs";
 import { refreshVideo } from "./sync";
@@ -11,7 +12,8 @@ interface Worker {
 }
 const state = globalThis as typeof globalThis & { __cchVideoReconciler?: Worker };
 
-/** A bounded batch, one network request at a time. Never retry submissions here. */
+/** A bounded batch of jobs of every kind, one network request at a time. Never retry
+ * submissions here. */
 export async function reconcileVideos(signal: AbortSignal) {
   const jobs = await pendingJobs(8);
   for (const job of jobs) {
@@ -21,7 +23,8 @@ export async function reconcileVideos(signal: AbortSignal) {
       // A revoked binding is not evidence that the upstream job is missing. Leave
       // its hold intact and never send its upstream ID to a replacement provider.
       if (!provider) continue;
-      await refreshVideo(provider, job, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
+      const refresh = job.kind === "music" ? refreshMusic : refreshVideo;
+      await refresh(provider, job, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
     } catch (error) {
       if (signal.aborted) return;
       if (error instanceof VideoError && error.status === 404 && error.code === "not_found") {

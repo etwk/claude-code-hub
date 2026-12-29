@@ -31,6 +31,8 @@ export interface ModelPriceData {
   input_cost_per_character?: number;
   // USD per generated second, keyed by the model's resolution tier.
   video_cost_per_second?: Record<string, number>;
+  /** USD per second of delivered song audio: held at the requested cap, charged on delivery. */
+  music_cost_per_second?: number;
 
   // 缓存相关价格
   cache_creation_input_token_cost?: number;

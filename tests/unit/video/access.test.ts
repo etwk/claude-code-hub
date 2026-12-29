@@ -5,7 +5,7 @@ import {
   handleAvailableModels,
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
-import { authorizeVideo, checkVideoPrompt, videoProvider } from "@/app/v1/_lib/video/access";
+import { authorizeJob, checkVideoPrompt, videoProvider } from "@/app/v1/_lib/video/access";
 import { reconcileVideos } from "@/app/v1/_lib/video/reconciler";
 import type { VideoActor, VideoJob } from "@/app/v1/_lib/video/types";
 import type { Key } from "@/types/key";
@@ -56,11 +56,11 @@ const app = new Hono();
 app.get("/v1/models", handleAvailableModels);
 app.get("/v1/chat/models", handleOpenAICompatibleModels);
 app.get("/v1/models/:model", async (c) => {
-  const result = await authorizeVideo(c, false);
+  const result = await authorizeJob(c, "video", false);
   return result instanceof Response ? result : c.json({ id: result.model });
 });
 app.all("/v1/videos", async (c) => {
-  const result = await authorizeVideo(c, c.req.method === "POST");
+  const result = await authorizeJob(c, "video", c.req.method === "POST");
   if (result instanceof Response) return result;
   return c.json({
     user: result.user.id,
@@ -69,6 +69,11 @@ app.all("/v1/videos", async (c) => {
     model: result.model,
     consumed: c.req.raw.bodyUsed,
   });
+});
+app.post("/v1/music", async (c) => {
+  const result = await authorizeJob(c, "music", true);
+  if (result instanceof Response) return result;
+  return c.json({ kind: result.kind, provider: result.provider.id, model: result.model });
 });
 const headers = { "x-api-key": "unit", "user-agent": "example-sdk/1" };
 const create = () => app.request("/v1/videos", { headers, method: "POST", body: "unread" });
@@ -86,6 +91,7 @@ beforeEach(() => {
   vi.stubEnv("VIDEO_PROVIDER_ID", "8");
   vi.stubEnv("VIDEO_MODEL_ID", model);
   actor = {
+    kind: "video",
     user: { id: 2, isEnabled: true, rpm: 20, providerGroup: "other" } as User,
     key: { id: 3, providerGroup: "default,studio" } as Key,
     provider: {
@@ -277,6 +283,7 @@ describe("video authorization", () => {
 
 describe("persisted job reconciliation", () => {
   const job: VideoJob = {
+    kind: "video",
     id: "local-job",
     userId: 2,
     keyId: 3,
@@ -337,6 +344,47 @@ describe("persisted job reconciliation", () => {
     expect((await read()).status).toBe(403);
   });
 
+  it("polls a song at the music path and settles it on the seconds it delivered", async () => {
+    const song: VideoJob = {
+      ...job,
+      kind: "music",
+      id: "local-song",
+      model: "example-music",
+      upstreamId: "music_up",
+      seconds: 360,
+      size: "mp3",
+    };
+    mocks.pending.mockResolvedValue([song]);
+    mocks.find.mockResolvedValue({
+      ...actor.provider,
+      allowedModels: [{ matchType: "exact", pattern: song.model }],
+    });
+    const reply = {
+      object: "music",
+      id: song.upstreamId,
+      model: song.model,
+      status: "completed",
+      seed: 5,
+      output_format: "mp3",
+      max_seconds: 360,
+      seconds: 42.5,
+      created_at: 1,
+      completed_at: 2,
+      expires_at: 3,
+    };
+    mocks.upstream.mockResolvedValueOnce({
+      statusCode: 200,
+      headers: {},
+      body: Readable.from([Buffer.from(JSON.stringify(reply))]),
+    });
+    await reconcileVideos(new AbortController().signal);
+    expect(mocks.upstream.mock.calls[0][0].href).toBe("https://example.invalid/v1/music/music_up");
+    expect(mocks.update).toHaveBeenCalledWith(
+      song,
+      expect.objectContaining({ id: "music_up", status: "completed", deliveredSeconds: 42.5 })
+    );
+  });
+
   it("allows the previous explicit model after a model-only rotation", async () => {
     vi.stubEnv("VIDEO_MODEL_ID", "new-video");
     actor.provider.allowedModels = [model, "new-video"];
@@ -374,6 +422,35 @@ describe("video model discovery", () => {
     expect(await list()).toEqual(["chat", model]);
     expect(await list("/v1/chat/models")).toEqual(["chat"]);
     expect(await list("/v1/models?api_type=chat")).toEqual(["chat"]);
+    expect(mocks.upstream).not.toHaveBeenCalled();
+  });
+
+  it("lists each job API's model from its own provider only, and authorizes by kind", async () => {
+    const song = "example-music";
+    const music = {
+      ...actor.provider,
+      id: 10,
+      allowedModels: [{ matchType: "exact", pattern: song }],
+    } as Provider;
+    const chat = { ...actor.provider, id: 7, groupTag: "default", allowedModels: ["chat", song] };
+    mocks.all.mockResolvedValue([actor.provider, music, chat]);
+    const submit = () => app.request("/v1/music", { headers, method: "POST" });
+    const refused = await submit();
+    expect(refused.status).toBe(503);
+    expect(await refused.text()).toContain("Music service is not configured.");
+    // Unreserved, the song is an ordinary model (the catalog sorts by ID).
+    expect(await list()).toEqual(["chat", song, model]);
+
+    vi.stubEnv("MUSIC_PROVIDER_ID", "10");
+    vi.stubEnv("MUSIC_MODEL_ID", song);
+    mocks.find.mockImplementation(async (id: number) => (id === 10 ? music : actor.provider));
+    expect(await list()).toEqual(["chat", song, model]);
+    expect(await list("/v1/chat/models")).toEqual(["chat"]);
+    expect(await (await submit()).json()).toEqual({ kind: "music", provider: 10, model: song });
+    // Reserved, only the music provider's exact rule lists it, never an ordinary provider's.
+    music.allowedModels = [{ matchType: "prefix", pattern: "example-" }];
+    expect((await submit()).status).toBe(403);
+    expect(await list()).toEqual(["chat", model]);
     expect(mocks.upstream).not.toHaveBeenCalled();
   });
 

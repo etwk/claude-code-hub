@@ -22,7 +22,8 @@ import { findAllProviders, findProviderById } from "@/repository/provider";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
 import type { ProviderChainItem } from "@/types/message";
 import type { Provider } from "@/types/provider";
-import { isVideoModel, videoModelId, videoProviderId } from "../video/config";
+import { isMusicModel, musicProviderId } from "../music/config";
+import { isDedicatedModel, isDedicatedProvider } from "../video/config";
 import { type AffinityLookupResult, getAffinityStore } from "./affinity/affinity-store";
 import { isAffinityRoutingEnabledWith } from "./affinity/config";
 import {
@@ -184,19 +185,16 @@ function checkFormatProviderTypeCompatibility(
   }
 }
 
-/** Exclude both sides of the dedicated route, including model-less requests and filter rewrites. */
-function isVideoRequest(session: ProxySession): boolean {
-  const reserved = videoModelId();
+/** Exclude both sides of each dedicated job route, including model-less requests and filter
+ * rewrites. */
+function isJobRequest(session: ProxySession): boolean {
   return (
-    !!reserved &&
-    (isVideoModel(session.getRoutingModel(), reserved) ||
-      isVideoModel(session.getOriginalModel(), reserved))
+    isDedicatedModel(session.getRoutingModel()) || isDedicatedModel(session.getOriginalModel())
   );
 }
 
 function ordinaryProviders(providers: Provider[]): Provider[] {
-  const reserved = videoProviderId();
-  return reserved ? providers.filter((p) => p.id !== reserved) : providers;
+  return providers.filter((p) => !isDedicatedProvider(p.id));
 }
 
 export class ProxyProviderResolver {
@@ -204,8 +202,17 @@ export class ProxyProviderResolver {
     session: ProxySession,
     _deprecatedTargetProviderType?: "claude" | "codex" // 废弃参数，保留向后兼容
   ): Promise<Response | null> {
-    if (isVideoRequest(session) || session.provider?.id === videoProviderId()) {
-      return ProxyResponses.buildError(400, "Video models require the videos endpoint.");
+    if (isJobRequest(session) || isDedicatedProvider(session.provider?.id)) {
+      const music =
+        isMusicModel(session.getRoutingModel()) ||
+        isMusicModel(session.getOriginalModel()) ||
+        session.provider?.id === musicProviderId();
+      return ProxyResponses.buildError(
+        400,
+        music
+          ? "Music models require the music endpoint."
+          : "Video models require the videos endpoint."
+      );
     }
 
     // 忽略废弃的 targetProviderType 参数
@@ -750,7 +757,7 @@ export class ProxyProviderResolver {
     providerId: number
   ): Promise<Provider | null> {
     const provider = await findProviderById(providerId);
-    if (!provider?.isEnabled || provider.id === videoProviderId()) return null;
+    if (!provider?.isEnabled || isDedicatedProvider(provider.id)) return null;
     // 尊重供应商的会话粘性 opt-out：亲和与会话复用同属粘性机制
     if (provider.disableSessionReuse) return null;
 
@@ -889,7 +896,7 @@ export class ProxyProviderResolver {
 
     // 验证 provider 可用性
     const provider = await findProviderById(providerId);
-    if (!provider?.isEnabled || provider.id === videoProviderId()) {
+    if (!provider?.isEnabled || isDedicatedProvider(provider.id)) {
       logger.debug("ProviderSelector: Session provider unavailable", {
         sessionId: session.sessionId,
         providerId,
@@ -1133,7 +1140,7 @@ export class ProxyProviderResolver {
     // 使用 Session 快照保证故障迁移期间数据一致性
     // 如果没有 session，回退到 findAllProviders（内部已使用缓存）
     const allProviders =
-      session && isVideoRequest(session)
+      session && isJobRequest(session)
         ? []
         : ordinaryProviders(
             session ? await session.getProvidersSnapshot() : await findAllProviders()

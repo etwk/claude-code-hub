@@ -13,6 +13,7 @@ test("a failed generation or a stale error on a live job does not confirm cancel
 });
 
 const job: VideoJob = {
+  kind: "video",
   id: "video_public",
   upstreamId: "internal",
   providerId: 2,

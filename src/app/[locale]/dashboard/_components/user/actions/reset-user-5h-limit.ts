@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { getTranslations } from "next-intl/server";
 import type { ActionResult } from "@/actions/types";
-import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
+import { jobsConfigured } from "@/app/v1/_lib/video/config";
 import { emitActionAudit } from "@/lib/audit/emit";
 import { getSession } from "@/lib/auth";
 import { logger } from "@/lib/logger";
@@ -64,8 +64,7 @@ export async function resetUser5hLimitOnly(
       }
     }
 
-    const fixedResetAt =
-      resetMode === "fixed" && videoProviderId() && videoModelId() ? resetAt : undefined;
+    const fixedResetAt = resetMode === "fixed" && jobsConfigured() ? resetAt : undefined;
     const cleanupResult = redisReady
       ? await clearUser5hCostCache({ userId, resetMode, fixedResetAt })
       : null;

@@ -49,6 +49,7 @@ function docker(...args: string[]) {
 }
 
 const owner = {
+  kind: "video",
   user: { id: 1 },
   key: { id: 1, providerGroup: "default" },
   provider: { id: 1, providerType: "openai-compatible", costMultiplier: 1 },
@@ -913,7 +914,7 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       const provider = { ...owner.provider, key: "test", url: `http://127.0.0.1:${address.port}` };
       let actor = owner;
       vi.doMock("@/app/v1/_lib/video/access", () => ({
-        authorizeVideo: async () => ({ ...actor, provider }),
+        authorizeJob: async () => ({ ...actor, provider }),
         checkVideoPrompt: async () => {},
         videoProvider: async () => provider,
       }));
@@ -1087,5 +1088,123 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       server.closeAllConnections();
       server.close();
     }
+  });
+
+  describe("songs", () => {
+    const singer = { ...owner, kind: "music", model: "test-music" } as VideoActor;
+    const songQuote: VideoQuote = {
+      seconds: 360,
+      size: "flac",
+      tier: "music",
+      costUsd: "0.720000000000000",
+      costMultiplier: 1,
+      groupCostMultiplier: 1,
+    };
+
+    async function bindSong(id: string, actor = singer, admission = songQuote) {
+      const reservation = await jobs.reserveJob(actor, id, admission);
+      await jobs.updateJob(reservation, { ...queued, id: `up-${id}` });
+      await jobs.releaseSubmission(reservation);
+      return (await jobs.findJob(actor, id))!;
+    }
+
+    test("holds a song at its cap and bills the seconds it delivered, once", async () => {
+      const song = await bindSong("song");
+      expect(song).toMatchObject({
+        kind: "music",
+        seconds: 360,
+        size: "flac",
+        costUsd: "0.720000000000000",
+      });
+      const done = { ...completed, id: "up-song" };
+      await expect(jobs.updateJob(song, done)).rejects.toThrow("delivered seconds");
+      const results = await Promise.all(
+        Array.from({ length: 4 }, () => jobs.updateJob(song, { ...done, deliveredSeconds: 187.5 }))
+      );
+      expect(results.map((result) => result.costUsd)).toEqual(Array(4).fill("0.375000000000000"));
+      expect(results[0].deliveredSeconds).toBe(187.5);
+      expect(trackCost).toHaveBeenCalledOnce();
+      expect(trackCost.mock.calls[0][3]).toBe(0.375);
+      expect(
+        await sql`
+          SELECT j.cost_usd AS held, j.delivered_seconds, l.cost_usd, l.endpoint
+          FROM video_jobs j JOIN usage_ledger l USING (request_id)`
+      ).toEqual([
+        {
+          held: "0.375000000000000",
+          delivered_seconds: "187.50000000",
+          cost_usd: "0.375000000000000",
+          endpoint: "/v1/music",
+        },
+      ]);
+      expect(await jobs.findJob(singer, "song")).toMatchObject({ deliveredSeconds: 187.5 });
+    });
+
+    test("rounds a delivered fraction down, never billing above the hold", async () => {
+      const song = await bindSong("third", singer, {
+        ...songQuote,
+        seconds: 30,
+        costUsd: "1.000000000000000",
+      });
+      const done = await jobs.updateJob(song, {
+        ...completed,
+        id: "up-third",
+        deliveredSeconds: 10,
+      });
+      expect(done.costUsd).toBe("0.333333333333333");
+    });
+
+    test("shares the owner's spend with videos but keeps queues and IDs apart", async () => {
+      const limit = { ...owner.key, limitTotalUsd: 3 };
+      const video = { ...owner, key: limit };
+      const song = { ...singer, key: limit };
+      await bind("film", video, "up-film");
+      await expect(jobs.reserveJob(song, "over", songQuote)).rejects.toMatchObject({
+        status: 429,
+        code: "music_quota_exceeded",
+      });
+      await sql`UPDATE video_jobs SET status = 'failed', completed_at = now()`;
+      expect(await jobs.reserveJob(song, "under", songQuote)).toMatchObject({ kind: "music" });
+
+      await sql`TRUNCATE video_jobs`;
+      for (let i = 0; i < 4; i++) await bind(`clip-${i}`, owner, `up-clip-${i}`);
+      // Four outstanding videos do not fill the song queue, and the reverse.
+      for (let i = 0; i < 4; i++) await bindSong(`tune-${i}`);
+      await expect(jobs.reserveJob(singer, "tune-4", songQuote)).rejects.toMatchObject({
+        status: 429,
+        message: "Too many outstanding songs.",
+      });
+      expect(await jobs.findJob(singer, "clip-0")).toBeNull();
+      expect(await jobs.findJob(owner, "tune-0")).toBeNull();
+      await expect(
+        jobs.reserveJob(singer, "clip-0", {
+          seconds: 360,
+          size: "flac",
+          quote: async () => songQuote,
+        })
+      ).rejects.toMatchObject({ status: 409, code: "idempotency_conflict" });
+      await expect(
+        jobs.reserveJob(singer, "tune-0", {
+          seconds: 360,
+          size: "wav",
+          quote: async () => songQuote,
+        })
+      ).rejects.toMatchObject({
+        status: 409,
+        message: expect.stringContaining("max_seconds=360 and output_format=flac"),
+      });
+    });
+
+    test("requires delivered seconds on completed songs and nowhere else", async () => {
+      await bind("film", owner, "up-film");
+      await expect(sql`UPDATE video_jobs SET delivered_seconds = 1`).rejects.toThrow(
+        "video_jobs_delivery"
+      );
+      await expect(sql`UPDATE video_jobs SET kind = 'audio'`).rejects.toThrow("video_jobs_kind");
+      await bindSong("tune");
+      await expect(
+        sql`UPDATE video_jobs SET status = 'completed', request_id = 1 WHERE kind = 'music'`
+      ).rejects.toThrow("video_jobs_delivery");
+    });
   });
 });

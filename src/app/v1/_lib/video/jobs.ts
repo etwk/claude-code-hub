@@ -4,9 +4,12 @@ import { randomUUID } from "node:crypto";
 import { and, asc, count, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
 import { videoJobs } from "@/drizzle/schema";
+import { COST_SCALE, Decimal } from "@/lib/utils/currency";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import { checkVideoQuota, settleVideo } from "./costs";
 import {
+  JOB_WORDS,
+  type JobKind,
   type VideoActor,
   VideoError,
   type VideoJob,
@@ -31,6 +34,7 @@ function seconds(date: Date): number {
 function toJob(row: JobRow, submissionToken?: string): VideoJob {
   return {
     id: row.id,
+    kind: row.kind,
     userId: row.userId,
     keyId: row.keyId,
     providerId: row.providerId,
@@ -41,6 +45,7 @@ function toJob(row: JobRow, submissionToken?: string): VideoJob {
     cancelled: row.cancelled,
     seconds: row.seconds,
     size: row.size,
+    deliveredSeconds: row.deliveredSeconds === null ? undefined : Number(row.deliveredSeconds),
     costUsd: row.costUsd,
     costMultiplier: Number(row.costMultiplier),
     groupCostMultiplier: Number(row.groupCostMultiplier),
@@ -51,12 +56,24 @@ function toJob(row: JobRow, submissionToken?: string): VideoJob {
   };
 }
 
-function conflict(): never {
-  throw new VideoError(409, "Use a new Idempotency-Key for this video.", "idempotency_conflict");
+function conflict(kind: JobKind): never {
+  const { item } = JOB_WORDS[kind];
+  throw new VideoError(409, `Use a new Idempotency-Key for this ${item}.`, "idempotency_conflict");
 }
 
-function busy(): never {
-  throw new VideoError(409, "Another request for this video is in progress.", "video_busy");
+function busy(kind: JobKind): never {
+  const { item } = JOB_WORDS[kind];
+  throw new VideoError(409, `Another request for this ${item} is in progress.`, `${kind}_busy`);
+}
+
+// A song is billed on what it delivered, at its hold's rate per second of its cap. The upstream
+// reply is checked to deliver no more than the cap, so the charge never exceeds the hold.
+function deliveredCost(row: JobRow, delivered: number): string {
+  return new Decimal(row.costUsd)
+    .times(delivered)
+    .div(row.seconds)
+    .toDecimalPlaces(COST_SCALE, Decimal.ROUND_DOWN)
+    .toFixed(COST_SCALE);
 }
 
 // Serialize admission across all keys of a user and all users of a provider. Settlement
@@ -99,18 +116,23 @@ async function leaseExisting(
     row.model !== actor.model ||
     row.deletedAt ||
     row.deleteRequested ||
-    existing.expiring
+    existing.expiring ||
+    row.kind !== actor.kind
   ) {
-    conflict();
+    conflict(actor.kind);
   }
   if (row.seconds !== duration || row.size !== requested.size.trim().toLowerCase()) {
+    const original =
+      row.kind === "music"
+        ? `max_seconds=${row.seconds} and output_format=${row.size}`
+        : `seconds=${row.seconds} and size=${row.size}`;
     throw new VideoError(
       409,
-      `Retry with the original seconds=${row.seconds} and size=${row.size} explicitly, or use a new Idempotency-Key.`,
+      `Retry with the original ${original} explicitly, or use a new Idempotency-Key.`,
       "idempotency_conflict"
     );
   }
-  if (!existing.available) busy();
+  if (!existing.available) busy(actor.kind);
   await tx
     .update(videoJobs)
     .set({ submissionToken, submissionUntil: leaseEnd, retried: true })
@@ -145,15 +167,20 @@ export async function reserveJob(
     const [held] = await tx
       .select({ count: count() })
       .from(videoJobs)
-      .where(and(eq(videoJobs.userId, userId), outstanding));
+      .where(and(eq(videoJobs.userId, userId), eq(videoJobs.kind, actor.kind), outstanding));
     if (held.count >= 4) {
-      throw new VideoError(429, "Too many outstanding videos.", "queue_full");
+      throw new VideoError(
+        429,
+        `Too many outstanding ${JOB_WORDS[actor.kind].items}.`,
+        "queue_full"
+      );
     }
     await checkVideoQuota(tx, actor, quote, timezone);
     const [row] = await tx
       .insert(videoJobs)
       .values({
         id,
+        kind: actor.kind,
         userId,
         keyId,
         providerId,
@@ -168,7 +195,7 @@ export async function reserveJob(
       })
       .onConflictDoNothing()
       .returning();
-    if (!row) conflict();
+    if (!row) conflict(actor.kind);
     return toJob(row, submissionToken);
   });
 }
@@ -211,10 +238,10 @@ export async function updateJob(job: VideoJob, update: VideoUpdate): Promise<Vid
   const { current, afterCommit } = await db.transaction(async (tx) => {
     if (update.status === "completed") await lockBudget(tx, job.providerId, job.userId);
     const [row] = await tx.select().from(videoJobs).where(identity(job)).for("update");
-    if (!row) throw new VideoError(404, "Video not found.", "not_found");
-    if (job.submissionToken && job.submissionToken !== row.submissionToken) busy();
-    if (row.upstreamId === null && !job.submissionToken) busy();
-    if (row.upstreamId !== null && row.upstreamId !== update.id) conflict();
+    if (!row) throw new VideoError(404, `${JOB_WORDS[job.kind].Item} not found.`, "not_found");
+    if (job.submissionToken && job.submissionToken !== row.submissionToken) busy(row.kind);
+    if (row.upstreamId === null && !job.submissionToken) busy(row.kind);
+    if (row.upstreamId !== null && row.upstreamId !== update.id) conflict(row.kind);
     if (row.status === "completed" || row.status === "failed") {
       return { current: toJob(row, job.submissionToken) };
     }
@@ -231,10 +258,24 @@ export async function updateJob(job: VideoJob, update: VideoUpdate): Promise<Vid
       completedAt: terminal ? (update.completedAt ?? seconds(new Date())) : null,
       expiresAt: update.expiresAt ?? (row.expiresAt && seconds(row.expiresAt)),
     };
-    const settlement = status === "completed" ? await settleVideo(tx, row) : undefined;
+    let billed = row;
+    if (status === "completed" && row.kind === "music") {
+      const delivered = update.deliveredSeconds;
+      if (delivered === undefined) throw new Error("A completed song needs its delivered seconds.");
+      billed = {
+        ...row,
+        costUsd: deliveredCost(row, delivered),
+        deliveredSeconds: String(delivered),
+      };
+      current.costUsd = billed.costUsd;
+      current.deliveredSeconds = delivered;
+    }
+    const settlement = status === "completed" ? await settleVideo(tx, billed) : undefined;
     await tx
       .update(videoJobs)
       .set({
+        costUsd: billed.costUsd,
+        deliveredSeconds: billed.deliveredSeconds,
         upstreamId: current.upstreamId,
         status,
         progress: current.progress,
@@ -261,7 +302,7 @@ export async function beginDelete(job: VideoJob) {
       .from(videoJobs)
       .where(and(identity(job), isNotNull(videoJobs.upstreamId), available))
       .for("update");
-    if (!row) busy();
+    if (!row) busy(job.kind);
     await tx
       .update(videoJobs)
       .set({ deleteRequested: true, submissionToken, submissionUntil: leaseEnd })
@@ -280,7 +321,7 @@ export async function restoreDelete(job: VideoJob & { canRestoreDelete?: boolean
 }
 
 export async function removeJob(job: VideoJob): Promise<void> {
-  if (!job.submissionToken) busy();
+  if (!job.submissionToken) busy(job.kind);
   // A DELETE response is not proof of failure. Require a terminal observation first.
   const [row] = await db
     .update(videoJobs)
@@ -294,11 +335,12 @@ export async function removeJob(job: VideoJob): Promise<void> {
       )
     )
     .returning({ id: videoJobs.id });
-  if (!row) busy();
+  if (!row) busy(job.kind);
 }
 
 function visibleTo(actor: VideoActor) {
   return and(
+    eq(videoJobs.kind, actor.kind),
     eq(videoJobs.userId, actor.user.id),
     eq(videoJobs.keyId, actor.key.id),
     eq(videoJobs.providerId, actor.provider.id),
