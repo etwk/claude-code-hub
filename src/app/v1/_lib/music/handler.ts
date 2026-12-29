@@ -13,6 +13,7 @@ import {
 import {
   beginDelete,
   findJob,
+  MAX_OUTSTANDING_JOBS,
   rejectSubmission,
   releaseSubmission,
   removeJob,
@@ -48,24 +49,37 @@ function neverSent(error: unknown): boolean {
   return false;
 }
 
-async function readBody(request: Request): Promise<Record<string, unknown>> {
+/** Refuse a submission without reading its body, and let its connection go. */
+function discard(request: Request, error: VideoError): never {
+  void request.body?.cancel().catch(() => undefined);
+  throw error;
+}
+
+async function readBody(request: Request, signal: AbortSignal): Promise<Record<string, unknown>> {
   if (
     request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json"
   ) {
-    throw new VideoError(415, "Send the song as application/json.");
+    discard(request, new VideoError(415, "Send the song as application/json."));
   }
   const length = request.headers.get("content-length");
-  if (!length || !/^\d+$/.test(length)) throw new VideoError(411, "Content-Length is required.");
+  if (!length || !/^\d+$/.test(length)) {
+    discard(request, new VideoError(411, "Content-Length is required."));
+  }
   if (Number(length) > MAX_BODY) {
-    throw new VideoError(413, `Request body is larger than ${MAX_BODY >> 10} KB.`);
+    discard(request, new VideoError(413, `Request body is larger than ${MAX_BODY >> 10} KB.`));
   }
   const reader = request.body?.getReader();
   if (!reader) throw new VideoError(400, "Request body must be a JSON object.");
+  const late = () => new VideoError(408, "Request body was not received in time.", "body_timeout");
+  // A stalled body must not outlive the submission: cancelling ends the pending read.
+  const stop = () => void reader.cancel().catch(() => undefined);
+  signal.addEventListener("abort", stop, { once: true });
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {
     while (true) {
       const { done, value } = await reader.read();
+      if (signal.aborted) throw late();
       if (done) break;
       size += value.byteLength;
       if (size > MAX_BODY)
@@ -74,10 +88,10 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
     }
   } catch (error) {
     await reader.cancel().catch(() => undefined);
-    throw error instanceof VideoError
-      ? error
-      : new VideoError(400, "Request body could not be read.");
+    if (error instanceof VideoError) throw error;
+    throw signal.aborted ? late() : new VideoError(400, "Request body could not be read.");
   } finally {
+    signal.removeEventListener("abort", stop);
     reader.releaseLock();
   }
   let body: unknown;
@@ -92,11 +106,33 @@ async function readBody(request: Request): Promise<Record<string, unknown>> {
   return body as Record<string, unknown>;
 }
 
+// Submissions in progress per user, from before the body is read. A user can hold no more
+// songs than this (reserveJob), so a body beyond it would only be refused once read.
+const submitting = new Map<number, number>();
+
 async function submit(actor: VideoActor, request: Request) {
   const id = submissionId(actor, request);
-  const signal = AbortSignal.any([request.signal, AbortSignal.timeout(SUBMIT_MS)]);
+  const user = actor.user.id;
+  const active = submitting.get(user) ?? 0;
+  if (active >= MAX_OUTSTANDING_JOBS) {
+    discard(request, new VideoError(429, "Too many outstanding songs.", "queue_full"));
+  }
+  submitting.set(user, active + 1);
+  const timer = new AbortController();
+  const deadline = setTimeout(() => timer.abort(), SUBMIT_MS);
+  try {
+    return await send(actor, request, id, AbortSignal.any([request.signal, timer.signal]));
+  } finally {
+    clearTimeout(deadline);
+    const left = (submitting.get(user) ?? 1) - 1;
+    if (left) submitting.set(user, left);
+    else submitting.delete(user);
+  }
+}
+
+async function send(actor: VideoActor, request: Request, id: string, signal: AbortSignal) {
   // The whole body is read and checked before anything is held or sent.
-  const body = await readBody(request);
+  const body = await readBody(request, signal);
   if (body.model !== actor.model) throw new VideoError(400, "Unsupported music model.");
   const asked = resolveMusicRequest(await musicRules(actor, signal), body);
   await checkVideoPrompt(actor, asked.prompt);

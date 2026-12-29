@@ -33,6 +33,7 @@ vi.mock("@/app/v1/_lib/video/jobs", () => ({
   beginDelete: mocks.begin,
   removeJob: mocks.remove,
   restoreDelete: mocks.restore,
+  MAX_OUTSTANDING_JOBS: 4,
 }));
 // The real response parser, over a provider this test plays.
 vi.mock("@/app/v1/_lib/video/client", async (original) => ({
@@ -148,6 +149,23 @@ function call(
   return handleMusic({ req: { raw } } as Context);
 }
 
+/** A submission whose body arrives only when the test says, or never. */
+function stalled(user = 1) {
+  const pull = vi.fn(() => new Promise<void>(() => {}));
+  const cancel = vi.fn();
+  const raw = new Request("https://hub.test/v1/music", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "content-length": "100",
+      "x-user": String(user),
+    },
+    body: new ReadableStream({ pull, cancel }, { highWaterMark: 0 }),
+    duplex: "half",
+  } as RequestInit);
+  return { response: handleMusic({ req: { raw } } as Context), pull, cancel };
+}
+
 async function error(response: Response) {
   return ((await response.json()) as { error: { code: string | null; message: string } }).error;
 }
@@ -169,7 +187,10 @@ beforeEach(() => {
   sent = [];
   rules = RULES;
   local = new Map();
-  mocks.authorize.mockImplementation(async () => actor);
+  mocks.authorize.mockImplementation(async (c: Context) => {
+    const user = Number(c.req.raw.headers.get("x-user") ?? actor.user.id);
+    return { ...actor, user: { ...actor.user, id: user } };
+  });
   mocks.checkText.mockResolvedValue(undefined);
   mocks.quote.mockImplementation(async (_a, seconds: number, size: string) => ({
     ...QUOTE,
@@ -265,6 +286,64 @@ describe("music submission", () => {
     expect((await call("/v1/music", { ...sending, headers })).status).toBe(status);
     expect(mocks.reserve).not.toHaveBeenCalled();
     expect(sent).toEqual([]);
+  });
+
+  it("cancels a stalled body at the submission deadline, before anything is held", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      provider(reply(200, song()));
+      const slow = stalled();
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(slow.cancel).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      const response = await slow.response;
+      expect(response.status).toBe(408);
+      expect(await error(response)).toMatchObject({ code: "body_timeout" });
+      expect(slow.cancel).toHaveBeenCalledOnce();
+      expect(mocks.reserve).not.toHaveBeenCalled();
+      expect((await call("/v1/music", { json: ASKED })).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets a user send no more bodies at once than songs it may hold", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      provider(reply(200, song()), reply(200, song()));
+      const slow = Array.from({ length: 4 }, () => stalled());
+      await vi.advanceTimersByTimeAsync(0);
+      const extra = stalled();
+      const refused = await extra.response;
+      expect(refused.status).toBe(429);
+      expect(await error(refused)).toMatchObject({ code: "queue_full" });
+      expect(extra.pull).not.toHaveBeenCalled();
+      expect(extra.cancel).toHaveBeenCalledOnce();
+      // Another user is not affected, and the slots come back once the stalled bodies time out.
+      const other = await call("/v1/music", { json: ASKED, headers: { "x-user": "2" } });
+      expect(other.status).toBe(200);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect((await Promise.all(slow.map((s) => s.response))).map((r) => r.status)).toEqual(
+        Array(4).fill(408)
+      );
+      expect((await call("/v1/music", { json: ASKED })).status).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets an unread body go when the headers already refuse it", async () => {
+    const pull = vi.fn();
+    const cancel = vi.fn();
+    const raw = new Request("https://hub.test/v1/music", {
+      method: "POST",
+      headers: { "content-type": "text/plain", "content-length": "1" },
+      body: new ReadableStream({ pull, cancel }, { highWaterMark: 0 }),
+      duplex: "half",
+    } as RequestInit);
+    expect((await handleMusic({ req: { raw } } as Context)).status).toBe(415);
+    expect(pull).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledOnce();
   });
 
   it("counts characters as code points, as the provider does", async () => {

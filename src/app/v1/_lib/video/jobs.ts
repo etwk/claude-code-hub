@@ -76,6 +76,9 @@ function deliveredCost(row: JobRow, delivered: number): string {
     .toFixed(COST_SCALE);
 }
 
+/** Unfinished jobs of one kind a user may have at once, across keys. */
+export const MAX_OUTSTANDING_JOBS = 4;
+
 // Serialize admission across all keys of a user and all users of a provider. Settlement
 // takes the same locks so no budget check can miss both a hold and its ledger entry.
 async function lockBudget(tx: Transaction, providerId: number, userId: number) {
@@ -168,7 +171,7 @@ export async function reserveJob(
       .select({ count: count() })
       .from(videoJobs)
       .where(and(eq(videoJobs.userId, userId), eq(videoJobs.kind, actor.kind), outstanding));
-    if (held.count >= 4) {
+    if (held.count >= MAX_OUTSTANDING_JOBS) {
       throw new VideoError(
         429,
         `Too many outstanding ${JOB_WORDS[actor.kind].items}.`,
