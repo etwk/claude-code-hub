@@ -1,3 +1,4 @@
+import { jobsConfigured } from "@/app/v1/_lib/video/config";
 import { logger } from "@/lib/logger";
 
 // 单进程级 shutdown 状态：readiness 探针读取它在收到 SIGTERM 后立刻返回 503，
@@ -191,7 +192,7 @@ export async function runApplicationCleanup(
       clearTimeout(asyncTasksWarningTimer);
     }
 
-    if (process.env.VIDEO_PROVIDER_ID && process.env.VIDEO_MODEL_ID) {
+    if (jobsConfigured()) {
       // Shutdown state also runs in edge contexts; the worker requires Node streams.
       const { stopVideoReconciler } = await import("@/app/v1/_lib/video/reconciler");
       await awaitWithWarning(stopVideoReconciler(), stepMs, "stopVideoReconciler");

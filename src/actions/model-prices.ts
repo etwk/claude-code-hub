@@ -96,6 +96,7 @@ function buildManualPriceDataFromProviderPricing(
     input_cost_per_audio_second: undefined,
     input_cost_per_character: undefined,
     video_cost_per_second: undefined,
+    music_cost_per_second: undefined,
     ...pricingNode,
     pricing: undefined,
     litellm_provider: pricingProviderKey,

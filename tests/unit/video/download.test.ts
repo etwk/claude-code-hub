@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { handleVideo } from "@/app/v1/_lib/video/handler";
 
 const { authorize, dispatch } = vi.hoisted(() => ({ authorize: vi.fn(), dispatch: vi.fn() }));
-vi.mock("@/app/v1/_lib/video/access", () => ({ authorizeVideo: authorize }));
+vi.mock("@/app/v1/_lib/video/access", () => ({ authorizeJob: authorize }));
 vi.mock(import("@/app/v1/_lib/video/client"), async (original) => ({
   ...(await original()),
   fetchVideo: dispatch,
@@ -48,6 +48,7 @@ function content({
   signal?: AbortSignal;
 } = {}) {
   authorize.mockResolvedValueOnce({
+    kind: "video",
     user: { id: user, limitConcurrentSessions: userLimit },
     key: { id: key, limitConcurrentSessions: keyLimit },
     provider: { id: 1, limitConcurrentSessions: providerLimit },

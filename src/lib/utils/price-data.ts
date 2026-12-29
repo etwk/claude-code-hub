@@ -14,6 +14,7 @@ function collectNumericCosts(priceData: ModelPriceData): unknown[] {
     priceData.input_cost_per_page,
     priceData.input_cost_per_audio_second,
     priceData.input_cost_per_character,
+    priceData.music_cost_per_second,
     priceData.cache_creation_input_token_cost,
     priceData.cache_creation_input_token_cost_above_1hr,
     priceData.cache_read_input_token_cost,

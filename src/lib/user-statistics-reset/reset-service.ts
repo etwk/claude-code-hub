@@ -1,7 +1,7 @@
 import "server-only";
 
 import { and, eq, isNull, sql } from "drizzle-orm";
-import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
+import { jobsConfigured } from "@/app/v1/_lib/video/config";
 import { db } from "@/drizzle/db";
 import { keys, users } from "@/drizzle/schema";
 import { clearUserCostCache } from "@/lib/redis/cost-cache-cleanup";
@@ -253,7 +253,7 @@ export async function executeUserStatisticsReset(
           updatedAt: new Date(),
         })
         .where(and(eq(users.id, input.userId), isNull(users.deletedAt)));
-    if (videoProviderId() && videoModelId()) {
+    if (jobsConfigured()) {
       await db.transaction(async (tx) => {
         // Serialize with the user lock taken by reservation and settlement.
         await tx.execute(

@@ -1213,8 +1213,11 @@ export const notificationTargetBindings = pgTable(
 
 // A job doubles as the quota hold, then points to its immutable ledger entry. Like
 // the ledger it survives log cleanup and deletion of users, keys and providers.
+// Every asynchronous job API keeps its jobs here (videos and music), so holds and
+// fixed windows are one sum for every budget.
 export const videoJobs = pgTable('video_jobs', {
   id: varchar('id', { length: 64 }).primaryKey(),
+  kind: varchar('kind', { length: 8, enum: ['video', 'music'] }).notNull().default('video'),
   userId: integer('user_id').notNull(),
   keyId: integer('key_id').notNull(),
   providerId: integer('provider_id').notNull(),
@@ -1224,8 +1227,11 @@ export const videoJobs = pgTable('video_jobs', {
     .notNull().default('queued'),
   progress: integer('progress').notNull().default(0),
   cancelled: boolean('cancelled').notNull().default(false),
+  // A video's duration and resolution; a song's requested cap and audio format.
   seconds: integer('seconds').notNull(),
   size: varchar('size', { length: 32 }).notNull(),
+  // A completed song's delivered audio, which it is billed on.
+  deliveredSeconds: numeric('delivered_seconds', { precision: 14, scale: 8 }),
   costUsd: numeric('cost_usd', { precision: 21, scale: 15 }).notNull(),
   costMultiplier: numeric('cost_multiplier', { precision: 10, scale: 4 }).notNull(),
   groupCostMultiplier: numeric('group_cost_multiplier', { precision: 10, scale: 4 }).notNull(),
@@ -1261,6 +1267,8 @@ export const videoJobs = pgTable('video_jobs', {
     .where(sql`${table.status} IN ('queued', 'in_progress')`),
   heldProviderIdx: index('idx_video_jobs_held_provider').on(table.providerId)
     .where(sql`${table.status} IN ('queued', 'in_progress')`),
+  validKind: check('video_jobs_kind', sql`${table.kind} IN ('video', 'music')`),
+  validDelivery: check('video_jobs_delivery', sql`(${table.deliveredSeconds} IS NOT NULL) = (${table.kind} = 'music' AND ${table.status} = 'completed')`),
   validStatus: check('video_jobs_status', sql`${table.status} IN ('queued', 'in_progress', 'completed', 'failed')`),
   validProgress: check('video_jobs_progress', sql`${table.progress} BETWEEN 0 AND 100`),
   validCancellation: check('video_jobs_cancellation', sql`NOT ${table.cancelled} OR ${table.status} = 'failed'`),

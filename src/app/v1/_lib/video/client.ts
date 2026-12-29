@@ -2,20 +2,26 @@ import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { request } from "undici";
 import type { Provider } from "@/types/provider";
-import { VideoError } from "./types";
+import { JOB_WORDS, type JobKind, VideoError } from "./types";
 
 // Only control responses are JSON. Neither uploads nor media downloads enter this reader.
 const CONTROL_LIMIT = 256 * 1024;
 
-export function invalidVideoResponse(): VideoError {
-  return new VideoError(502, "Invalid response from the video provider.", "invalid_video_response");
+export function invalidVideoResponse(kind: JobKind = "video"): VideoError {
+  const { service } = JOB_WORDS[kind];
+  return new VideoError(
+    502,
+    `Invalid response from the ${service.toLowerCase()} provider.`,
+    `invalid_${kind}_response`
+  );
 }
 
 /** A direct, single dispatch. Never hand a one-shot body to Next's patched fetch or to a retry handler. */
 export async function fetchVideo(
   provider: Provider,
   path: string,
-  init: RequestInit
+  init: RequestInit,
+  kind: JobKind = "video"
 ): Promise<Response> {
   const url = new URL(provider.url);
   if (
@@ -26,7 +32,8 @@ export async function fetchVideo(
     url.hash ||
     !["http:", "https:"].includes(url.protocol)
   ) {
-    throw new VideoError(503, "A direct video provider URL is required.");
+    const service = JOB_WORDS[kind].service.toLowerCase();
+    throw new VideoError(503, `A direct ${service} provider URL is required.`);
   }
   const base = url.pathname.replace(/\/+$/, "").replace(/\/v1$/, "");
   const target = new URL(path, url.origin);
@@ -51,7 +58,7 @@ export async function fetchVideo(
   });
   if ((result.statusCode >= 300 && result.statusCode < 400) || result.statusCode === 204) {
     result.body.destroy();
-    throw invalidVideoResponse();
+    throw invalidVideoResponse(kind);
   }
   const responseHeaders = new Headers({ "cache-control": "private, no-store" });
   for (const name of [
@@ -73,9 +80,12 @@ export async function fetchVideo(
   });
 }
 
-export async function readVideoJson(response: Response): Promise<Record<string, unknown>> {
+export async function readVideoJson(
+  response: Response,
+  kind: JobKind = "video"
+): Promise<Record<string, unknown>> {
   const reader = response.body?.getReader();
-  if (!reader) throw invalidVideoResponse();
+  if (!reader) throw invalidVideoResponse(kind);
   let length = 0;
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let text = "";
@@ -85,17 +95,17 @@ export async function readVideoJson(response: Response): Promise<Record<string, 
       const { done, value } = await reader.read();
       if (done) break;
       length += value.byteLength;
-      if (length > CONTROL_LIMIT) throw invalidVideoResponse();
+      if (length > CONTROL_LIMIT) throw invalidVideoResponse(kind);
       text += decoder.decode(value, { stream: true });
     }
     data = JSON.parse(text + decoder.decode());
   } catch {
     await reader.cancel().catch(() => undefined);
-    throw invalidVideoResponse();
+    throw invalidVideoResponse(kind);
   } finally {
     reader.releaseLock();
   }
-  if (!data || typeof data !== "object" || Array.isArray(data)) throw invalidVideoResponse();
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw invalidVideoResponse(kind);
   const record = data as Record<string, unknown>;
   if (!response.ok) {
     const error = record.error as { code?: unknown } | null;
@@ -105,7 +115,7 @@ export async function readVideoJson(response: Response): Promise<Record<string, 
         ? error.code
         : undefined;
     const status = [401, 403].includes(response.status) ? 502 : response.status;
-    throw new VideoError(status, "Video provider request failed.", code);
+    throw new VideoError(status, `${JOB_WORDS[kind].service} provider request failed.`, code);
   }
   return record;
 }

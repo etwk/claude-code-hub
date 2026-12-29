@@ -7,6 +7,8 @@ import {
   handleCodexModels,
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
+import { isReservedMusicPath } from "@/app/v1/_lib/music/config";
+import { handleMusic } from "@/app/v1/_lib/music/handler";
 import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "@/app/v1/_lib/proxy/endpoint-paths";
 import { GuardPipelineBuilder } from "@/app/v1/_lib/proxy/guard-pipeline";
 import { ProxyResponses } from "@/app/v1/_lib/proxy/responses";
@@ -124,7 +126,13 @@ app.all("*", async (c) => {
       "invalid_request_error"
     );
   }
-  // Opt-in: video requests must never enter the whole-body chat parser, replay or retry loop.
+  // Opt-in: job requests must never enter the whole-body chat parser, replay or retry loop.
+  if (
+    (process.env.MUSIC_MODEL_ID || process.env.MUSIC_PROVIDER_ID) &&
+    isReservedMusicPath(pathname)
+  ) {
+    return handleMusic(c);
+  }
   if (
     (process.env.VIDEO_MODEL_ID || process.env.VIDEO_PROVIDER_ID) &&
     isReservedVideoPath(pathname)

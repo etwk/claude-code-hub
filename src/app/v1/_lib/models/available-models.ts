@@ -15,11 +15,18 @@ import type {
 } from "@/types/models";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
+import { musicModelId, musicProviderId } from "../music/config";
 import { extractApiKeyFromHeaders, PROXY_AUTH_MESSAGES } from "../proxy/auth-guard";
 import type { ClientFormat } from "../proxy/format-mapper";
 import { checkProviderGroupMatch } from "../proxy/provider-selector";
 import { canListVideo } from "../video/access";
-import { isVideoModel, videoModelId, videoProviderId } from "../video/config";
+import {
+  isDedicatedModel,
+  isDedicatedProvider,
+  videoModelId,
+  videoProviderId,
+} from "../video/config";
+import type { JobKind } from "../video/types";
 
 type ResponseFormat = "openai" | "anthropic" | "gemini" | "codex";
 type CatalogAuth = { user: User; key: Key };
@@ -454,26 +461,33 @@ async function getAvailableModelsByProviderTypes(
   const providerTypeSet = new Set(providerTypes);
   const systemTimezone = await resolveSystemTimezone();
 
-  const reservedId = videoProviderId();
-  const reservedModel = videoModelId();
+  // Each job API's provider serves its reserved model alone, and no other provider serves it.
+  const reserved = new Map<number, string>();
+  const dedicated: [JobKind, number | null, string | null][] = [
+    ["video", videoProviderId(), videoModelId()],
+    ["music", musicProviderId(), musicModelId()],
+  ];
   const matchedProviders = allProviders.filter(
     (p) =>
-      p.id !== reservedId &&
+      !isDedicatedProvider(p.id) &&
       p.isEnabled &&
       providerTypeSet.has(p.providerType) &&
       isProviderActiveNow(p.activeTimeStart, p.activeTimeEnd, systemTimezone) &&
       (!effectiveGroup || checkProviderGroupMatch(p.groupTag, effectiveGroup))
   );
 
-  // Only the generic authenticated OpenAI catalog advertises the dedicated provider.
-  // Require an explicit exact rule so the catalog never probes its upstream.
-  if (videoContext && reservedId && reservedModel && providerTypeSet.has("openai-compatible")) {
+  // Only the generic authenticated OpenAI catalog advertises the dedicated providers.
+  // Require an explicit exact rule so the catalog never probes their upstreams.
+  for (const [kind, reservedId, reservedModel] of dedicated) {
+    if (!videoContext || !reservedId || !reservedModel) continue;
+    if (!providerTypeSet.has("openai-compatible") || reserved.has(reservedId)) continue;
     const provider = allProviders.find((p) => p.id === reservedId);
     if (
       provider?.isEnabled &&
       isProviderActiveNow(provider.activeTimeStart, provider.activeTimeEnd, systemTimezone) &&
-      (await canListVideo(videoContext, { ...authState, provider, model: reservedModel }))
+      (await canListVideo(videoContext, { ...authState, kind, provider, model: reservedModel }))
     ) {
+      reserved.set(reservedId, reservedModel);
       matchedProviders.push(provider);
     }
   }
@@ -500,9 +514,9 @@ async function getAvailableModelsByProviderTypes(
   );
 
   for (const [index, models] of fetchResults.entries()) {
-    const dedicated = matchedProviders[index].id === reservedId;
+    const only = reserved.get(matchedProviders[index].id);
     for (const model of models) {
-      if (dedicated ? model.id !== reservedModel : isVideoModel(model.id, reservedModel)) continue;
+      if (only !== undefined ? model.id !== only : isDedicatedModel(model.id)) continue;
       if (!seenIds.has(model.id)) {
         seenIds.add(model.id);
         allModels.push(model);

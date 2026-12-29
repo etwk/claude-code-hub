@@ -18,16 +18,18 @@ import { resolveBillingProviderGroups } from "@/lib/utils/provider-group";
 import { LEDGER_BILLING_CONDITION } from "@/repository/_shared/ledger-conditions";
 import { findLatestPriceByModel } from "@/repository/model-price";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
-import { type VideoActor, VideoError, type VideoQuote } from "./types";
+import {
+  JOB_ENDPOINTS,
+  JOB_WORDS,
+  type JobKind,
+  type VideoActor,
+  VideoError,
+  type VideoQuote,
+} from "./types";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
-export async function quoteVideo(
-  { key, provider, model }: VideoActor,
-  seconds: number,
-  size: string,
-  tier: string
-): Promise<VideoQuote> {
+async function priceData({ provider, model }: VideoActor) {
   const pricing = resolvePricingForModelRecords({
     provider,
     primaryModelName: model,
@@ -35,10 +37,46 @@ export async function quoteVideo(
     fallbackModelName: null,
     fallbackRecord: null,
   });
-  const rates = pricing?.priceData.video_cost_per_second;
+  return pricing?.priceData;
+}
+
+function priceUnavailable(kind: JobKind): VideoError {
+  return new VideoError(
+    503,
+    `${JOB_WORDS[kind].service} pricing unavailable`,
+    `${kind}_price_unavailable`
+  );
+}
+
+export async function quoteVideo(
+  actor: VideoActor,
+  seconds: number,
+  size: string,
+  tier: string
+): Promise<VideoQuote> {
+  const rates = (await priceData(actor))?.video_cost_per_second;
   const rate = rates && !Array.isArray(rates) && Object.hasOwn(rates, tier) ? rates[tier] : null;
+  return quote(actor, rate, seconds, size, tier);
+}
+
+/** A song is held at its cap and settled on the seconds it delivers, at one rate per second. */
+export async function quoteMusic(
+  actor: VideoActor,
+  seconds: number,
+  format: string
+): Promise<VideoQuote> {
+  return quote(actor, (await priceData(actor))?.music_cost_per_second, seconds, format, "music");
+}
+
+async function quote(
+  { kind, key, provider }: VideoActor,
+  rate: unknown,
+  seconds: number,
+  size: string,
+  tier: string
+): Promise<VideoQuote> {
   if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
-    throw new VideoError(503, "Video pricing unavailable", "video_price_unavailable");
+    throw priceUnavailable(kind);
   }
 
   const groups = resolveBillingProviderGroups(
@@ -55,9 +93,7 @@ export async function quoteVideo(
     .times(groupCostMultiplier)
     .toDecimalPlaces(COST_SCALE);
   // Fail before dispatch if the bill cannot be represented in numeric(21, 15).
-  if (cost.lte(0) || cost.gte(1_000_000)) {
-    throw new VideoError(503, "Video pricing unavailable", "video_price_unavailable");
-  }
+  if (cost.lte(0) || cost.gte(1_000_000)) throw priceUnavailable(kind);
   return {
     seconds,
     size,
@@ -108,10 +144,10 @@ async function checkBudget(
     const filter = start ? sql`FILTER (WHERE ${gte(usageLedger.createdAt, start)})` : sql``;
     const spent = sql`COALESCE(SUM(${usageLedger.costUsd}) ${filter}, 0) AS ${sql.identifier(`spent${index}`)}`;
     if (!ordinaryUsd || !start) return spent;
-    // Keep settled videos and live holds in the same SQL snapshot even if a
+    // Keep settled jobs and live holds in the same SQL snapshot even if a
     // job completes after we read the Redis counter.
     return sql`${spent}, COALESCE(SUM(${usageLedger.costUsd}) FILTER (
-      WHERE ${gte(usageLedger.createdAt, start)} AND ${usageLedger.endpoint} = '/v1/videos'
+      WHERE ${gte(usageLedger.createdAt, start)} AND ${inArray(usageLedger.endpoint, JOB_ENDPOINTS)}
     ), 0) AS fixed_videos`;
   });
   const active = inArray(videoJobs.status, ["queued", "in_progress"]);
@@ -265,7 +301,12 @@ export async function checkVideoQuota(
   timezone?: string
 ): Promise<void> {
   if (await budgetHit(tx, actor, quote.costUsd, timezone)) {
-    throw new VideoError(429, "Video spending limit exceeded", "video_quota_exceeded");
+    const { kind } = actor;
+    throw new VideoError(
+      429,
+      `${JOB_WORDS[kind].service} spending limit exceeded`,
+      `${kind}_quota_exceeded`
+    );
   }
 }
 
@@ -317,7 +358,8 @@ export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferS
     .innerJoin(users, eq(users.id, keys.userId))
     .innerJoin(providers, eq(providers.id, job.providerId))
     .where(and(eq(keys.id, job.keyId), eq(users.id, job.userId)));
-  if (!settings) throw new VideoError(503, "Video accounting unavailable");
+  const unavailable = `${JOB_WORDS[job.kind].service} accounting unavailable`;
+  if (!settings) throw new VideoError(503, unavailable);
 
   // Measure this hub's reservation through settlement, not clip length or the
   // provider's second-resolution clock. Keep billing anchored at settlement.
@@ -331,7 +373,7 @@ export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferS
       providerId: job.providerId,
       model: job.model,
       originalModel: job.model,
-      endpoint: "/v1/videos",
+      endpoint: JOB_WORDS[job.kind].endpoint,
       apiType: "openai",
       statusCode: 200,
       // A late reconciliation must not overflow the integer column and block a charge.
@@ -347,7 +389,7 @@ export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferS
     .select({ id: usageLedger.id })
     .from(usageLedger)
     .where(and(eq(usageLedger.requestId, requestId), eq(usageLedger.costUsd, job.costUsd)));
-  if (!projected) throw new VideoError(503, "Video accounting unavailable");
+  if (!projected) throw new VideoError(503, unavailable);
 
   // The job is still pending under the settlement lock. Add it exactly once
   // to the already-completed video component for each owner.

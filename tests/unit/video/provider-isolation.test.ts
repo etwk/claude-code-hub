@@ -2,6 +2,7 @@ import type { Context } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ProxyProviderResolver } from "@/app/v1/_lib/proxy/provider-selector";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { jobConfigConflict } from "@/app/v1/_lib/video/config";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 
@@ -177,5 +178,52 @@ describe("ordinary proxy isolation", () => {
       dedicated,
       ordinary,
     ]);
+  });
+});
+
+describe("music provider isolation", () => {
+  const musicModel = "example-music";
+  const music = { ...dedicated, id: 10, name: "music", priority: 0 };
+
+  beforeEach(() => {
+    vi.stubEnv("MUSIC_PROVIDER_ID", "10");
+    vi.stubEnv("MUSIC_MODEL_ID", musicModel);
+    mocks.all.mockResolvedValue([music, dedicated, ordinary]);
+    mocks.find.mockImplementation(async (id: number) => (id === music.id ? music : dedicated));
+  });
+
+  it("keeps ordinary traffic off the music provider, even when it ranks first", async () => {
+    const current = session();
+    expect(await ProxyProviderResolver.ensure(current)).toBeNull();
+    expect(current.provider?.id).toBe(ordinary.id);
+    expect(await ProxyProviderResolver.pickDiscoveryProviders(current, 3)).toEqual([ordinary]);
+    const byType = await ProxyProviderResolver.selectProviderByType(null, "openai-compatible");
+    expect(byType.provider?.id).toBe(ordinary.id);
+  });
+
+  it("refuses the music model on ordinary endpoints with the music message", async () => {
+    const current = session(` ${musicModel.toUpperCase()} `);
+    const refused = await ProxyProviderResolver.ensure(current);
+    expect(refused?.status).toBe(400);
+    expect(await refused!.text()).toContain("Music models require the music endpoint.");
+    expect(current.provider).toBeNull();
+  });
+
+  it.each(["/v1/%6dusic", "/v1/music%2Fjob", `/v1/models/${musicModel}`])(
+    "blocks alternate reserved paths before ordinary body parsing: %s",
+    async (path) => {
+      const c = context(path);
+      await expect(ProxySession.fromContext(c)).rejects.toThrow("Invalid music endpoint");
+      expect(c.req.raw.bodyUsed).toBe(false);
+    }
+  );
+
+  it("names a provider or model shared by both job APIs as a broken configuration", () => {
+    expect(jobConfigConflict()).toBeNull();
+    vi.stubEnv("MUSIC_PROVIDER_ID", "8");
+    expect(jobConfigConflict()).toContain("MUSIC_PROVIDER_ID");
+    vi.stubEnv("MUSIC_PROVIDER_ID", "10");
+    vi.stubEnv("MUSIC_MODEL_ID", videoModel.toUpperCase());
+    expect(jobConfigConflict()).toContain("MUSIC_MODEL_ID");
   });
 });

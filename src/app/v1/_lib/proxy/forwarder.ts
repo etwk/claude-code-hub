@@ -87,6 +87,7 @@ import {
   OPENCODE_SESSION_HEADER,
   resolveAnthropicAuthHeaders,
 } from "../headers";
+import { isMusicModel, musicProviderId } from "../music/config";
 import {
   evaluateResponsesWsEligibility,
   getResponsesWsSessionId,
@@ -4050,6 +4051,9 @@ export class ProxyForwarder {
     // Provider redirects and final request filters can change the model after selection.
     if (provider.id === videoProviderId() || isVideoModel(session.request.model)) {
       throw new ProxyError("Video models require the videos endpoint.", 400);
+    }
+    if (provider.id === musicProviderId() || isMusicModel(session.request.model)) {
+      throw new ProxyError("Music models require the music endpoint.", 400);
     }
 
     if (

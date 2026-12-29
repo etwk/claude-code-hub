@@ -1,5 +1,5 @@
 import type { ChainableCommander } from "ioredis";
-import { videoModelId, videoProviderId } from "@/app/v1/_lib/video/config";
+import { jobsConfigured } from "@/app/v1/_lib/video/config";
 import { logger } from "@/lib/logger";
 import { buildLeaseKey, fixed5hResetFenceKey } from "@/lib/rate-limit/lease";
 import { getRedisClient } from "@/lib/redis";
@@ -80,7 +80,7 @@ export async function prepareUserStatisticsResetFixed5h(input: {
   if (redis?.status !== "ready") return null;
 
   const keys = [`cch:user-statistics-reset:fixed5h:${input.resetId}`];
-  const video = videoProviderId() && videoModelId();
+  const video = jobsConfigured();
   const addOwner = (scope: "key" | "user", id: number) => {
     const costKey = `${scope}:${id}:cost_5h_fixed`;
     keys.push(costKey, buildLeaseKey(scope, id, "5h", "fixed"));
@@ -290,7 +290,7 @@ const RESET_FIXED_VIDEO_WINDOW_LUA = `
 `;
 
 function videoResetAt(resetAt?: Date) {
-  return resetAt && videoProviderId() && videoModelId() ? resetAt : undefined;
+  return resetAt && jobsConfigured() ? resetAt : undefined;
 }
 
 // A fenced counter and lease must never be deleted separately after the Lua

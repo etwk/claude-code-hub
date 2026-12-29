@@ -44,6 +44,7 @@ const PROVIDER_DETAIL_FIELDS = [
   "input_cost_per_page",
   "input_cost_per_audio_second",
   "input_cost_per_character",
+  "music_cost_per_second",
   "cache_creation_input_token_cost",
   "cache_creation_input_token_cost_above_1hr",
   "cache_read_input_token_cost",

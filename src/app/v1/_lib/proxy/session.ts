@@ -59,6 +59,7 @@ import type { SessionIdentityMetadata } from "@/types/session";
 import type { SpecialSetting, ThinkingConfigValue } from "@/types/special-settings";
 import type { BillingModelSource, CodexPriorityBillingSource } from "@/types/system-config";
 import type { User } from "@/types/user";
+import { isMusicModel, isReservedMusicPath } from "../music/config";
 import { isReservedVideoPath, isVideoModel } from "../video/config";
 import type { AffinityLookupResult } from "./affinity/affinity-store";
 import type { FingerprintChain } from "./affinity/fingerprint";
@@ -427,6 +428,9 @@ export class ProxySession {
     if (isReservedVideoPath(requestUrl.pathname)) {
       throw new ProxyError("Invalid video endpoint.", 400);
     }
+    if (isReservedMusicPath(requestUrl.pathname)) {
+      throw new ProxyError("Invalid music endpoint.", 400);
+    }
     const headers = new Headers(c.req.header());
     const headerLog = formatHeadersForLog(headers);
     const isOcr = isOcrEndpointPath(requestUrl.pathname);
@@ -487,6 +491,9 @@ export class ProxySession {
 
     if (isVideoModel(resolvedModel)) {
       throw new ProxyError("Video models require the videos endpoint.", 400);
+    }
+    if (isMusicModel(resolvedModel)) {
+      throw new ProxyError("Music models require the music endpoint.", 400);
     }
 
     const isLargeRequestBody =

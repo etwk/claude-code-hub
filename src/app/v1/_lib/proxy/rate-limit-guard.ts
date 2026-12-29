@@ -4,7 +4,7 @@ import { resolveKeyUserConcurrentSessionLimits } from "@/lib/rate-limit/concurre
 import { resolveKeyCostResetAt, resolveUser5hCostResetAt } from "@/lib/rate-limit/cost-reset-utils";
 import { getResetInfo, getResetInfoWithMode } from "@/lib/rate-limit/time-utils";
 import { SessionManager } from "@/lib/session-manager";
-import { videoModelId, videoProviderId } from "../video/config";
+import { jobsConfigured } from "../video/config";
 import { sharedVideoLimit } from "../video/costs";
 import { RateLimitError } from "./errors";
 import type { ProxySession } from "./session";
@@ -85,7 +85,7 @@ export class ProxyRateLimitGuard {
 
     // Shared video commitments are authoritative even if Redis missed a settlement.
     // Keep the normal lease, session and RPM policy; never add SQL totals to Redis.
-    if (videoProviderId() && videoModelId()) {
+    if (jobsConfigured()) {
       const hit = await sharedVideoLimit({ user, key });
       if (hit) {
         throw new RateLimitError(

@@ -8,6 +8,7 @@ import { isProviderActiveNow } from "@/lib/utils/provider-schedule";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import { findProviderById } from "@/repository/provider";
 import type { Provider } from "@/types/provider";
+import { musicModelId, musicProviderId } from "../music/config";
 import { ProxyAuthenticator } from "../proxy/auth-guard";
 import { isClientAllowed } from "../proxy/client-detector";
 import { ProxyClientGuard } from "../proxy/client-guard";
@@ -17,7 +18,7 @@ import { ProxyResponses } from "../proxy/responses";
 import { ProxySession } from "../proxy/session";
 import { ProxyVersionGuard } from "../proxy/version-guard";
 import { videoModelId, videoProviderId } from "./config";
-import { type VideoActor, VideoError } from "./types";
+import { JOB_WORDS, type JobKind, type VideoActor, VideoError } from "./types";
 
 // A downstream hub can discover capabilities while submitting at RPM 1. Give discovery
 // its own bounded per-worker user counter; never refresh the minute on subsequent hits.
@@ -85,10 +86,20 @@ export async function canListVideo(c: Context, actor: VideoActor): Promise<boole
   return allowsVideo(session, provider, model);
 }
 
-export async function authorizeVideo(c: Context, create: boolean): Promise<VideoActor | Response> {
-  const model = videoModelId();
-  const id = videoProviderId();
-  if (!model || !id) return ProxyResponses.buildError(503, "Video service is not configured.");
+const configured = {
+  video: { model: videoModelId, provider: videoProviderId },
+  music: { model: musicModelId, provider: musicProviderId },
+} satisfies Record<JobKind, { model: () => string | null; provider: () => number | null }>;
+
+export async function authorizeJob(
+  c: Context,
+  kind: JobKind,
+  create: boolean
+): Promise<VideoActor | Response> {
+  const { service } = JOB_WORDS[kind];
+  const model = configured[kind].model();
+  const id = configured[kind].provider();
+  if (!model || !id) return ProxyResponses.buildError(503, `${service} service is not configured.`);
 
   const session = ProxySession.forAccessCheck(c, model);
   const authError = await ProxyAuthenticator.ensure(session);
@@ -97,9 +108,9 @@ export async function authorizeVideo(c: Context, create: boolean): Promise<Video
   if (!user || !key) return ProxyResponses.buildError(401, "Authentication failed.");
 
   const provider = await openAIProvider(id);
-  if (!provider) return ProxyResponses.buildError(503, "Video provider is unavailable.");
+  if (!provider) return ProxyResponses.buildError(503, `${service} provider is unavailable.`);
   if (!(await allowsVideo(session, provider, model))) {
-    return ProxyResponses.buildError(403, "Video access is not allowed.");
+    return ProxyResponses.buildError(403, `${service} access is not allowed.`);
   }
   const versionError = await ProxyVersionGuard.ensure(session);
   if (versionError) return versionError;
@@ -112,7 +123,7 @@ export async function authorizeVideo(c: Context, create: boolean): Promise<Video
         await resolveSystemTimezone()
       ))
   ) {
-    return ProxyResponses.buildError(503, "Video provider is not accepting submissions.");
+    return ProxyResponses.buildError(503, `${service} provider is not accepting submissions.`);
   }
 
   // Outstanding jobs and dollar reservations are enforced transactionally at submission.
@@ -125,18 +136,20 @@ export async function authorizeVideo(c: Context, create: boolean): Promise<Video
       : (await RateLimitService.checkRpmLimit(user.id, "user", user.rpm)).allowed;
     if (!allowed) return ProxyResponses.buildError(429, "Request rate limit exceeded.");
   }
-  return { user, key, provider, model };
+  return { kind, user, key, provider, model };
 }
 
-export async function checkVideoPrompt(_actor: VideoActor, prompt: string): Promise<void> {
+/** Every text the model reads: a video's prompt, a song's description and its lyrics. */
+export async function checkVideoPrompt({ kind }: VideoActor, prompt: string): Promise<void> {
+  const { service } = JOB_WORDS[kind];
   // The chat guard persists the matched text. Use only its detector and never surface a match.
   if (!sensitiveWordDetector.getStats().lastReloadTime) {
     await sensitiveWordDetector.reload();
     if (!sensitiveWordDetector.getStats().lastReloadTime) {
-      throw new VideoError(503, "Video prompt checks are unavailable.");
+      throw new VideoError(503, `${service} prompt checks are unavailable.`);
     }
   }
   if (sensitiveWordDetector.detect(prompt).matched) {
-    throw new VideoError(400, "Video prompt is not allowed.", "content_policy_violation");
+    throw new VideoError(400, `${service} prompt is not allowed.`, "content_policy_violation");
   }
 }
