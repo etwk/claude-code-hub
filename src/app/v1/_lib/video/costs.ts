@@ -104,7 +104,7 @@ async function quote(
   };
 }
 
-// Keep the existing attribution key inside SQL, including for soft-deleted keys.
+// Settlement keeps the existing attribution key inside SQL, including for soft-deleted keys.
 function ledgerKey(keyId: number, userId: number) {
   return sql<string>`(SELECT ${keys.key} FROM ${keys}
     WHERE ${eq(keys.id, keyId)} AND ${eq(keys.userId, userId)})`;
@@ -279,9 +279,12 @@ async function budgetHit(
       windows.push({ period: "total", start: start ?? null, limit: owner.limitTotalUsd });
     }
     if (!windows.length) continue;
+    // Bind the authenticated key's own string: Postgres plans an unnamed statement for the
+    // value, so it uses the key's index. A key read by subquery is unknown at planning and
+    // averages over every key, which scanned the whole ledger.
     const ledgerOwner =
       scope === "key"
-        ? eq(usageLedger.key, ledgerKey(key.id, user.id))
+        ? eq(usageLedger.key, key.key)
         : eq(scope === "user" ? usageLedger.userId : usageLedger.finalProviderId, owner.id);
     const jobOwner =
       scope === "key"

@@ -51,12 +51,16 @@ function docker(...args: string[]) {
 const owner = {
   kind: "video",
   user: { id: 1 },
-  key: { id: 1, providerGroup: "default" },
+  key: { id: 1, key: "first", providerGroup: "default" },
   provider: { id: 1, providerType: "openai-compatible", costMultiplier: 1 },
   model: "test-video",
 } as VideoActor;
-const otherKey = { ...owner, key: { ...owner.key, id: 2 } };
-const otherUser = { ...owner, user: { ...owner.user, id: 2 }, key: { ...owner.key, id: 3 } };
+const otherKey = { ...owner, key: { ...owner.key, id: 2, key: "second" } };
+const otherUser = {
+  ...owner,
+  user: { ...owner.user, id: 2 },
+  key: { ...owner.key, id: 3, key: "third" },
+};
 const quote: VideoQuote = {
   seconds: 5,
   size: "640x480",
