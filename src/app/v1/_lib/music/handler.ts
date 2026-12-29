@@ -74,6 +74,8 @@ async function readBody(request: Request, signal: AbortSignal): Promise<Record<s
   // A stalled body must not outlive the submission: cancelling ends the pending read.
   const stop = () => void reader.cancel().catch(() => undefined);
   signal.addEventListener("abort", stop, { once: true });
+  // An abort before the listener existed (the caller left during authorization) is not replayed.
+  if (signal.aborted) stop();
   const chunks: Uint8Array[] = [];
   let size = 0;
   try {

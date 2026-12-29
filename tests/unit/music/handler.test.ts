@@ -307,6 +307,32 @@ describe("music submission", () => {
     }
   });
 
+  it("does not wait for a body whose caller left during authorization", async () => {
+    provider(reply(200, song()));
+    const gone = new AbortController();
+    const cancel = vi.fn();
+    const raw = new Request("https://hub.test/v1/music", {
+      method: "POST",
+      headers: { "content-type": "application/json", "content-length": "100" },
+      body: new ReadableStream({ pull: () => new Promise(() => {}), cancel }, { highWaterMark: 0 }),
+      duplex: "half",
+      signal: gone.signal,
+    } as RequestInit);
+    mocks.authorize.mockImplementationOnce(async () => {
+      gone.abort();
+      return actor;
+    });
+    expect((await handleMusic({ req: { raw } } as Context)).status).toBe(408);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(mocks.reserve).not.toHaveBeenCalled();
+    // Its submission slot is released.
+    provider(...Array.from({ length: 4 }, () => reply(200, song())));
+    const later = await Promise.all(
+      Array.from({ length: 4 }, () => call("/v1/music", { json: ASKED }))
+    );
+    expect(later.map((response) => response.status)).toEqual(Array(4).fill(200));
+  });
+
   it("lets a user send no more bodies at once than songs it may hold", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     try {

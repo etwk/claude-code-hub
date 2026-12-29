@@ -9,10 +9,12 @@ import { JOB_WORDS, type JobKind, type VideoActor, VideoError } from "./types";
 // HTTP pieces both job APIs share: replies, job IDs, transport slots, media streams and errors.
 
 // Worker-local bounds on transport resources, independent of job and chat session counts.
-// Polls and downloads of every job kind count against the same slots.
+// Polls and downloads of every job kind count against the same worker, user and key slots;
+// a provider's own limit counts only the operations sent to it.
 export interface Operation {
   userId: number;
   keyId: number;
+  providerId: number;
 }
 export const operations = new Set<Operation>();
 const MAX_OPERATIONS = 8;
@@ -48,16 +50,20 @@ export function acquireOperation({ kind, user, key, provider }: VideoActor, cont
     key.limitConcurrentSessions,
     user.limitConcurrentSessions
   );
-  // One dedicated provider serves all content. Configured limits can only tighten the caps.
+  // Each job kind's dedicated provider serves all its content. Configured limits can only
+  // tighten the caps.
   const providerLimit = normalizeConcurrentSessionLimit(provider.limitConcurrentSessions);
   let byUser = 0;
   let byKey = 0;
+  let byProvider = 0;
   for (const active of operations) {
     if (active.userId === user.id) byUser++;
     if (active.keyId === key.id) byKey++;
+    if (active.providerId === provider.id) byProvider++;
   }
   if (
-    operations.size >= Math.min(MAX_OPERATIONS, providerLimit || MAX_OPERATIONS) ||
+    operations.size >= MAX_OPERATIONS ||
+    byProvider >= Math.min(MAX_OPERATIONS, providerLimit || MAX_OPERATIONS) ||
     byUser >= Math.min(MAX_USER_OPERATIONS, normalizedUserLimit || MAX_USER_OPERATIONS) ||
     byKey >= Math.min(MAX_KEY_OPERATIONS, effectiveKeyLimit || MAX_KEY_OPERATIONS)
   ) {
@@ -74,7 +80,7 @@ export function acquireOperation({ kind, user, key, provider }: VideoActor, cont
       `${kind}_busy`
     );
   }
-  const slot = { userId: user.id, keyId: key.id };
+  const slot = { userId: user.id, keyId: key.id, providerId: provider.id };
   operations.add(slot);
   return slot;
 }
