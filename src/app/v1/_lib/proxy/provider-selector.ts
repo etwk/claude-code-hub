@@ -71,15 +71,24 @@ function getEffectiveProviderGroup(session?: ProxySession): string | null {
  * @returns 是否存在交集（true = 匹配）
  */
 function checkProviderGroupMatch(providerGroupTag: string | null, userGroups: string): boolean {
-  const groups = parseProviderGroups(userGroups);
+  const groups = new Set(parseProviderGroups(userGroups));
+  return groups.has(PROVIDER_GROUP.ALL) || matchesProviderGroups(providerGroupTag, groups);
+}
 
-  if (groups.includes(PROVIDER_GROUP.ALL)) {
-    return true;
+function matchesProviderGroups(
+  providerGroupTag: string | null,
+  groups: ReadonlySet<string>
+): boolean {
+  for (const tag of resolveProviderGroupsWithDefault(providerGroupTag)) {
+    if (groups.has(tag)) return true;
   }
+  return false;
+}
 
-  const providerTags = resolveProviderGroupsWithDefault(providerGroupTag);
-
-  return providerTags.some((tag) => groups.includes(tag));
+function filterProvidersByGroup(providers: Provider[], userGroups: string): Provider[] {
+  const groups = new Set(parseProviderGroups(userGroups));
+  if (groups.has(PROVIDER_GROUP.ALL)) return providers;
+  return providers.filter((p) => matchesProviderGroups(p.groupTag, groups));
 }
 
 async function resolveGroupCostMultiplierForProvider(session: ProxySession): Promise<void> {
@@ -1172,9 +1181,7 @@ export class ProxyProviderResolver {
     })();
 
     if (effectiveGroupPick) {
-      const groupFiltered = allProviders.filter((p) =>
-        checkProviderGroupMatch(p.groupTag, effectiveGroupPick)
-      );
+      const groupFiltered = filterProvidersByGroup(allProviders, effectiveGroupPick);
 
       if (groupFiltered.length > 0) {
         visibleProviders = groupFiltered;
@@ -1261,84 +1268,46 @@ export class ProxyProviderResolver {
     // Resolve system timezone once for active time checks
     const systemTimezone = await resolveSystemTimezone();
 
-    // Step 2: 基础过滤 + 格式/模型匹配（使用 visibleProviders）
-    const enabledProviders = visibleProviders.filter((provider) => {
-      // 2a. 基础过滤
-      if (!provider.isEnabled || excludeIds.includes(provider.id)) {
-        return false;
+    // Step 2: 基础过滤 + 格式/模型匹配，按原顺序记录过滤原因
+    const excludedProviderIds = excludeIds.length > 0 ? new Set(excludeIds) : null;
+    const enabledProviders: Provider[] = [];
+    for (const p of visibleProviders) {
+      let reason:
+        | "disabled"
+        | "excluded"
+        | "schedule_inactive"
+        | "format_type_mismatch"
+        | "model_not_allowed";
+      let details: string;
+
+      if (!p.isEnabled) {
+        reason = "disabled";
+        details = "供应商已禁用";
+      } else if (excludedProviderIds?.has(p.id)) {
+        reason = "excluded";
+        details = "已在前序尝试中失败";
+      } else if (!isProviderActiveNow(p.activeTimeStart, p.activeTimeEnd, systemTimezone)) {
+        reason = "schedule_inactive";
+        details = `outside active window ${p.activeTimeStart}-${p.activeTimeEnd}`;
+      } else if (
+        session?.originalFormat &&
+        !checkFormatProviderTypeCompatibility(session.originalFormat, p.providerType)
+      ) {
+        reason = "format_type_mismatch";
+        details = `原始格式 ${session.originalFormat} 与供应商类型 ${p.providerType} 不兼容`;
+      } else if (requestedModel && !providerSupportsModel(p, requestedModel)) {
+        reason = "model_not_allowed";
+        details = `不支持模型 ${requestedModel}`;
+      } else {
+        // 资源类端点可能不携带 model，此时只需满足其他条件。
+        enabledProviders.push(p);
+        continue;
       }
 
-      // 2a-2. 调度时间窗口过滤
-      if (!isProviderActiveNow(provider.activeTimeStart, provider.activeTimeEnd, systemTimezone)) {
-        return false;
-      }
-
-      // 2b. 格式类型匹配（新增）
-      // 根据 session.originalFormat 限制候选供应商类型，避免格式错配
-      if (session?.originalFormat) {
-        const isFormatCompatible = checkFormatProviderTypeCompatibility(
-          session.originalFormat,
-          provider.providerType
-        );
-        if (!isFormatCompatible) {
-          return false; // 过滤掉格式不兼容的供应商
-        }
-      }
-
-      // 2c. 模型匹配
-      if (!requestedModel) {
-        // 资源类端点通常不携带 model，此时仅按格式兼容性筛选 provider，
-        // 不应再因为缺失模型而把请求错误收窄到 claude。
-        return true;
-      }
-
-      return providerSupportsModel(provider, requestedModel);
-    });
+      context.filteredProviders?.push({ id: p.id, name: p.name, reason, details });
+    }
 
     context.enabledProviders = enabledProviders.length;
-
-    // 记录被过滤的供应商（遍历 visibleProviders）
-    for (const p of visibleProviders) {
-      if (!enabledProviders.includes(p)) {
-        let reason:
-          | "circuit_open"
-          | "rate_limited"
-          | "excluded"
-          | "format_type_mismatch"
-          | "type_mismatch"
-          | "model_not_allowed"
-          | "schedule_inactive"
-          | "disabled" = "disabled";
-        let details = "";
-
-        if (!p.isEnabled) {
-          reason = "disabled";
-          details = "供应商已禁用";
-        } else if (excludeIds.includes(p.id)) {
-          reason = "excluded";
-          details = "已在前序尝试中失败";
-        } else if (!isProviderActiveNow(p.activeTimeStart, p.activeTimeEnd, systemTimezone)) {
-          reason = "schedule_inactive";
-          details = `outside active window ${p.activeTimeStart}-${p.activeTimeEnd}`;
-        } else if (
-          session?.originalFormat &&
-          !checkFormatProviderTypeCompatibility(session.originalFormat, p.providerType)
-        ) {
-          reason = "format_type_mismatch";
-          details = `原始格式 ${session.originalFormat} 与供应商类型 ${p.providerType} 不兼容`;
-        } else if (requestedModel && !providerSupportsModel(p, requestedModel)) {
-          reason = "model_not_allowed";
-          details = `不支持模型 ${requestedModel}`;
-        }
-
-        context.filteredProviders?.push({
-          id: p.id,
-          name: p.name,
-          reason,
-          details,
-        });
-      }
-    }
 
     if (enabledProviders.length === 0) {
       logger.warn("ProviderSelector: No providers support the requested model", {
@@ -1360,9 +1329,14 @@ export class ProxyProviderResolver {
     context.afterHealthCheck = healthyProviders.length;
 
     // 记录过滤掉的供应商（熔断或限流）
-    const filteredOut = candidateProviders.filter(
-      (p) => !healthyProviders.find((hp) => hp.id === p.id)
-    );
+    const filteredOut: Provider[] = [];
+    if (healthyProviders.length < candidateProviders.length) {
+      const healthyProviderIds = new Set<number>();
+      for (const p of healthyProviders) healthyProviderIds.add(p.id);
+      for (const p of candidateProviders) {
+        if (!healthyProviderIds.has(p.id)) filteredOut.push(p);
+      }
+    }
 
     for (const p of filteredOut) {
       if (
@@ -1649,9 +1623,7 @@ export class ProxyProviderResolver {
 
     let visibleProviders = allProviders;
     if (effectiveGroupPick) {
-      visibleProviders = allProviders.filter((p) =>
-        checkProviderGroupMatch(p.groupTag, effectiveGroupPick)
-      );
+      visibleProviders = filterProvidersByGroup(allProviders, effectiveGroupPick);
     }
 
     // 按 providerType 精确过滤 + 调度时间窗口

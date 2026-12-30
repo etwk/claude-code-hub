@@ -44,12 +44,14 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
     } as unknown as Provider;
   }
 
-  async function setupResolverMocks() {
+  async function setupResolverMocks(
+    filterByLimits: (providers: Provider[]) => Promise<Provider[]> = async (providers) => providers
+  ) {
     const { ProxyProviderResolver } = await import("@/app/v1/_lib/proxy/provider-selector");
 
-    vi.spyOn(ProxyProviderResolver as any, "filterByLimits").mockImplementation(
-      async (...args: unknown[]) => args[0] as Provider[]
-    );
+    // Stub the private health check so these tests focus on candidate eligibility and diagnostics.
+    const resolver = ProxyProviderResolver as unknown as { filterByLimits: typeof filterByLimits };
+    vi.spyOn(resolver, "filterByLimits").mockImplementation(filterByLimits);
     vi.spyOn(ProxyProviderResolver as any, "selectTopPriority").mockImplementation(
       (...args: unknown[]) => args[0] as Provider[]
     );
@@ -263,6 +265,54 @@ describe("ProxyProviderResolver.pickRandomProvider - format/providerType compati
       (fp: any) => fp.reason === "format_type_mismatch"
     );
     expect(mismatches.length).toBe(2);
+  });
+
+  test("fallback preserves candidate order and reports failures in filter order", async () => {
+    const filterByLimits = vi.fn(async (providers: Provider[]) =>
+      providers.filter((p) => p.id !== 12 && p.id !== 7)
+    );
+    const ProxyProviderResolver = await setupResolverMocks(filterByLimits);
+    const preferred = createProvider(9, "openai-compatible", { groupTag: "team-a,team-b" });
+    const fallback = createProvider(5, "openai-compatible");
+    const session = createSessionStub(
+      "openai",
+      [
+        createProvider(12, "openai-compatible"),
+        preferred,
+        createProvider(8, "openai-compatible", { isEnabled: false }),
+        createProvider(7, "openai-compatible"),
+        createProvider(6, "claude"),
+        fallback,
+        createProvider(4, "openai-compatible"),
+        createProvider(3, "openai-compatible", { groupTag: "team-c" }),
+      ],
+      "gpt-4o"
+    );
+    session.authState = { key: { providerGroup: " team-b，default, team-b " } };
+    circuitBreakerMocks.isCircuitOpen.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    circuitBreakerMocks.getCircuitState.mockReturnValueOnce("open");
+
+    // biome-ignore lint/complexity/useLiteralKeys: Bracket access keeps the private method typed for diagnostic assertions.
+    const { provider, context } = await ProxyProviderResolver["pickRandomProvider"](
+      session,
+      [8, 4, 8]
+    );
+    expect(provider).toBe(preferred);
+    expect(filterByLimits.mock.calls[0][0].map((p) => p.id)).toEqual([12, 9, 7, 5]);
+    expect(context).toMatchObject({
+      totalProviders: 7,
+      beforeHealthCheck: 4,
+      afterHealthCheck: 2,
+      excludedProviderIds: [8, 4, 8],
+      candidatesAtPriority: [{ id: preferred.id }, { id: fallback.id }],
+      filteredProviders: [
+        { id: 8, reason: "disabled", details: "供应商已禁用" },
+        { id: 6, reason: "format_type_mismatch" },
+        { id: 4, reason: "excluded", details: "已在前序尝试中失败" },
+        { id: 12, reason: "rate_limited", details: "rate_limited" },
+        { id: 7, reason: "circuit_open", details: "circuit_open" },
+      ],
+    });
   });
 
   test("multiple incompatible providers are all recorded in filteredProviders", async () => {

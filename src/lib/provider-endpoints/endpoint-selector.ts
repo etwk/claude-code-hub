@@ -46,6 +46,8 @@ export async function getPreferredProviderEndpoints(input: {
   const excludeIds = input.excludeEndpointIds ?? [];
   const excludeSet = excludeIds.length > 0 ? new Set(excludeIds) : null;
 
+  // Don't join an earlier read: it may have taken its snapshot before an endpoint was
+  // disabled or deleted, even if the query is still pending when this lookup starts.
   const endpoints = await findEnabledProviderEndpointsByVendorAndType(
     input.vendorId,
     input.providerType

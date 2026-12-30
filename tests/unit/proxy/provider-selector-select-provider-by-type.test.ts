@@ -71,7 +71,7 @@ describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离",
       name: "in-group",
       isEnabled: true,
       providerType: "openai-compatible",
-      groupTag: "groupA",
+      groupTag: "groupB, groupA",
       weight: 1,
       priority: 0,
       costMultiplier: 1,
@@ -88,17 +88,20 @@ describe("ProxyProviderResolver.selectProviderByType - /v1/models 分组隔离",
       costMultiplier: 1,
     } as unknown as Provider;
 
-    findAllProvidersMock.mockResolvedValue([outGroup, inGroup]);
+    const untagged = { ...inGroup, id: 3, groupTag: null };
+    findAllProvidersMock.mockResolvedValue([outGroup, untagged, inGroup]);
 
-    const { provider } = await ProxyProviderResolver.selectProviderByType(
+    const { provider, context } = await ProxyProviderResolver.selectProviderByType(
       {
-        user: { id: 1, providerGroup: "groupA" },
-        key: { providerGroup: null },
+        user: { id: 1, providerGroup: "groupB" },
+        key: { providerGroup: "groupA， default,groupA" },
       },
       "openai-compatible"
     );
 
-    expect(provider?.id).toBe(inGroup.id);
+    expect(provider).toBe(untagged);
+    expect(context.totalProviders).toBe(2);
+    expect(context.candidatesAtPriority.map((candidate) => candidate.id)).toEqual([3, 1]);
   });
 });
 
