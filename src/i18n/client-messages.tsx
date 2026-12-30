@@ -1,19 +1,18 @@
 "use client";
 
-import {
-  type AbstractIntlMessages,
-  NextIntlClientProvider,
-  useLocale,
-  useMessages,
-} from "next-intl";
+import { NextIntlClientProvider, useLocale, useMessages } from "next-intl";
 import { type ReactNode, useMemo } from "react";
+
+// Editable catalogs include lists consumed via next-intl's raw() API.
+type ClientMessage = string | ClientMessageCatalog | readonly ClientMessage[];
+export type ClientMessageCatalog = { readonly [key: string]: ClientMessage };
 
 export function ClientMessages({
   children,
   messages,
 }: {
   children: ReactNode;
-  messages: AbstractIntlMessages;
+  messages: ClientMessageCatalog;
 }) {
   const locale = useLocale();
   const shared = useMessages();

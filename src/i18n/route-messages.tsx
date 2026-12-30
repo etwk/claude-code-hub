@@ -1,8 +1,7 @@
-import type { AbstractIntlMessages } from "next-intl";
 import { getMessages } from "next-intl/server";
 import type { ReactNode } from "react";
 import type englishMessages from "../../messages/en";
-import { ClientMessages } from "./client-messages";
+import { type ClientMessageCatalog, ClientMessages } from "./client-messages";
 
 type Catalog = typeof englishMessages;
 type RouteCatalog = Omit<Catalog, "common" | "errors">;
@@ -15,7 +14,7 @@ export async function RouteMessages({
 }: {
   children: ReactNode;
   locale: string;
-  select?: (catalog: RouteCatalog) => AbstractIntlMessages;
+  select?: (catalog: RouteCatalog) => ClientMessageCatalog;
 }) {
   const catalog = (await getMessages({ locale })) as Catalog;
   if (select) {
