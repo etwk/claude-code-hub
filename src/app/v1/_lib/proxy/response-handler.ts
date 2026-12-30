@@ -1547,8 +1547,7 @@ function hasBillableInputCostPerRequest(priceData: { input_cost_per_request?: un
   );
 }
 
-function hasPositiveBillableTokens(usage: UsageMetrics | null): boolean {
-  if (!usage) return false;
+function hasPositiveBillableTokens(usage: UsageMetrics): boolean {
   const tokens =
     (usage.input_tokens ?? 0) +
     (usage.output_tokens ?? 0) +
@@ -1796,11 +1795,11 @@ export async function resolveBillableUsageMetricsForCost(
       return null;
     }
 
-    if (!hasPositiveBillableTokens(usageMetrics)) {
+    if (!usageMetrics || !hasPositiveBillableTokens(usageMetrics)) {
       return null;
     }
     // The failed-request opt-in covers reported tokens, not measured units.
-    if (usageMetrics?.ocr_pages || usageMetrics?.audio_seconds || usageMetrics?.input_characters) {
+    if (usageMetrics.ocr_pages || usageMetrics.audio_seconds || usageMetrics.input_characters) {
       usageMetrics = { ...usageMetrics };
       delete usageMetrics.ocr_pages;
       delete usageMetrics.audio_seconds;
