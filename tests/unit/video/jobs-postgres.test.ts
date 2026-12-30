@@ -84,7 +84,7 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
   let container: string;
   let sql: postgres.Sql;
   let jobs: typeof Jobs;
-  let adminQuotaQueryCount = 0;
+  let capturedQueries: string[] | undefined;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "video-pg-"));
@@ -139,11 +139,7 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       onnotice: () => {},
     });
     const db = drizzle(sql, {
-      logger: {
-        logQuery: (query) => {
-          if (query.includes("CROSS JOIN LATERAL")) adminQuotaQueryCount += 1;
-        },
-      },
+      logger: { logQuery: (query) => capturedQueries?.push(query) },
     });
     await migrate(db, { migrationsFolder: "drizzle" });
     await sql`
@@ -400,15 +396,18 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2025-02-01T12:10:00Z"));
     try {
-      const before = adminQuotaQueryCount;
+      capturedQueries = [];
       const snapshots = await getUserQuotaSnapshots(quotaUsers);
-      expect(adminQuotaQueryCount - before).toBe(4);
+      expect(capturedQueries.filter((query) => query.includes("CROSS JOIN LATERAL"))).toHaveLength(
+        4
+      );
       expect(snapshots.size).toBe(1999);
       for (const { id, costResetAt } of quotaUsers.slice(0, -1)) {
         expect(snapshots.get(id)?.dailyCost.current).toBe(costResetAt ? 0 : 2);
       }
       expect(snapshots.has(2100)).toBe(false);
     } finally {
+      capturedQueries = undefined;
       vi.useRealTimers();
       await sql`DELETE FROM users WHERE id BETWEEN 101 AND 2100`;
     }
