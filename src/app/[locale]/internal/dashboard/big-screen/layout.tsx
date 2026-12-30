@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { getTranslations } from "next-intl/server";
+import { RouteMessages } from "@/i18n/route-messages";
 
 type BigScreenParams = { locale: string };
 
@@ -16,7 +17,17 @@ export async function generateMetadata({
   };
 }
 
-export default function BigScreenLayout({ children }: { children: React.ReactNode }) {
-  // 全屏布局，移除所有导航栏、侧边栏等元素
-  return <>{children}</>;
+export default async function BigScreenLayout({
+  children,
+  params,
+}: {
+  children: React.ReactNode;
+  params: Promise<BigScreenParams>;
+}) {
+  const { locale } = await params;
+  return (
+    <RouteMessages locale={locale} select={({ bigScreen }) => ({ bigScreen })}>
+      {children}
+    </RouteMessages>
+  );
 }

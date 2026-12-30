@@ -85,8 +85,9 @@ export default async function RootLayout({
   // 将路由段 locale 固定到 next-intl 请求上下文，避免后续导航回落到默认语言。
   setRequestLocale(locale);
 
-  // Load translation messages
-  const messages = await getMessages({ locale });
+  // Only global client consumers (e.g. theme controls and error toasts) belong
+  // here. Route layouts opt in to the rest of their client namespaces.
+  const { common, errors } = await getMessages({ locale });
   const timeZone = isPublicStatusRequest
     ? await resolveLayoutTimeZone()
     : await resolveDefaultLayoutTimeZone();
@@ -96,7 +97,12 @@ export default async function RootLayout({
   return (
     <html lang={locale} suppressHydrationWarning>
       <body className="antialiased">
-        <NextIntlClientProvider locale={locale} messages={messages} timeZone={timeZone} now={now}>
+        <NextIntlClientProvider
+          locale={locale}
+          messages={{ common, errors }}
+          timeZone={timeZone}
+          now={now}
+        >
           <AppProviders>
             <div className="flex min-h-[var(--cch-viewport-height,100vh)] flex-col bg-background text-foreground">
               <div className="flex-1">{children}</div>

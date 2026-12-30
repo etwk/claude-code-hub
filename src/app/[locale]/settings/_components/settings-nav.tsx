@@ -60,8 +60,9 @@ export function SettingsNav({ items }: SettingsNavProps) {
   const internalItems = items.filter((item) => !item.external);
   const externalItems = items.filter((item) => item.external);
 
-  const getIsActive = (href: string) => {
-    return pathname === href || pathname.startsWith(`${href}/`);
+  const getCurrent = (href: string) => {
+    if (pathname === href) return "page";
+    return pathname.startsWith(`${href}/`) ? "location" : undefined;
   };
 
   const getIcon = (iconName?: SettingsNavIconName): LucideIcon => {
@@ -76,7 +77,8 @@ export function SettingsNav({ items }: SettingsNavProps) {
         <div className="p-3 space-y-1">
           {internalItems.map((item) => {
             const Icon = getIcon(item.iconName);
-            const isActive = getIsActive(item.href);
+            const current = getCurrent(item.href);
+            const isActive = current !== undefined;
 
             return (
               <motion.div
@@ -87,6 +89,7 @@ export function SettingsNav({ items }: SettingsNavProps) {
               >
                 <Link
                   href={item.href}
+                  aria-current={current}
                   className={cn(
                     "relative w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-colors duration-200",
                     "hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
@@ -172,11 +175,12 @@ export function SettingsNav({ items }: SettingsNavProps) {
       </nav>
 
       {/* Tablet: Horizontal Tabs */}
-      <nav className="hidden md:flex lg:hidden sticky top-0 z-10 border-b border-border/50 bg-card/80 backdrop-blur-md rounded-xl mb-4">
+      <nav className="hidden md:flex lg:hidden border-b border-border/50 bg-card/80 backdrop-blur-md rounded-xl mb-4">
         <div className="flex items-center gap-1 px-2 overflow-x-auto scrollbar-hide">
           {internalItems.map((item) => {
             const Icon = getIcon(item.iconName);
-            const isActive = getIsActive(item.href);
+            const current = getCurrent(item.href);
+            const isActive = current !== undefined;
 
             return (
               <motion.div
@@ -187,9 +191,10 @@ export function SettingsNav({ items }: SettingsNavProps) {
               >
                 <Link
                   href={item.href}
+                  aria-current={current}
                   className={cn(
                     "relative flex items-center gap-2 px-3 py-3 text-sm font-medium transition-colors duration-200 whitespace-nowrap",
-                    "hover:text-foreground focus-visible:outline-none",
+                    "hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                     isActive ? "text-primary" : "text-muted-foreground"
                   )}
                 >
@@ -225,7 +230,8 @@ export function SettingsNav({ items }: SettingsNavProps) {
         <div className="flex items-center justify-around w-full px-2 py-1">
           {internalItems.slice(0, 5).map((item) => {
             const Icon = getIcon(item.iconName);
-            const isActive = getIsActive(item.href);
+            const current = getCurrent(item.href);
+            const isActive = current !== undefined;
 
             return (
               <motion.div
@@ -235,9 +241,10 @@ export function SettingsNav({ items }: SettingsNavProps) {
               >
                 <Link
                   href={item.href}
+                  aria-current={current}
                   className={cn(
                     "relative flex flex-col items-center gap-0.5 px-3 py-2 rounded-lg transition-colors duration-200",
-                    "hover:bg-accent/50 focus-visible:outline-none",
+                    "hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                     isActive ? "text-primary" : "text-muted-foreground"
                   )}
                 >
@@ -268,7 +275,7 @@ export function SettingsNav({ items }: SettingsNavProps) {
             className="h-full bg-primary"
             initial={{ width: "10%" }}
             animate={{
-              width: `${((internalItems.findIndex((item) => getIsActive(item.href)) + 1) / internalItems.length) * 100}%`,
+              width: `${((internalItems.findIndex((item) => getCurrent(item.href)) + 1) / internalItems.length) * 100}%`,
             }}
             transition={{ type: "spring", stiffness: 300, damping: 30 }}
           />
