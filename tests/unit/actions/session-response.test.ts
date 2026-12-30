@@ -1,14 +1,14 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const getSessionMock = vi.fn();
-const aggregateMultipleSessionStatsMock = vi.fn();
+const resolveMultipleSessionMetadataMock = vi.fn();
 const findSessionRequestLocatorMock = vi.fn();
 const getSessionResponseMock = vi.fn();
 const isSessionRequestOwnedByKeyMock = vi.fn();
 
 vi.mock("@/lib/auth", () => ({ getSession: getSessionMock }));
 vi.mock("@/repository/message", () => ({
-  aggregateMultipleSessionStats: aggregateMultipleSessionStatsMock,
+  resolveMultipleSessionMetadata: resolveMultipleSessionMetadataMock,
   findSessionRequestLocator: findSessionRequestLocatorMock,
 }));
 vi.mock("@/lib/session-manager", () => ({
@@ -25,7 +25,7 @@ describe("getSessionResponse request locator", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "pfx:scope:fingerprint", userId: 1 },
     ]);
     isSessionRequestOwnedByKeyMock.mockResolvedValue(true);

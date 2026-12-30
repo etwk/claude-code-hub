@@ -14,7 +14,7 @@ describe("getSessionOriginChain", () => {
       },
     ];
 
-    const aggregateMultipleSessionStatsMock = vi
+    const resolveMultipleSessionMetadataMock = vi
       .fn()
       .mockResolvedValue([{ sessionId: "test-session", userId: 1 }]);
     const findSessionRequestLocatorMock = vi.fn().mockResolvedValue({
@@ -27,7 +27,7 @@ describe("getSessionOriginChain", () => {
     const findSessionOriginChainMock = vi.fn().mockResolvedValue(firstRequestChain);
 
     vi.doMock("@/repository/message", () => ({
-      aggregateMultipleSessionStats: aggregateMultipleSessionStatsMock,
+      resolveMultipleSessionMetadata: resolveMultipleSessionMetadataMock,
       findSessionOriginChain: findSessionOriginChainMock,
       findSessionRequestLocator: findSessionRequestLocatorMock,
     }));

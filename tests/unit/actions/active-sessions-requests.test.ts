@@ -1,15 +1,13 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const getSessionMock = vi.fn();
-const aggregateSessionStatsMock = vi.fn();
-const aggregateMultipleSessionStatsMock = vi.fn();
+const resolveMultipleSessionMetadataMock = vi.fn();
 const findRequestsBySessionIdMock = vi.fn();
 const findRequestsBySessionIdentityMock = vi.fn();
 
 vi.mock("@/lib/auth", () => ({ getSession: getSessionMock }));
 vi.mock("@/repository/message", () => ({
-  aggregateSessionStats: aggregateSessionStatsMock,
-  aggregateMultipleSessionStats: aggregateMultipleSessionStatsMock,
+  resolveMultipleSessionMetadata: resolveMultipleSessionMetadataMock,
   findRequestsBySessionId: findRequestsBySessionIdMock,
   findRequestsBySessionIdentity: findRequestsBySessionIdentityMock,
 }));
@@ -36,11 +34,7 @@ describe("getSessionRequests public identity contract", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
-    aggregateSessionStatsMock.mockResolvedValue({
-      sessionId: "public-session-identity",
-      userId: 1,
-    });
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       {
         sessionId: "public-session-identity",
         userId: 1,
@@ -83,7 +77,7 @@ describe("getSessionRequests public identity contract", () => {
 
   test("resolves a physical alias inside the authenticated user scope", async () => {
     getSessionMock.mockResolvedValue({ user: { id: 7, role: "user" } });
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       {
         sessionId: "pfx:scope:fingerprint",
         userId: 7,
@@ -93,7 +87,7 @@ describe("getSessionRequests public identity contract", () => {
 
     await expect(getSessionRequests("client-session-id")).resolves.toMatchObject({ ok: true });
 
-    expect(aggregateMultipleSessionStatsMock).toHaveBeenCalledWith(["client-session-id"], 7);
+    expect(resolveMultipleSessionMetadataMock).toHaveBeenCalledWith(["client-session-id"], 7);
     expect(findRequestsBySessionIdentityMock).toHaveBeenCalledWith("pfx:scope:fingerprint", {
       limit: 20,
       offset: 0,

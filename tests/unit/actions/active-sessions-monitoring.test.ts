@@ -157,4 +157,32 @@ describe("getAllSessions monitoring status", () => {
     );
     expect(aggregateMultipleSessionStatsMock).not.toHaveBeenCalled();
   });
+
+  test("batches only observed identities and hides other users on both cold and cached reads", async () => {
+    const other = { ...SESSION_STATS, sessionId: "sid:other", userId: 2 };
+    getSessionMock.mockResolvedValue({ user: { id: 1, role: "user" } });
+    getObservedActiveSessionsMock.mockResolvedValue([SESSION_STATS.sessionId, other.sessionId]);
+    aggregateMultipleSessionStatsMock.mockResolvedValue([SESSION_STATS, other]);
+    const { getActiveSessions } = await import("@/actions/active-sessions");
+
+    const expected = {
+      ok: true,
+      data: [
+        expect.objectContaining({
+          sessionId: SESSION_STATS.sessionId,
+          requestCount: 2,
+          totalTokens: 15,
+        }),
+      ],
+    };
+    await expect(getActiveSessions()).resolves.toEqual(expected);
+    expect(aggregateMultipleSessionStatsMock).toHaveBeenCalledExactlyOnceWith([
+      SESSION_STATS.sessionId,
+      other.sessionId,
+    ]);
+    expect(getAllSessionIdsMock).not.toHaveBeenCalled();
+    getActiveSessionsCacheMock.mockReturnValue([SESSION_STATS, other]);
+    await expect(getActiveSessions()).resolves.toEqual(expected);
+    expect(aggregateMultipleSessionStatsMock).toHaveBeenCalledTimes(1);
+  });
 });

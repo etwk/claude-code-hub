@@ -23,6 +23,7 @@ const isSessionRequestOwnedByKeyMock = vi.fn();
 
 const aggregateSessionStatsMock = vi.fn();
 const aggregateMultipleSessionStatsMock = vi.fn();
+const resolveMultipleSessionMetadataMock = vi.fn();
 const resolveSessionIdentityMock = vi.fn();
 const isSessionSourceForIdentityMock = vi.fn();
 const findSessionRequestLocatorMock = vi.fn();
@@ -75,6 +76,7 @@ vi.mock("@/lib/session-manager", () => ({
 vi.mock("@/repository/message", () => ({
   aggregateSessionStats: aggregateSessionStatsMock,
   aggregateMultipleSessionStats: aggregateMultipleSessionStatsMock,
+  resolveMultipleSessionMetadata: resolveMultipleSessionMetadataMock,
   resolveSessionIdentity: resolveSessionIdentityMock,
   isSessionSourceForIdentity: isSessionSourceForIdentityMock,
   findSessionRequestLocator: findSessionRequestLocatorMock,
@@ -114,6 +116,10 @@ describe("getSessionDetails - additive detail snapshots contract", () => {
     aggregateMultipleSessionStatsMock.mockImplementation(async (sessionIds: string[]) => {
       const stats = await aggregateSessionStatsMock(sessionIds[0]);
       return stats ? [{ ...stats, sessionId: stats.sessionId ?? sessionIds[0] }] : [];
+    });
+    resolveMultipleSessionMetadataMock.mockImplementation(async (sessionIds: string[]) => {
+      const stats = await aggregateSessionStatsMock(sessionIds[0]);
+      return stats ? [{ sessionId: stats.sessionId ?? sessionIds[0], userId: stats.userId }] : [];
     });
     resolveSessionIdentityMock.mockResolvedValue(null);
     isSessionSourceForIdentityMock.mockResolvedValue(true);
@@ -603,6 +609,7 @@ describe("getSessionDetails - additive detail snapshots contract", () => {
     );
     expect(getSessionMessagesMock).toHaveBeenCalledWith("physical-a", 1);
     expect(hasAnySessionMessagesMock).not.toHaveBeenCalled();
+    expect(aggregateMultipleSessionStatsMock).not.toHaveBeenCalled();
   });
 
   test("keeps database-backed details when the Redis owner marker is missing", async () => {

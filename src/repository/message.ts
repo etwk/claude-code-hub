@@ -56,10 +56,6 @@ function ledgerSessionLookupForOwner(identityOrPhysicalId: string, ownerUserId?:
   );
 }
 
-function ledgerCanonicalSessionLookup(identity: string, ownerUserId: number) {
-  return and(ledgerCanonicalSessionCondition(identity), eq(usageLedger.userId, ownerUserId));
-}
-
 function messageSessionLookup(identityOrPhysicalId: string, ownerUserId?: number) {
   const canonicalCondition = isReservedSessionIdentity(identityOrPhysicalId)
     ? eq(messageRequest.sessionIdentity, identityOrPhysicalId)
@@ -1747,362 +1743,201 @@ export async function findSessionRequestLocator(
   };
 }
 
-/**
- * 批量聚合多个 session 的统计数据（性能优化版本）
- *
- * 使用单次 SQL 查询获取所有 session 的聚合数据，避免 N+1 查询问题
- *
- * @param sessionIds - Session ID 列表
- * @returns 聚合统计数据数组
- */
+export type CanonicalSessionMetadata = {
+  sessionId: string;
+  requestedSessionIds: string[];
+  sessionIdentityKind: "session_id" | "prefix_affinity";
+  sessionFingerprint: string | null;
+  userName: string;
+  userId: number;
+  keyName: string;
+  keyId: number;
+  userAgent: string | null;
+  apiType: string | null;
+};
+
+export type CanonicalSessionStats = CanonicalSessionMetadata & {
+  requestCount: number;
+  totalCostUsd: string;
+  totalInputTokens: number;
+  totalOutputTokens: number;
+  totalCacheCreationTokens: number;
+  totalCacheReadTokens: number;
+  totalDurationMs: number;
+  firstRequestAt: Date | null;
+  lastRequestAt: Date | null;
+  providers: Array<{ id: number; name: string }>;
+  models: string[];
+  cacheTtlApplied: string | null;
+};
+
+// Resolve aliases before reading the ledger. The first requested alias that resolves to a
+// canonical ID supplies its metadata and owner, while all aliases remain available to callers.
+function canonicalSessionMetadataCte(sessionIds: string[], ownerUserId?: number) {
+  const sessionIdParams = sql.join(
+    [...new Set(sessionIds)].map((id) => sql`${id}`),
+    sql`, `
+  );
+  const ownerCondition = ownerUserId !== undefined ? sql`AND user_id = ${ownerUserId}` : sql``;
+  return sql`
+    WITH resolved AS (
+      SELECT
+        ordinality,
+        sid AS requested_session_id,
+        COALESCE(mr.session_identity, mr.session_id) AS session_id,
+        u.name AS user_name,
+        u.id AS user_id,
+        k.name AS key_name,
+        k.id AS key_id,
+        CASE
+          WHEN mr.session_identity_kind = 'prefix_affinity' THEN 'prefix_affinity'
+          ELSE 'session_id'
+        END AS session_identity_kind,
+        mr.affinity_fingerprint AS session_fingerprint,
+        mr.user_agent,
+        mr.api_type
+      FROM unnest(ARRAY[${sessionIdParams}]::varchar[]) WITH ORDINALITY AS requested(sid, ordinality)
+      CROSS JOIN LATERAL (
+        SELECT *
+        FROM (
+          SELECT
+            id, session_id, session_identity, user_id, key, session_identity_kind,
+            affinity_fingerprint, user_agent, api_type, created_at,
+            CASE WHEN session_identity = sid THEN 0 ELSE 1 END AS identity_priority
+          FROM message_request
+          WHERE COALESCE(session_identity, session_id) = sid
+            AND deleted_at IS NULL
+            ${ownerCondition}
+
+          UNION ALL
+
+          SELECT
+            id, session_id, session_identity, user_id, key, session_identity_kind,
+            affinity_fingerprint, user_agent, api_type, created_at,
+            1 AS identity_priority
+          FROM message_request
+          WHERE sid NOT LIKE 'pfx:%'
+            AND sid NOT LIKE 'sid:%'
+            AND session_identity IS NOT NULL
+            AND session_identity <> sid
+            AND session_id = sid
+            AND deleted_at IS NULL
+            ${ownerCondition}
+        ) candidates
+        ORDER BY identity_priority, created_at DESC NULLS LAST, id DESC
+        LIMIT 1
+      ) mr
+      INNER JOIN users u ON mr.user_id = u.id
+      INNER JOIN keys k ON mr.key = k.key
+      WHERE COALESCE(mr.session_identity, mr.session_id) <> ''
+    ), canonical AS (
+      SELECT DISTINCT ON (session_id)
+        resolved.*,
+        array_agg(requested_session_id) OVER (
+          PARTITION BY session_id ORDER BY ordinality
+          ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+        ) AS requested_session_ids
+      FROM resolved
+      ORDER BY session_id, ordinality
+    )
+  `;
+}
+
+const canonicalSessionMetadataSelection = sql`
+  canonical.session_id AS "sessionId",
+  canonical.requested_session_ids AS "requestedSessionIds",
+  canonical.session_identity_kind AS "sessionIdentityKind",
+  canonical.session_fingerprint AS "sessionFingerprint",
+  canonical.user_name AS "userName",
+  canonical.user_id AS "userId",
+  canonical.key_name AS "keyName",
+  canonical.key_id AS "keyId",
+  canonical.user_agent AS "userAgent",
+  canonical.api_type AS "apiType"
+`;
+
+/** Resolve Session IDs for readers that need ownership and physical-alias resolution, not usage. */
+export async function resolveMultipleSessionMetadata(
+  sessionIds: string[],
+  ownerUserId?: number
+): Promise<CanonicalSessionMetadata[]> {
+  if (sessionIds.length === 0) return [];
+
+  const rows = await db.execute<CanonicalSessionMetadata>(sql`
+    ${canonicalSessionMetadataCte(sessionIds, ownerUserId)}
+    SELECT ${canonicalSessionMetadataSelection}
+    FROM canonical
+    ORDER BY canonical.ordinality
+  `);
+  return Array.from(rows);
+}
+
+/** Aggregate complete billing history once per resolved identity, in the same SQL snapshot. */
 export async function aggregateMultipleSessionStats(
   sessionIds: string[],
   ownerUserId?: number
-): Promise<
-  Array<{
-    sessionId: string;
-    requestedSessionIds?: string[];
-    sessionIdentityKind: "session_id" | "prefix_affinity";
-    sessionFingerprint: string | null;
-    requestCount: number;
-    totalCostUsd: string;
-    totalInputTokens: number;
-    totalOutputTokens: number;
-    totalCacheCreationTokens: number;
-    totalCacheReadTokens: number;
-    totalDurationMs: number;
-    firstRequestAt: Date | null;
-    lastRequestAt: Date | null;
-    providers: Array<{ id: number; name: string }>;
-    models: string[];
-    userName: string;
-    userId: number;
-    keyName: string;
-    keyId: number;
-    userAgent: string | null;
-    apiType: string | null;
-    cacheTtlApplied: string | null;
-  }>
-> {
-  if (sessionIds.length === 0) {
-    return [];
-  }
+): Promise<CanonicalSessionStats[]> {
+  if (sessionIds.length === 0) return [];
 
-  // 1. Resolve physical Session IDs to their canonical public identity before ledger aggregation.
-  const sessionIdParams = sql.join(
-    sessionIds.map((id) => sql`${id}`),
-    sql.raw(", ")
-  );
-  const ownerCondition = ownerUserId !== undefined ? sql`AND user_id = ${ownerUserId}` : sql``;
-  const userInfoRows = await db.execute(sql`
-    SELECT
-      sid AS requested_session_id,
-      COALESCE(mr.session_identity, mr.session_id) AS session_id,
-      u.name AS user_name,
-      u.id AS user_id,
-      k.name AS key_name,
-      k.id AS key_id,
-      CASE
-        WHEN mr.session_identity_kind = 'prefix_affinity' THEN 'prefix_affinity'
-        ELSE 'session_id'
-      END AS session_identity_kind,
-      mr.affinity_fingerprint AS session_fingerprint,
-      mr.user_agent,
-      mr.api_type
-    FROM unnest(ARRAY[${sessionIdParams}]::varchar[]) WITH ORDINALITY AS requested(sid, ordinality)
+  const rows = await db.execute<
+    Omit<CanonicalSessionStats, "firstRequestAt" | "lastRequestAt"> & {
+      firstRequestAt: string | Date | null;
+      lastRequestAt: string | Date | null;
+    }
+  >(sql`
+    ${canonicalSessionMetadataCte(sessionIds, ownerUserId)}
+    SELECT ${canonicalSessionMetadataSelection},
+      totals."requestCount", totals."totalCostUsd", totals."totalInputTokens",
+      totals."totalOutputTokens", totals."totalCacheCreationTokens", totals."totalCacheReadTokens",
+      totals."totalDurationMs", totals."firstRequestAt", totals."lastRequestAt",
+      COALESCE(totals.models, ARRAY[]::varchar[]) AS models,
+      totals."cacheTtlApplied",
+      COALESCE((
+        SELECT jsonb_agg(jsonb_build_object(
+          'id', provider_id,
+          'name', COALESCE(NULLIF(${providers.name}, ''), 'Provider #' || provider_id)
+        ) ORDER BY provider_id)
+        FROM unnest(totals.provider_ids) AS ids(provider_id)
+        LEFT JOIN ${providers} ON ${providers.id} = provider_id
+      ), '[]'::jsonb) AS providers
+    FROM canonical
     CROSS JOIN LATERAL (
       SELECT
-        id,
-        session_id,
-        session_identity,
-        user_id,
-        key,
-        session_identity_kind,
-        affinity_fingerprint,
-        user_agent,
-        api_type
-      FROM (
-        SELECT
-          id,
-          session_id,
-          session_identity,
-          user_id,
-          key,
-          session_identity_kind,
-          affinity_fingerprint,
-          user_agent,
-          api_type,
-          created_at,
-          CASE WHEN session_identity = sid THEN 0 ELSE 1 END AS identity_priority
-        FROM message_request
-        WHERE COALESCE(session_identity, session_id) = sid
-          AND deleted_at IS NULL
-          ${ownerCondition}
-
-        UNION ALL
-
-        SELECT
-          id,
-          session_id,
-          session_identity,
-          user_id,
-          key,
-          session_identity_kind,
-          affinity_fingerprint,
-          user_agent,
-          api_type,
-          created_at,
-          1 AS identity_priority
-        FROM message_request
-        WHERE sid NOT LIKE 'pfx:%'
-          AND sid NOT LIKE 'sid:%'
-          AND session_identity IS NOT NULL
-          AND session_identity <> sid
-          AND session_id = sid
-          AND deleted_at IS NULL
-          ${ownerCondition}
-      ) candidates
-      ORDER BY
-        identity_priority,
-        created_at DESC NULLS LAST,
-        id DESC
-      LIMIT 1
-    ) mr
-    INNER JOIN users u ON mr.user_id = u.id
-    INNER JOIN keys k ON mr.key = k.key
-    ORDER BY ordinality
+        count(*)::double precision AS "requestCount",
+        COALESCE(sum(${usageLedger.costUsd}), 0)::text AS "totalCostUsd",
+        COALESCE(sum(${usageLedger.inputTokens})::double precision, 0) AS "totalInputTokens",
+        COALESCE(sum(${usageLedger.outputTokens})::double precision, 0) AS "totalOutputTokens",
+        COALESCE(sum(${usageLedger.cacheCreationInputTokens})::double precision, 0) AS "totalCacheCreationTokens",
+        COALESCE(sum(${usageLedger.cacheReadInputTokens})::double precision, 0) AS "totalCacheReadTokens",
+        COALESCE(sum(${usageLedger.durationMs})::double precision, 0) AS "totalDurationMs",
+        min(${usageLedger.createdAt}) AS "firstRequestAt",
+        max(${usageLedger.createdAt}) AS "lastRequestAt",
+        array_agg(DISTINCT ${usageLedger.finalProviderId})
+          FILTER (WHERE ${usageLedger.finalProviderId} IS NOT NULL) AS provider_ids,
+        array_agg(DISTINCT ${usageLedger.model} ORDER BY ${usageLedger.model})
+          FILTER (WHERE ${usageLedger.model} IS NOT NULL) AS models,
+        CASE
+          WHEN min(NULLIF(${usageLedger.cacheTtlApplied}, '')) <> max(NULLIF(${usageLedger.cacheTtlApplied}, ''))
+            THEN 'mixed'
+          ELSE min(NULLIF(${usageLedger.cacheTtlApplied}, ''))
+        END AS "cacheTtlApplied"
+      FROM ${usageLedger}
+      WHERE ${ledgerSessionIdentity} = canonical.session_id
+        AND ${usageLedger.userId} = canonical.user_id
+        AND (
+          (canonical.session_id NOT LIKE 'pfx:%' AND canonical.session_id NOT LIKE 'sid:%')
+          OR ${usageLedger.sessionIdentity} = canonical.session_id
+        )
+        AND ${LEDGER_BILLING_CONDITION}
+    ) totals
+    ORDER BY canonical.ordinality
   `);
 
-  const canonicalByRequested = new Map<string, string>();
-  const userInfoMap = new Map<
-    string,
-    {
-      sessionId: string;
-      requestedSessionIds: string[];
-      sessionIdentityKind: "session_id" | "prefix_affinity";
-      sessionFingerprint: string | null;
-      userName: string;
-      userId: number;
-      keyName: string;
-      keyId: number;
-      userAgent: string | null;
-      apiType: string | null;
-    }
-  >();
-  for (const row of Array.from(userInfoRows) as Array<{
-    requested_session_id: string;
-    session_id: string;
-    user_name: string;
-    user_id: number;
-    key_name: string;
-    key_id: number;
-    session_identity_kind: "session_id" | "prefix_affinity";
-    session_fingerprint: string | null;
-    user_agent: string | null;
-    api_type: string | null;
-  }>) {
-    canonicalByRequested.set(row.requested_session_id, row.session_id);
-    const existing = userInfoMap.get(row.session_id);
-    if (!existing) {
-      userInfoMap.set(row.session_id, {
-        sessionId: row.session_id,
-        requestedSessionIds: [row.requested_session_id],
-        userName: row.user_name,
-        userId: row.user_id,
-        keyName: row.key_name,
-        keyId: row.key_id,
-        sessionIdentityKind: row.session_identity_kind,
-        sessionFingerprint: row.session_fingerprint,
-        userAgent: row.user_agent,
-        apiType: row.api_type,
-      });
-    } else if (!existing.requestedSessionIds.includes(row.requested_session_id)) {
-      existing.requestedSessionIds.push(row.requested_session_id);
-    }
-  }
-
-  const canonicalSessionIds: string[] = [];
-  const seenCanonicalIds = new Set<string>();
-  for (const requestedSessionId of sessionIds) {
-    const canonicalSessionId = canonicalByRequested.get(requestedSessionId);
-    if (!canonicalSessionId || seenCanonicalIds.has(canonicalSessionId)) continue;
-    seenCanonicalIds.add(canonicalSessionId);
-    canonicalSessionIds.push(canonicalSessionId);
-  }
-
-  if (canonicalSessionIds.length === 0) {
-    return [];
-  }
-
-  const canonicalOwnerCondition = or(
-    ...canonicalSessionIds.map((canonicalSessionId) => {
-      const owner = userInfoMap.get(canonicalSessionId)?.userId;
-      return owner === undefined
-        ? undefined
-        : ledgerCanonicalSessionLookup(canonicalSessionId, owner);
-    })
-  );
-
-  // 2. 批量聚合统计（从 usageLedger，单次查询）
-  const statsResults = await db
-    .select({
-      sessionId: ledgerSessionIdentity,
-      requestCount: sql<number>`count(*)::double precision`,
-      totalCostUsd: sql<string>`COALESCE(sum(${usageLedger.costUsd}), 0)`,
-      totalInputTokens: sql<number>`COALESCE(sum(${usageLedger.inputTokens})::double precision, 0::double precision)`,
-      totalOutputTokens: sql<number>`COALESCE(sum(${usageLedger.outputTokens})::double precision, 0::double precision)`,
-      totalCacheCreationTokens: sql<number>`COALESCE(sum(${usageLedger.cacheCreationInputTokens})::double precision, 0::double precision)`,
-      totalCacheReadTokens: sql<number>`COALESCE(sum(${usageLedger.cacheReadInputTokens})::double precision, 0::double precision)`,
-      totalDurationMs: sql<number>`COALESCE(sum(${usageLedger.durationMs})::double precision, 0::double precision)`,
-      firstRequestAt: sql<Date>`min(${usageLedger.createdAt})`,
-      lastRequestAt: sql<Date>`max(${usageLedger.createdAt})`,
-    })
-    .from(usageLedger)
-    .where(and(canonicalOwnerCondition, LEDGER_BILLING_CONDITION))
-    .groupBy(ledgerSessionIdentity);
-
-  // 创建 sessionId → stats 的 Map
-  const statsMap = new Map(statsResults.map((s) => [s.sessionId, s]));
-
-  // 3. 批量查询供应商列表（按 session 分组）
-  const providerResults = await db
-    .selectDistinct({
-      sessionId: ledgerSessionIdentity,
-      providerId: usageLedger.finalProviderId,
-      providerName: providers.name,
-    })
-    .from(usageLedger)
-    .leftJoin(providers, eq(usageLedger.finalProviderId, providers.id))
-    .where(
-      and(
-        canonicalOwnerCondition,
-        LEDGER_BILLING_CONDITION,
-        sql`${usageLedger.finalProviderId} IS NOT NULL`
-      )
-    );
-
-  // 创建 sessionId → providers 的 Map
-  const providersMap = new Map<string, Array<{ id: number; name: string }>>();
-  for (const p of providerResults) {
-    // 跳过 null sessionId（虽然 WHERE 条件已过滤，但需要满足 TypeScript 类型检查）
-    if (!p.sessionId) continue;
-
-    if (!providersMap.has(p.sessionId)) {
-      providersMap.set(p.sessionId, []);
-    }
-    providersMap.get(p.sessionId)?.push({
-      id: p.providerId!,
-      name: p.providerName || `Provider #${p.providerId}`,
-    });
-  }
-
-  // 4. 批量查询模型列表（按 session 分组）
-  const modelResults = await db
-    .selectDistinct({
-      sessionId: ledgerSessionIdentity,
-      model: usageLedger.model,
-    })
-    .from(usageLedger)
-    .where(
-      and(canonicalOwnerCondition, LEDGER_BILLING_CONDITION, sql`${usageLedger.model} IS NOT NULL`)
-    );
-
-  // 创建 sessionId → models 的 Map
-  const modelsMap = new Map<string, string[]>();
-  for (const m of modelResults) {
-    // 跳过 null sessionId（虽然 WHERE 条件已过滤，但需要满足 TypeScript 类型检查）
-    if (!m.sessionId) continue;
-
-    if (!modelsMap.has(m.sessionId)) {
-      modelsMap.set(m.sessionId, []);
-    }
-    modelsMap.get(m.sessionId)?.push(m.model!);
-  }
-
-  // 5. 批量查询 Cache TTL 列表（按 session 分组）
-  const cacheTtlResults = await db
-    .selectDistinct({
-      sessionId: ledgerSessionIdentity,
-      cacheTtl: usageLedger.cacheTtlApplied,
-    })
-    .from(usageLedger)
-    .where(
-      and(
-        canonicalOwnerCondition,
-        LEDGER_BILLING_CONDITION,
-        sql`${usageLedger.cacheTtlApplied} IS NOT NULL`
-      )
-    );
-
-  // 创建 sessionId → cacheTtls 的 Map
-  const cacheTtlMap = new Map<string, string[]>();
-  for (const c of cacheTtlResults) {
-    if (!c.sessionId) continue;
-
-    if (!cacheTtlMap.has(c.sessionId)) {
-      cacheTtlMap.set(c.sessionId, []);
-    }
-    if (c.cacheTtl) {
-      cacheTtlMap.get(c.sessionId)?.push(c.cacheTtl);
-    }
-  }
-
-  // 6. 组装最终结果
-  const results: Awaited<ReturnType<typeof aggregateMultipleSessionStats>> = [];
-
-  for (const sessionId of canonicalSessionIds) {
-    const stats = statsMap.get(sessionId);
-    const userInfo = userInfoMap.get(sessionId);
-
-    // 跳过没有数据的 session
-    if (!userInfo) {
-      continue;
-    }
-
-    const billingStats = stats ?? {
-      requestCount: 0,
-      totalCostUsd: "0",
-      totalInputTokens: 0,
-      totalOutputTokens: 0,
-      totalCacheCreationTokens: 0,
-      totalCacheReadTokens: 0,
-      totalDurationMs: 0,
-      firstRequestAt: null,
-      lastRequestAt: null,
-    };
-
-    results.push({
-      sessionId,
-      requestedSessionIds: userInfo.requestedSessionIds,
-      sessionIdentityKind: userInfo.sessionIdentityKind,
-      sessionFingerprint: userInfo.sessionFingerprint,
-      requestCount: billingStats.requestCount,
-      totalCostUsd: billingStats.totalCostUsd,
-      totalInputTokens: billingStats.totalInputTokens,
-      totalOutputTokens: billingStats.totalOutputTokens,
-      totalCacheCreationTokens: billingStats.totalCacheCreationTokens,
-      totalCacheReadTokens: billingStats.totalCacheReadTokens,
-      totalDurationMs: billingStats.totalDurationMs,
-      firstRequestAt: billingStats.firstRequestAt,
-      lastRequestAt: billingStats.lastRequestAt,
-      providers: providersMap.get(sessionId) || [],
-      models: modelsMap.get(sessionId) || [],
-      userName: userInfo.userName,
-      userId: userInfo.userId,
-      keyName: userInfo.keyName,
-      keyId: userInfo.keyId,
-      userAgent: userInfo.userAgent,
-      apiType: userInfo.apiType,
-      cacheTtlApplied: (() => {
-        const ttls = cacheTtlMap.get(sessionId) || [];
-        if (ttls.length === 0) return null;
-        if (ttls.length === 1) return ttls[0];
-        return "mixed";
-      })(),
-    });
-  }
-
-  return results;
+  return rows.map((row) => ({
+    ...row,
+    firstRequestAt: row.firstRequestAt === null ? null : new Date(row.firstRequestAt),
+    lastRequestAt: row.lastRequestAt === null ? null : new Date(row.lastRequestAt),
+  }));
 }
 
 /**

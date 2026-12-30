@@ -3,7 +3,7 @@
 import { getSession } from "@/lib/auth";
 import { logger } from "@/lib/logger";
 import { resolveSessionRequestLocator } from "@/lib/session-request-locator";
-import { aggregateMultipleSessionStats, findSessionOriginChain } from "@/repository/message";
+import { findSessionOriginChain, resolveMultipleSessionMetadata } from "@/repository/message";
 import type { ProviderChainItem } from "@/types/message";
 import type { ActionResult } from "./types";
 
@@ -18,7 +18,7 @@ export async function getSessionOriginChain(
       return { ok: false, error: "未登录" };
     }
 
-    const [sessionStats] = await aggregateMultipleSessionStats(
+    const [sessionStats] = await resolveMultipleSessionMetadata(
       [sessionId],
       session.user.role === "admin" ? undefined : session.user.id
     );

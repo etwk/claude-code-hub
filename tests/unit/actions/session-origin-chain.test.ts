@@ -4,7 +4,7 @@ import type { ProviderChainItem } from "@/types/message";
 const getSessionMock = vi.fn();
 const findSessionOriginChainMock = vi.fn();
 const findSessionRequestLocatorMock = vi.fn();
-const aggregateMultipleSessionStatsMock = vi.fn();
+const resolveMultipleSessionMetadataMock = vi.fn();
 const findKeyListMock = vi.fn();
 
 const dbSelectMock = vi.fn();
@@ -19,7 +19,7 @@ vi.mock("@/lib/auth", () => ({
 vi.mock("@/repository/message", () => ({
   findSessionOriginChain: findSessionOriginChainMock,
   findSessionRequestLocator: findSessionRequestLocatorMock,
-  aggregateMultipleSessionStats: aggregateMultipleSessionStatsMock,
+  resolveMultipleSessionMetadata: resolveMultipleSessionMetadataMock,
 }));
 
 vi.mock("@/repository/key", () => ({
@@ -42,7 +42,7 @@ describe("getSessionOriginChain", () => {
     dbLimitMock.mockResolvedValue([{ id: 1 }]);
 
     findKeyListMock.mockResolvedValue([{ key: "user-key-1" }]);
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "pfx:scope:fingerprint", userId: 2 },
     ]);
     findSessionRequestLocatorMock.mockReset();
@@ -99,7 +99,7 @@ describe("getSessionOriginChain", () => {
     const result = await getSessionOriginChain("pfx:scope:fingerprint", 2, "physical-selected");
 
     expect(result).toEqual({ ok: true, data: chain });
-    expect(aggregateMultipleSessionStatsMock).toHaveBeenCalledWith(["pfx:scope:fingerprint"], 2);
+    expect(resolveMultipleSessionMetadataMock).toHaveBeenCalledWith(["pfx:scope:fingerprint"], 2);
     expect(findSessionOriginChainMock).toHaveBeenCalledWith(101, 1, 2);
   });
 
@@ -117,7 +117,7 @@ describe("getSessionOriginChain", () => {
 
   test("non-admin without access: returns unauthorized error", async () => {
     getSessionMock.mockResolvedValue({ user: { id: 3, role: "user" } });
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "sess-other-user", userId: 4 },
     ]);
 
@@ -140,7 +140,7 @@ describe("getSessionOriginChain", () => {
 
   test("not found: returns ok with null data", async () => {
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "sess-not-found", userId: 1 },
     ]);
     findSessionOriginChainMock.mockResolvedValue(null);
