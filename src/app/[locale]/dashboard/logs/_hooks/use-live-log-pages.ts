@@ -7,7 +7,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { UsageLogRow, UsageLogsBatchResult } from "@/repository/usage-logs";
 
 type Cursor = NonNullable<UsageLogsBatchResult["nextCursor"]>;
@@ -233,6 +233,17 @@ export function useLiveLogPages({
     refetchOnWindowFocus: false,
     refetchInterval: (query) => (query.state.fetchStatus === "idle" ? refetchInterval : false),
   });
+
+  // Returning from history restarts the interval, but its first tick is still a full
+  // interval away. Refresh once on resume, sharing any head request already in flight.
+  const polling = refetchInterval !== false;
+  const wasPolling = useRef(polling);
+  const { refetch: refetchHead } = head;
+  useEffect(() => {
+    if (polling && !wasPolling.current) void refetchHead({ cancelRefetch: false });
+    wasPolling.current = polling;
+  }, [polling, refetchHead]);
+
   const {
     refetch: refetchNext,
     isFetching,

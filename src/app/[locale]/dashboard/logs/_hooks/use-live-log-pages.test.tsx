@@ -213,6 +213,50 @@ describe("useLiveLogPages with a real QueryClient", () => {
     expect(table.read().hasNextPage).toBe(false);
   });
 
+  it("refreshes the head immediately after browsing history and resumes the normal interval", async () => {
+    const first = batch([10, 9, 8]);
+    const history = batch([7, 6, 5]);
+    const fetchPage = vi
+      .fn<LiveLogOptions["fetchPage"]>()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(history)
+      .mockResolvedValueOnce(batch([11, 10, 9]))
+      .mockResolvedValueOnce(batch([12, 11, 10]));
+    const options = { queryKey, fetchPage, refetchInterval: interval };
+    const table = await mount(options);
+    await table.render({ ...options, refetchInterval: false });
+    await loadNext(table);
+    await tick(3 * interval);
+    expect(fetchPage.mock.calls).toEqual([[undefined], [first.nextCursor]]);
+
+    await table.render(options);
+    expect(ids(table.read().data)).toEqual([11, 10, 9, 8, 7, 6, 5]);
+    expect(table.read().data?.pages.at(-1)?.nextCursor).toEqual(history.nextCursor);
+    await table.render(options);
+    await tick(interval / 2);
+    expect(fetchPage.mock.calls).toEqual([[undefined], [first.nextCursor], [undefined]]);
+    await tick(interval / 2);
+    expect(ids(table.read().data)).toEqual([12, 11, 10, 9, 8, 7, 6, 5]);
+  });
+
+  it("shares a pending resume refresh across rapid history transitions", async () => {
+    const live = Promise.withResolvers<UsageLogsBatchResult>();
+    const fetchPage = vi
+      .fn<LiveLogOptions["fetchPage"]>()
+      .mockResolvedValueOnce(batch([10, 9, 8]))
+      .mockReturnValueOnce(live.promise);
+    const options = { queryKey, fetchPage, refetchInterval: interval };
+    const table = await mount(options);
+    for (let i = 0; i < 2; i++) {
+      await table.render({ ...options, refetchInterval: false });
+      await table.render(options);
+    }
+    expect(fetchPage.mock.calls).toEqual([[undefined], [undefined]]);
+    live.resolve(batch([11, 10, 9]));
+    await tick();
+    expect(ids(table.read().data)).toEqual([11, 10, 9, 8]);
+  });
+
   it("resets on total turnover and paginates from the new exclusive cursor", async () => {
     const fresh = batch([20, 19, 18]);
     const fetchPage = vi
