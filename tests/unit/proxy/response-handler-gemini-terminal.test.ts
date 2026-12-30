@@ -143,6 +143,27 @@ describe("ProxyResponseHandler.dispatch Gemini terminal behavior", () => {
     mocks.durable.mockResolvedValue(true);
   });
 
+  it("clones only the stats branch for non-stream Gemini passthrough", async () => {
+    const session = await createSession({});
+    const body =
+      '{"response":{"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2},"modelVersion":"gemini-test"},"service_tier":"priority"}';
+    const response = new Response(body, { headers: { "content-type": "application/json" } });
+    const clone = vi.spyOn(response, "clone");
+    const priority = vi.spyOn(session, "getCodexPriorityBillingSource");
+    const returned = await ProxyResponseHandler.dispatch(session, response);
+    expect(returned).toBe(response);
+    expect(await returned.text()).toBe(body);
+    await settleTasks();
+
+    expect(clone).toHaveBeenCalledOnce();
+    expect(priority).not.toHaveBeenCalled();
+    expect(mocks.durable).toHaveBeenCalledWith(
+      MESSAGE.id,
+      expect.objectContaining({ statusCode: 200, inputTokens: 7, outputTokens: 2 }),
+      expect.objectContaining({ onCommitted: expect.any(Function) })
+    );
+  });
+
   it("drains the Gemini source after the returned body is cancelled", async () => {
     const cancelSource = vi.fn();
     let sourceController: ReadableStreamDefaultController<Uint8Array> | null = null;

@@ -1,4 +1,5 @@
 import { parseSSEData } from "@/lib/utils/sse";
+import type { ParsedSSEEvent } from "@/types/message";
 
 /**
  * 上游“假 200”错误检测（仅用于内部统计/熔断/故障转移判定）。
@@ -508,7 +509,11 @@ export function detectUpstreamErrorFromSseEvent(
  */
 export function detectUpstreamErrorFromSseOrJsonText(
   text: string,
-  options: DetectionOptions = {}
+  options: DetectionOptions = {},
+  parsedBody?: {
+    readonly sseEvents: readonly ParsedSSEEvent[];
+    readJson(text: string): unknown;
+  }
 ): UpstreamErrorDetectionResult {
   const merged: Required<Pick<DetectionOptions, "maxJsonCharsForMessageCheck" | "messageKeyword">> =
     {
@@ -547,7 +552,7 @@ export function detectUpstreamErrorFromSseOrJsonText(
   // 不处理数组（[...]）以避免误判（数组场景的语义差异较大，后续若确认需要再扩展）。
   if (trimmed.startsWith("{")) {
     try {
-      const parsed = JSON.parse(trimmed) as unknown;
+      const parsed: unknown = parsedBody ? parsedBody.readJson(trimmed) : JSON.parse(trimmed);
       if (isPlainRecord(parsed)) {
         return detectFromJsonObject(parsed, trimmed.length, merged);
       }
@@ -572,7 +577,7 @@ export function detectUpstreamErrorFromSseOrJsonText(
   }
 
   // parseSSEData 会把每个事件的 data 尝试解析成对象；我们只对 object data 做结构化判定。
-  const events = parseSSEData(text);
+  const events = parsedBody?.sseEvents ?? parseSSEData(text);
   for (const evt of events) {
     if (!isPlainRecord(evt.data)) continue;
     const res = detectUpstreamErrorFromSseEvent(

@@ -78,7 +78,13 @@ vi.mock(import("@/lib/utils/performance-formatter"), async (importOriginal) => {
 
 import { finalizeHedgeLoserBilling } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { parseSSEData } from "@/lib/utils/sse";
 import type { Provider } from "@/types/provider";
+
+vi.mock(import("@/lib/utils/sse"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, parseSSEData: vi.fn(actual.parseSSEData) };
+});
 
 function createCodexProvider(overrides: Partial<Provider> = {}): Provider {
   return {
@@ -195,6 +201,7 @@ async function createLoserSession(
 describe("finalizeHedgeLoserBilling Codex priority snapshot", () => {
   beforeEach(() => {
     mocks.addMessageRequestHedgeLoserCost.mockClear();
+    vi.mocked(parseSSEData).mockClear();
     mocks.detectUpstreamErrorFromSseOrJsonText.mockReturnValue({ isError: false });
     mocks.isNonBillingEndpoint.mockReturnValue(false);
     mocks.trackCost.mockClear();
@@ -202,6 +209,42 @@ describe("finalizeHedgeLoserBilling Codex priority snapshot", () => {
     mocks.decrementLeaseBudget.mockClear();
     mocks.settleLeaseBudgets.mockClear();
   });
+
+  it.each([
+    { providerType: "codex", expectedCost: "400" },
+    { providerType: "openai-compatible", expectedCost: "200" },
+  ] as const)(
+    "shares SSE billing evidence for a $providerType loser",
+    async ({ providerType, expectedCost }) => {
+      const provider = createCodexProvider({ providerType });
+      // The shared session already points to the winning Codex attempt.
+      const loserSession = await createLoserSession(createCodexProvider({ id: 99 }));
+      vi.mocked(loserSession.getCodexPriorityBillingSource).mockResolvedValue("actual");
+      const allContent = [
+        'data: {"service_tier":"default"}\n\n',
+        'data: {"type":"response.completed","response":{"service_tier":"priority","usage":{"input_tokens":100,"output_tokens":10}}}\n\n',
+      ].join("");
+      const billed = await finalizeHedgeLoserBilling({
+        messageRequestId: 123,
+        messageRequestCreatedAtMs: new Date("2026-06-08T00:00:00.000Z").getTime(),
+        loserSession,
+        provider,
+        attemptNumber: 1,
+        upstreamStatusCode: 200,
+        allContent,
+        drainComplete: false,
+      });
+
+      expect(billed).toBe(expectedCost);
+      expect(mocks.addMessageRequestHedgeLoserCost).toHaveBeenCalledOnce();
+      expect(loserSession.getCodexPriorityBillingSource).toHaveBeenCalledTimes(
+        providerType === "codex" ? 1 : 0
+      );
+      expect(
+        vi.mocked(parseSSEData).mock.calls.filter(([text]) => text === allContent)
+      ).toHaveLength(1);
+    }
+  );
 
   it("uses the initial loser's captured requested service tier after winner session sync", async () => {
     const provider = createCodexProvider();

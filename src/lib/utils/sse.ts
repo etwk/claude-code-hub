@@ -31,10 +31,12 @@ export function parseSSEData(sseText: string): ParsedSSEEvent[] {
     dataLines = [];
   };
 
-  const lines = sseText.split("\n");
-
-  for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
+  // Do not retain an array of every wire line alongside the parsed events.
+  for (let start = 0; start < sseText.length; ) {
+    const newline = sseText.indexOf("\n", start);
+    const end = newline === -1 ? sseText.length : newline;
+    const line = sseText.slice(start, end).trimEnd();
+    start = end + 1;
 
     if (!line) {
       flushEvent();

@@ -9,6 +9,8 @@ import {
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
 import { setDeferredStreamingFinalization } from "@/app/v1/_lib/proxy/stream-finalization";
 import * as envConfig from "@/lib/config/env.schema";
+import { SessionManager } from "@/lib/session-manager";
+import { parseSSEData } from "@/lib/utils/sse";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
 import type { User } from "@/types/user";
@@ -35,6 +37,10 @@ const mocks = vi.hoisted(() => ({
   replayTerminalState: false,
 }));
 
+vi.mock(import("@/lib/utils/sse"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, parseSSEData: vi.fn(actual.parseSSEData) };
+});
 vi.mock("@/app/v1/_lib/proxy/response-fixer", () => ({
   ResponseFixer: { process: async (_session: ProxySession, response: Response) => response },
 }));
@@ -343,6 +349,106 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
   });
 
   afterEach(() => vi.restoreAllMocks());
+
+  it("shares split Codex SSE evidence across usage, tier, cache binding, and Replay", async () => {
+    const { session } = await createSession({ pathname: "/v1/responses" });
+    const provider = { ...createProvider(), providerType: "codex" as const };
+    session.setProvider(provider);
+    session.originalFormat = "response";
+    session.sessionId = "shared-stream-evidence";
+    session.request.message.service_tier = "default";
+    vi.spyOn(session, "getCodexPriorityBillingSource").mockResolvedValue("actual");
+    const updateBinding = vi
+      .spyOn(SessionManager, "updateSessionWithCodexCacheKey")
+      .mockResolvedValue(undefined);
+    setPricedModel(session, "gpt-evidence");
+    mocks.findPrice.mockResolvedValue({
+      modelName: "gpt-evidence",
+      source: "manual",
+      priceData: {
+        input_cost_per_token: 1,
+        output_cost_per_token: 10,
+        input_cost_per_token_priority: 2,
+        output_cost_per_token_priority: 20,
+      },
+    });
+    setReplayOwner(session, "shared-evidence");
+    const chunks = [
+      ': keep-alive\r\n\r\nevent: response.created\r\ndata: {"type":"response.created","error":null,',
+      '\r\ndata: "prompt_cache_key":"root","response":{"prompt_cache_key":"first","service_tier":"default"}}\r\n\r\n',
+      'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n',
+      'event: response.completed\ndata: {"type":"response.completed","service_tier":"default","response":{',
+      '"status":"completed","prompt_cache_key":"last","service_tier":" priority ","usage":{"input_tokens":10,"output_tokens":2}}}\n\n',
+    ];
+    const wire = chunks.join("");
+    const encoder = new TextEncoder();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+        controller.close();
+      },
+    });
+    const returned = await ProxyResponseHandler.dispatch(session, sseResponse(source));
+    expect(await returned.text()).toBe(wire);
+    await settleTasks();
+
+    expect(mocks.durable).toHaveBeenCalledWith(
+      MESSAGE.id,
+      expect.objectContaining({
+        statusCode: 200,
+        inputTokens: 10,
+        outputTokens: 2,
+        specialSettings: expect.arrayContaining([
+          expect.objectContaining({
+            type: "codex_service_tier_result",
+            requestedServiceTier: "default",
+            actualServiceTier: "priority",
+            effectivePriority: true,
+          }),
+        ]),
+      }),
+      expect.objectContaining({ onCommitted: expect.any(Function) })
+    );
+    expect(mocks.cost).toHaveBeenCalledWith(
+      MESSAGE.id,
+      expect.anything(),
+      expect.objectContaining({ total: "60" })
+    );
+    expect(updateBinding).toHaveBeenCalledExactlyOnceWith(
+      session.sessionId,
+      "first",
+      provider.id,
+      KEY.id
+    );
+    expect(mocks.replayComplete).toHaveBeenCalledWith(MESSAGE.id);
+    expect(vi.mocked(parseSSEData).mock.calls.filter(([text]) => text === wire)).toHaveLength(1);
+  });
+
+  it("merges Claude start usage with terminal delta without interpreting its tier", async () => {
+    const { session } = await createSession({});
+    const loadCodexBillingSource = vi.spyOn(session, "getCodexPriorityBillingSource");
+    const wire = [
+      'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":11,"output_tokens":1,"cache_creation_input_tokens":4}},"service_tier":"priority"}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":9}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join("");
+    const returned = await ProxyResponseHandler.dispatch(session, sseResponse(wire));
+    expect(await returned.text()).toBe(wire);
+    await settleTasks();
+
+    expect(mocks.durable).toHaveBeenCalledWith(
+      MESSAGE.id,
+      expect.objectContaining({
+        statusCode: 200,
+        inputTokens: 11,
+        outputTokens: 9,
+        cacheCreationInputTokens: 4,
+      }),
+      expect.objectContaining({ onCommitted: expect.any(Function) })
+    );
+    expect(loadCodexBillingSource).not.toHaveBeenCalled();
+    expect(vi.mocked(parseSSEData).mock.calls.filter(([text]) => text === wire)).toHaveLength(1);
+  });
 
   it("persists a naturally completed stream and releases its transport", async () => {
     const { releaseAgent, session } = await createSession({});
@@ -1381,7 +1487,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
     session.setProvider({ ...createProvider(), providerType: "gemini" });
     session.originalFormat = "gemini";
     const body = [
-      '{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}',
+      '{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":1}}}',
       "{not-json}",
       '{"response":{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}}',
       "",
@@ -1445,6 +1551,7 @@ describe("ProxyResponseHandler.dispatch stream terminal behavior", () => {
       expect.objectContaining({ inputTokens: 10, outputTokens: 2, statusCode: 200 }),
       expect.objectContaining({ onCommitted: expect.any(Function) })
     );
+    expect(vi.mocked(parseSSEData).mock.calls.filter(([text]) => text === body)).toHaveLength(1);
     expect(mocks.replayAbort).toHaveBeenLastCalledWith("protocol_malformed");
     expect(mocks.replayComplete).not.toHaveBeenCalled();
   });
