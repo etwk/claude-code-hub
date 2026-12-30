@@ -1911,6 +1911,34 @@ describe("loopback file transfers", () => {
     }
   });
 
+  it.each([false, true])("preserves HTTP 404 for file errors (opaque: %s)", async (opaque) => {
+    const upstream = await startUpstream(
+      opaque ? "application/octet-stream" : "application/json",
+      {},
+      404
+    );
+    try {
+      const session = await createFileSession(
+        createProvider(1, upstream.baseUrl, 0),
+        new Request(downloadUrl)
+      );
+      const result = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+        statusCode: 404,
+        message: opaque ? "Provider returned HTTP 404" : "File was not found",
+        upstreamError: opaque
+          ? { body: "" }
+          : { parsed: { error: { message: "File was not found" } } },
+      });
+      if (!opaque) await upstream.send('{"error":{"message":"File was not found"}}');
+      // For an opaque error, upstream never finishes its body. The relay must not read it.
+      await result;
+      await upstream.terminated;
+      expect(upstream.abortCount()).toBe(opaque ? 1 : 0);
+    } finally {
+      await upstream.close();
+    }
+  });
+
   it.each([false, true])(
     "retries image uploads, preserving the selected representation (rewritten: %s)",
     async (rewrite) => {

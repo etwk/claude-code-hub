@@ -1,5 +1,6 @@
 import { STATUS_CODES } from "node:http";
 import { Duplex, Readable, pipeline as streamPipeline } from "node:stream";
+import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import {
   createBrotliDecompress,
   createGunzip,
@@ -3968,7 +3969,7 @@ export class ProxyForwarder {
               proxyUrl: proxyUrl,
               format: session.originalFormat,
               method: session.method,
-              bodyLength: serializedMultipart.body.byteLength,
+              bodyLength: serializedMultipart.byteLength,
               isStreaming,
             });
           }
@@ -4967,7 +4968,7 @@ export class ProxyForwarder {
           // These providers may return raw media or echo the upload in an error.
           isAudioSpeech ||
             session.isOpenAIImageMultipartRequest() ||
-            isFileDownloadResponse(session.method, requestPath, response)
+            isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
             ? { omitBody: true }
             : undefined
         );
@@ -9874,8 +9875,11 @@ export class ProxyForwarder {
       body: BodyInit | null | undefined
     ): string | Uint8Array | Readable | null | undefined => {
       if (body == null || typeof body === "string") return body;
-      // Each transport attempt gets a fresh stream over the same immutable parts.
-      if (body instanceof Blob) return Readable.fromWeb(body.stream());
+      if (body instanceof Blob) {
+        // Node's native Blob exposes a Node Web Stream through the DOM-typed API.
+        const stream = body.stream() as NodeReadableStream<Uint8Array>;
+        return Readable.fromWeb(stream);
+      }
       if (body instanceof Uint8Array) return body;
       if (Buffer.isBuffer(body)) return body;
       if (body instanceof ArrayBuffer) return new Uint8Array(body);
