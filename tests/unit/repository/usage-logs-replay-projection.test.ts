@@ -98,6 +98,24 @@ describe("findUsageLogsBatch Replay projection", () => {
     expect(result.logs[0]).toMatchObject({ isReplay: true, replaySourceRequestId: 7 });
   });
 
+  test("an oversized export page in ledger-only mode leaves the lookahead row for the next page", async () => {
+    vi.resetModules();
+    const ledgerRows = Array.from({ length: 101 }, (_, index) =>
+      makeReplayRow({ id: 101 - index })
+    );
+    const select = vi
+      .fn()
+      .mockImplementationOnce(() => createThenableQuery([]))
+      .mockImplementationOnce(() => createThenableQuery(ledgerRows));
+    vi.doMock("@/drizzle/db", () => ({ db: { select } }));
+    vi.doMock("@/lib/ledger-fallback", () => ({ isLedgerOnlyMode: async () => true }));
+    const { findUsageLogsBatch } = await import("@/repository/usage-logs");
+    const page = await findUsageLogsBatch({ limit: 500, includeSourceSessionIds: false });
+    expect(page.hasMore).toBe(true);
+    expect(page.nextCursor?.id).toBe(2);
+    expect(page.logs.map((row) => row.id)).toEqual(ledgerRows.slice(0, 100).map((row) => row.id));
+  });
+
   test("projects Replay provenance from usage_ledger fallback", async () => {
     vi.resetModules();
     const ledgerRow = makeReplayRow({

@@ -90,36 +90,46 @@ async function loadMessageSourceSessionIds(
 ): Promise<Map<string, string[]>> {
   if (sessionIds.length === 0) return new Map();
 
-  const conditions = [
-    isNull(messageRequest.deletedAt),
-    inArray(messageSessionIdentity, sessionIds),
-  ];
+  // PostgreSQL estimates 0.5% of the table per identity for the partial
+  // expression index. A page-sized IN list can become a parallel table scan.
+  // Correlate one index probe per identity in one statement, keeping the full
+  // history of each session and applying the same access scope inside the probe.
+  // Filter the aggregate, not the probe: otherwise PostgreSQL may rescan a
+  // large key/user index for every identity to build a bitmap intersection.
+  const conditions = [sql`${messageRequest.sessionId} IS NOT NULL`];
   if (scope.userId !== undefined) conditions.push(eq(messageRequest.userId, scope.userId));
-  if (scope.keyId !== undefined) conditions.push(eq(keysTable.id, scope.keyId));
+  if (scope.keyId !== undefined) {
+    conditions.push(sql`${messageRequest.key} = (SELECT ${keysTable.key} FROM ${keysTable}
+      WHERE ${eq(keysTable.id, scope.keyId)})`);
+  }
   if (scope.keyString !== undefined) conditions.push(eq(messageRequest.key, scope.keyString));
 
-  const baseQuery = db
-    .select({
-      sessionId: messageSessionIdentity,
-      sourceSessionIds: sql<string[]>`
-        ARRAY_AGG(DISTINCT ${messageRequest.sessionId})
-          FILTER (WHERE ${messageRequest.sessionId} IS NOT NULL)
-      `,
-    })
-    .from(messageRequest);
-  const query =
-    scope.keyId !== undefined
-      ? baseQuery.innerJoin(keysTable, eq(messageRequest.key, keysTable.key))
-      : baseQuery;
-  const rows = await query.where(and(...conditions)).groupBy(messageSessionIdentity);
-
-  return new Map(
-    rows
-      .filter((row): row is { sessionId: string; sourceSessionIds: string[] } =>
-        Boolean(row.sessionId)
-      )
-      .map((row) => [row.sessionId, row.sourceSessionIds ?? []])
+  const identities = sql.join(
+    sessionIds.map((id) => sql`${id}`),
+    sql`, `
   );
+  const load = (client: Pick<typeof db, "select">) =>
+    client
+      .select({
+        sessionId: sql<string>`requested.identity`,
+        sourceSessionIds: sql<string[] | null>`(
+          SELECT array_agg(DISTINCT ${messageRequest.sessionId}) FILTER (WHERE ${and(...conditions)})
+          FROM ${messageRequest}
+          WHERE ${messageRequest.deletedAt} IS NULL AND ${messageSessionIdentity} = requested.identity
+        )`,
+      })
+      .from(sql`unnest(ARRAY[${identities}]::varchar[]) AS requested(identity)`);
+
+  // The inflated cost estimate also triggers expensive JIT compilation. Keep
+  // this local to the lookup, never changing the settings of a pooled session.
+  const rows =
+    sessionIds.length === 1
+      ? await load(db)
+      : await db.transaction(async (tx) => {
+          await tx.execute(sql`SET LOCAL jit = off`);
+          return load(tx);
+        });
+  return new Map(rows.map((row) => [row.sessionId, row.sourceSessionIds ?? []]));
 }
 
 async function loadLedgerSourceSessionIds(
@@ -628,8 +638,8 @@ export async function findUsageLogsBatch(
     .orderBy(desc(usageLedger.createdAt), desc(usageLedger.requestId))
     .limit(fetchLimit);
 
-  const ledgerHasMore = ledgerResults.length > limit;
-  const ledgerRowsToReturn = ledgerHasMore ? ledgerResults.slice(0, limit) : ledgerResults;
+  const ledgerHasMore = ledgerResults.length > safeLimit;
+  const ledgerRowsToReturn = ledgerHasMore ? ledgerResults.slice(0, safeLimit) : ledgerResults;
   const ledgerLastLog = ledgerRowsToReturn[ledgerRowsToReturn.length - 1];
   const ledgerNextCursor = buildNextCursorOrThrow(
     ledgerHasMore,
@@ -1875,23 +1885,27 @@ export async function findUsageLogsWithDetails(
   };
 }
 
-/**
- * 获取所有使用过的模型列表（用于筛选器）
- */
-export async function getUsedModels(): Promise<string[]> {
-  const results = await db
-    .selectDistinct({ model: messageRequest.model })
-    .from(messageRequest)
-    .where(
-      and(
-        isNull(messageRequest.deletedAt),
-        sql`${messageRequest.model} IS NOT NULL`,
-        sql`btrim(${messageRequest.model}) <> ''`
-      )
+// Walk the existing active indexes one distinct value at a time. A plain
+// DISTINCT reads millions of duplicate entries to populate these small menus.
+async function usedOptions<C extends "model" | "statusCode" | "endpoint">(field: C) {
+  const column = messageRequest[field];
+  const active = and(isNull(messageRequest.deletedAt), sql`${column} IS NOT NULL`);
+  type Value = NonNullable<(typeof messageRequest.$inferSelect)[C]>;
+  const rows = await db.execute<{ value: Value }>(sql`
+    WITH RECURSIVE options(value) AS (
+      (SELECT ${column} FROM ${messageRequest} WHERE ${active} ORDER BY ${column} LIMIT 1)
+      UNION ALL
+      SELECT (SELECT ${column} FROM ${messageRequest}
+              WHERE ${active} AND ${column} > options.value ORDER BY ${column} LIMIT 1)
+      FROM options WHERE options.value IS NOT NULL
     )
-    .orderBy(messageRequest.model);
+    SELECT value FROM options WHERE value IS NOT NULL ORDER BY value
+  `);
+  return rows.map(({ value }) => value);
+}
 
-  return results.map((r) => r.model).filter(isNonBlankString);
+export async function getUsedModels(): Promise<string[]> {
+  return (await usedOptions("model")).filter(isNonBlankString);
 }
 
 function isNonBlankString(value: string | null): value is string {
@@ -1902,26 +1916,14 @@ function isNonBlankString(value: string | null): value is string {
  * 获取所有使用过的状态码列表（用于筛选器）
  */
 export async function getUsedStatusCodes(): Promise<number[]> {
-  const results = await db
-    .selectDistinct({ statusCode: messageRequest.statusCode })
-    .from(messageRequest)
-    .where(and(isNull(messageRequest.deletedAt), sql`${messageRequest.statusCode} IS NOT NULL`))
-    .orderBy(messageRequest.statusCode);
-
-  return results.map((r) => r.statusCode).filter((c): c is number => c !== null);
+  return usedOptions("statusCode");
 }
 
 /**
  * 获取所有使用过的 Endpoint 列表（用于筛选器）
  */
 export async function getUsedEndpoints(): Promise<string[]> {
-  const results = await db
-    .selectDistinct({ endpoint: messageRequest.endpoint })
-    .from(messageRequest)
-    .where(and(isNull(messageRequest.deletedAt), sql`${messageRequest.endpoint} IS NOT NULL`))
-    .orderBy(messageRequest.endpoint);
-
-  return results.map((r) => r.endpoint).filter((e): e is string => e !== null);
+  return usedOptions("endpoint");
 }
 
 export interface UsageLogSessionIdSuggestionFilters {

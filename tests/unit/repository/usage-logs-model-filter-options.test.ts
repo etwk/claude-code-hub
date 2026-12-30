@@ -1,33 +1,35 @@
-import { describe, expect, test, vi } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { getFilterOptions, getModelList } from "@/actions/usage-logs";
 
-function createThenableQuery<T>(result: T) {
-  const query: any = Promise.resolve(result);
-  query.from = vi.fn(() => query);
-  query.where = vi.fn(() => query);
-  query.orderBy = vi.fn(() => query);
-  return query;
-}
+const { execute, session } = vi.hoisted(() => ({ execute: vi.fn(), session: vi.fn() }));
+vi.mock("@/drizzle/db", () => ({ db: { execute } }));
+vi.mock("@/lib/auth", () => ({ getSession: session }));
+vi.mock("@/lib/logger", () => ({ logger: { error: vi.fn() } }));
+vi.mock("@/lib/redis/redis-kv-store", () => ({ RedisKVStore: class {} }));
 
-describe("usage log model filter options", () => {
-  test("getUsedModels omits empty or blank model names", async () => {
-    vi.resetModules();
+afterEach(() => vi.useRealTimers());
 
-    const selectDistinctMock = vi.fn(() =>
-      createThenableQuery([
-        { model: "" },
-        { model: "   " },
-        { model: "claude-sonnet-4-5" },
-        { model: "gpt-4o" },
-        { model: null },
-      ])
-    );
-
-    vi.doMock("@/drizzle/db", () => ({
-      db: { selectDistinct: selectDistinctMock },
-    }));
-
-    const { getUsedModels } = await import("@/repository/usage-logs");
-
-    await expect(getUsedModels()).resolves.toEqual(["claude-sonnet-4-5", "gpt-4o"]);
+describe("usage log filter options", () => {
+  test("retries a failed load, shares cold menus, expires old values and authenticates cache hits", async () => {
+    vi.useFakeTimers();
+    session.mockResolvedValue({ user: { role: "admin" } });
+    execute.mockRejectedValueOnce(new Error("unavailable"));
+    expect(await getModelList()).toMatchObject({ ok: false });
+    execute
+      .mockResolvedValueOnce([{ value: null }, { value: "" }, { value: "   " }, { value: "first" }])
+      .mockResolvedValueOnce([{ value: 200 }])
+      .mockResolvedValueOnce([{ value: "/v1/messages" }]);
+    const [models, all] = await Promise.all([getModelList(), getFilterOptions()]);
+    expect(models).toEqual({ ok: true, data: ["first"] });
+    expect(all).toEqual({
+      ok: true,
+      data: { models: ["first"], statusCodes: [200], endpoints: ["/v1/messages"] },
+    });
+    session.mockResolvedValueOnce(null);
+    expect(await getModelList()).toMatchObject({ ok: false });
+    expect(await getModelList()).toEqual({ ok: true, data: ["first"] });
+    vi.advanceTimersByTime(5 * 60 * 1000);
+    execute.mockResolvedValueOnce([{ value: "next" }]);
+    expect(await getModelList()).toEqual({ ok: true, data: ["next"] });
   });
 });
