@@ -1,10 +1,15 @@
 // Real loopback transport exercises production lifecycle code; persistence/control-plane seams are mocked.
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import type { Socket } from "node:net";
 import { Context } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DiscoveryValidityParser } from "@/app/v1/_lib/proxy/discovery-validity";
 import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
+import { withRequestMemoryLifetime } from "@/lib/memory/request-lifetime";
+import { requestFilterEngine } from "@/lib/request-filter-engine";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { type MessageContext, ProxySession } from "@/app/v1/_lib/proxy/session";
 import { ProbedSseFrames } from "@/app/v1/_lib/proxy/stream-gate/probed-sse-frames";
@@ -233,7 +238,11 @@ vi.mock("@/lib/rate-limit", () => ({
   },
 }));
 vi.mock("@/lib/request-filter-engine", () => ({
-  requestFilterEngine: { prepareFinal: vi.fn(async () => undefined) },
+  requestFilterEngine: {
+    prepareFinal: vi.fn(async () => undefined),
+    applyForProvider: vi.fn(async () => {}),
+    applyFinal: vi.fn(async () => {}),
+  },
 }));
 vi.mock("@/app/v1/_lib/proxy/response-fixer", () => ({
   ResponseFixer: { process: async (_session: ProxySession, response: Response) => response },
@@ -422,7 +431,11 @@ type Upstream = {
   readonly write: (body: string) => Promise<void>;
 };
 
-async function startUpstream(contentType = "text/event-stream"): Promise<Upstream> {
+async function startUpstream(
+  contentType = "text/event-stream",
+  headers: Record<string, string> = {},
+  status = 200
+): Promise<Upstream> {
   const sockets = new Set<Socket>();
   const responseGate = Promise.withResolvers<ServerResponse>();
   const terminationGate = Promise.withResolvers<void>();
@@ -431,7 +444,7 @@ async function startUpstream(contentType = "text/event-stream"): Promise<Upstrea
   const server = createServer((request, response) => {
     requests += 1;
     request.resume();
-    response.writeHead(200, { "content-type": contentType });
+    response.writeHead(status, { "content-type": contentType, ...headers });
     response.flushHeaders();
     response.once("close", () => {
       if (!response.writableEnded) aborts += 1;
@@ -521,6 +534,15 @@ async function createSession(
   session.setOriginalFormat(isResponsesRequest ? "response" : "claude");
   session.setOriginalModel(isResponsesRequest ? "gpt-5.6-sol" : "claude-test");
   session.setProvider(provider);
+  return session;
+}
+
+async function createFileSession(provider: Provider, request: Request): Promise<ProxySession> {
+  const session = await ProxySession.fromContext(new Context(request));
+  session.setAuthState({ apiKey: KEY.key, key: KEY, success: true, user: USER });
+  session.setMessageContext(MESSAGE);
+  session.setOriginalFormat("openai");
+  session.setProvider({ ...provider, providerType: "openai-compatible" });
   return session;
 }
 
@@ -1693,4 +1715,361 @@ describe("proxy hedge transport/lifecycle integration (persistence and control-p
       await silent.close();
     }
   });
+});
+
+describe("loopback file transfers", () => {
+  const downloadUrl = "https://hub.test/v1/files/file_media/content";
+
+  it("streams a chunked 12 MiB binary response before EOF without billing or retaining bytes", async () => {
+    const upstream = await startUpstream(
+      "application/octet-stream",
+      {
+        "content-disposition": 'attachment; filename="media.bin"',
+        "content-range": "bytes 0-12582911/25000000",
+        etag: '"fixture"',
+      },
+      206
+    );
+    try {
+      const session = await createFileSession(
+        createProvider(1, upstream.baseUrl, 0),
+        new Request(downloadUrl)
+      );
+      const agents = watchAgentReleases(1);
+      const incoming = await ProxyForwarder.send(session);
+      vi.spyOn(incoming, "clone").mockImplementation(() => {
+        throw new Error("Download was cloned");
+      });
+      const downstream = await ProxyResponseHandler.dispatch(session, incoming);
+      expect(downstream.status).toBe(206);
+      expect(downstream.headers.get("content-range")).toBe("bytes 0-12582911/25000000");
+      expect(downstream.headers.get("content-disposition")).toBe(
+        'attachment; filename="media.bin"'
+      );
+      expect(downstream.headers.get("etag")).toBe('"fixture"');
+      expect(downstream.headers.has("transfer-encoding")).toBe(false);
+      const reader = downstream.body!.getReader();
+      const prefix = Buffer.from([255, 0, 0xc3, 0x28]);
+      const response = await upstream.response;
+      response.write(prefix);
+      const first = await reader.read();
+      expect(Buffer.from(first.value!)).toEqual(prefix);
+      expect(state.durableTerminal).not.toHaveBeenCalled();
+
+      const expected = createHash("sha256").update(prefix);
+      const received = createHash("sha256").update(first.value!);
+      const producer = (async () => {
+        let left = 12 * 1024 ** 2 - prefix.length;
+        let i = 0;
+        while (left) {
+          const bytes = Buffer.alloc(Math.min(left, 64 * 1024), i++ & 255);
+          expected.update(bytes);
+          if (!response.write(bytes)) await once(response, "drain");
+          left -= bytes.length;
+        }
+        response.end();
+      })();
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        received.update(next.value);
+      }
+      await producer;
+      expect(received.digest("hex")).toBe(expected.digest("hex"));
+      await settleTasks();
+      await agents.released;
+      expect(state.durableTerminal).toHaveBeenCalledExactlyOnceWith(
+        MESSAGE.id,
+        expect.objectContaining({ statusCode: 206, firstByteMs: expect.any(Number) }),
+        expect.anything()
+      );
+      expect(state.updateMessageRequestCostWithBreakdown).not.toHaveBeenCalled();
+      expect(agents.pool.getPoolStats().activeRequests).toBe(0);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it.each(["cancel", "client signal", "timeout", "upstream error"] as const)(
+    "releases an incomplete download on %s",
+    async (end) => {
+      const upstream = await startUpstream("application/octet-stream", {
+        "content-length": "10000",
+      });
+      const client = new AbortController();
+      try {
+        const provider = createProvider(1, upstream.baseUrl, 0);
+        provider.requestTimeoutNonStreamingMs = end === "timeout" ? 100 : 0;
+        if (end === "timeout") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        const session = await createFileSession(
+          provider,
+          new Request(downloadUrl, { signal: client.signal })
+        );
+        const agents = watchAgentReleases(1);
+        const downstream = await ProxyResponseHandler.dispatch(
+          session,
+          await ProxyForwarder.send(session)
+        );
+        const reader = downstream.body!.getReader();
+        await upstream.write("test");
+        const first = await reader.read();
+        expect(first.done).toBe(false);
+        expect(Buffer.from(first.value!).toString()).toBe("test");
+        if (end === "cancel") {
+          await reader.cancel();
+        } else {
+          const failed = expect(reader.read()).rejects.toThrow();
+          if (end === "client signal") client.abort();
+          if (end === "timeout") await vi.advanceTimersByTimeAsync(100);
+          if (end === "upstream error") await upstream.abort();
+          await failed;
+        }
+        await upstream.terminated;
+        await settleTasks();
+        await agents.released;
+        expect(upstream.abortCount()).toBe(1);
+        expect(state.durableTerminal).toHaveBeenCalledExactlyOnceWith(
+          MESSAGE.id,
+          expect.objectContaining({
+            statusCode: end === "cancel" || end === "client signal" ? 499 : 502,
+          }),
+          expect.anything()
+        );
+        expect(state.updateMessageRequestCostWithBreakdown).not.toHaveBeenCalled();
+        expect(agents.pool.getPoolStats().activeRequests).toBe(0);
+      } finally {
+        client.abort();
+        await upstream.close();
+      }
+    }
+  );
+
+  it("does not drain an unread attachment into a snapshot, replay, or stats buffer", async () => {
+    const sourceCancelled = vi.fn();
+    const firstPull = Promise.withResolvers<void>();
+    let pulls = 0;
+    const source = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls++;
+          controller.enqueue(Uint8Array.of(0xff, pulls));
+          firstPull.resolve();
+        },
+        cancel: sourceCancelled,
+      },
+      { highWaterMark: 0 }
+    );
+    const session = await createFileSession(
+      createProvider(1, "https://unused.test", 0),
+      new Request(downloadUrl)
+    );
+    session.sessionId = "file-debug-test";
+    vi.spyOn(session, "shouldPersistSessionDebugArtifacts").mockReturnValue(true);
+    const upstream = new Response(source, {
+      headers: { "content-type": "application/octet-stream" },
+    });
+    vi.spyOn(upstream, "clone").mockImplementation(() => {
+      throw new Error("Attempted to clone the download");
+    });
+    const downstream = await ProxyResponseHandler.dispatch(session, upstream);
+    try {
+      await firstPull.promise;
+      expect(pulls).toBe(1);
+      expect(state.durableTerminal).not.toHaveBeenCalled();
+    } finally {
+      await downstream.body!.cancel();
+    }
+    await settleTasks();
+    expect(sourceCancelled).toHaveBeenCalledOnce();
+    expect(pulls).toBe(1);
+    expect(state.durableTerminal).toHaveBeenCalledWith(
+      MESSAGE.id,
+      expect.objectContaining({ statusCode: 499 }),
+      expect.anything()
+    );
+  });
+
+  it("checks JSON error envelopes on the file content route before committing headers", async () => {
+    const body = JSON.stringify({ error: { message: "file fixture failed" } });
+    const upstream = await startUpstream("application/json", {
+      "content-length": String(Buffer.byteLength(body)),
+    });
+    try {
+      const session = await createFileSession(
+        createProvider(1, upstream.baseUrl, 0),
+        new Request(downloadUrl)
+      );
+      const result = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+        statusCode: 502,
+        message: expect.stringMatching(/^FAKE_200_JSON_ERROR/),
+      });
+      await upstream.send(body);
+      await result;
+      expect(session.getProviderChain()).toContainEqual(
+        expect.objectContaining({ reason: "retry_failed" })
+      );
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it.each([false, true])("preserves HTTP 404 for file errors (opaque: %s)", async (opaque) => {
+    const upstream = await startUpstream(
+      opaque ? "application/octet-stream" : "application/json",
+      {},
+      404
+    );
+    try {
+      const session = await createFileSession(
+        createProvider(1, upstream.baseUrl, 0),
+        new Request(downloadUrl)
+      );
+      const result = expect(ProxyForwarder.send(session)).rejects.toMatchObject({
+        statusCode: 404,
+        message: opaque ? "Provider returned HTTP 404" : "File was not found",
+        upstreamError: opaque
+          ? { body: "" }
+          : { parsed: { error: { message: "File was not found" } } },
+      });
+      if (!opaque) await upstream.send('{"error":{"message":"File was not found"}}');
+      // For an opaque error, upstream never finishes its body. The relay must not read it.
+      await result;
+      await upstream.terminated;
+      expect(upstream.abortCount()).toBe(opaque ? 1 : 0);
+    } finally {
+      await upstream.close();
+    }
+  });
+
+  it.each([false, true])(
+    "retries image uploads, preserving the selected representation (rewritten: %s)",
+    async (rewrite) => {
+      const contentType = 'multipart/form-data; boundary="custom-upload-boundary"';
+      const delimiter = "--custom-upload-boundary\r\n";
+      const media = Buffer.alloc(3 * 1024 ** 2, 0xfe);
+      media.set([0, 0xff, 0x0d, 0x0a, 0x80]);
+      const prefixes = ([name, value]: string[]) =>
+        `${delimiter}Content-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+      const filePrefix = `${delimiter}Content-Disposition: form-data; name="image[]"; filename="opaque.png"\r\nContent-Type: image/png\r\nX-Private-Part-Header: unchanged\r\n\r\n`;
+      const original = Buffer.concat([
+        Buffer.from(prefixes(["model", "gpt-image-1"]) + prefixes(["tags", "first"]) + filePrefix),
+        media,
+        Buffer.from(
+          "\r\n" +
+            prefixes(["prompt", "original prompt"]) +
+            prefixes(["tags", "second"]) +
+            filePrefix
+        ),
+        media,
+        Buffer.from("\r\n--custom-upload-boundary--\r\n"),
+      ]);
+      const attempts: Array<{ type: string; size: number; length?: string; hash: string }> = [];
+      const rewrittenBodies: Array<{ body: Buffer<ArrayBuffer>; type: string }> = [];
+      const server = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = Buffer.concat(chunks);
+        const type = req.headers["content-type"] ?? "";
+        attempts.push({
+          type,
+          size: body.length,
+          length: req.headers["content-length"],
+          hash: createHash("sha256").update(body).digest("hex"),
+        });
+        if (rewrite && attempts.length === 1) rewrittenBodies.push({ body, type });
+        const reply =
+          attempts.length === 1 ? '{"error":{"message":"retry fixture"}}' : '{"data":[]}';
+        res.writeHead(attempts.length === 1 ? 503 : 200, {
+          "content-type": "application/json",
+          "content-length": String(Buffer.byteLength(reply)),
+        });
+        res.end(reply);
+      });
+      // Default /tmp may be a RAM disk, which the production spill layer correctly rejects.
+      const spool = await mkdtemp(`${process.cwd()}/.file-transfer-spool-`);
+      const previousSpool = process.env.CCH_MEMORY_SPILL_DIR;
+      process.env.CCH_MEMORY_SPILL_DIR = spool;
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw new Error("Missing fixture address");
+        const { port } = address;
+        const provider = createProvider(1, `http://127.0.0.1:${port}`, 0);
+        provider.maxRetryAttempts = 2;
+        provider.requestTimeoutNonStreamingMs = 4000;
+        if (rewrite) {
+          provider.modelRedirects = [
+            { matchType: "exact", source: "gpt-image-1", target: "gpt-image-1.5" },
+          ];
+          vi.spyOn(requestFilterEngine, "prepareFinal").mockResolvedValue({
+            mutatesBody: true,
+            apply: async (body, headers) => {
+              body!.prompt = "filtered prompt";
+              headers.set("content-type", "application/wrong");
+              headers.set("content-length", "1");
+            },
+          });
+        }
+        const request = new Request("https://hub.test/v1/images/edits", {
+          method: "POST",
+          body: original,
+          headers: { "content-type": contentType, "content-length": String(original.length) },
+        });
+        let chainReasons: Array<string | undefined> = [];
+        const downstream = await withRequestMemoryLifetime(async () => {
+          const session = await createFileSession(provider, request);
+          const forwarded = await ProxyForwarder.send(session);
+          chainReasons = session.getProviderChain().map((attempt) => attempt.reason);
+          return ProxyResponseHandler.dispatch(session, forwarded);
+        });
+        expect(await downstream.json()).toEqual({ data: [] });
+        await settleTasks();
+        expect(attempts).toHaveLength(2);
+        expect(attempts[1]).toEqual(attempts[0]);
+        expect(attempts[0].length).toBe(String(attempts[0].size));
+        if (rewrite) {
+          expect(attempts[0].type).toMatch(/^multipart\/form-data; boundary=/);
+          expect(attempts[0].type).not.toBe(contentType);
+          const { body, type } = rewrittenBodies[0];
+          const fields = await new Request("https://fixture.test", {
+            method: "POST",
+            body,
+            headers: { "content-type": type },
+          }).formData();
+          expect(Array.from(fields.keys())).toEqual([
+            "model",
+            "tags",
+            "image[]",
+            "prompt",
+            "tags",
+            "image[]",
+          ]);
+          expect(fields.get("model")).toBe("gpt-image-1.5");
+          expect(fields.get("prompt")).toBe("filtered prompt");
+          expect(fields.getAll("tags")).toEqual(["first", "second"]);
+          const mediaHash = createHash("sha256").update(media).digest("hex");
+          for (const file of fields.getAll("image[]")) {
+            if (typeof file === "string") throw new Error("Expected a binary part");
+            expect(file.name).toBe("opaque.png");
+            expect(
+              createHash("sha256")
+                .update(Buffer.from(await file.arrayBuffer()))
+                .digest("hex")
+            ).toBe(mediaHash);
+          }
+        } else {
+          expect(attempts[0].type).toBe(contentType);
+          expect(attempts[0].hash).toBe(createHash("sha256").update(original).digest("hex"));
+        }
+        expect(chainReasons).toEqual(["retry_failed", "retry_success"]);
+      } finally {
+        const closed = once(server, "close");
+        server.close();
+        server.closeAllConnections();
+        await closed;
+        if (previousSpool === undefined) delete process.env.CCH_MEMORY_SPILL_DIR;
+        else process.env.CCH_MEMORY_SPILL_DIR = previousSpool;
+        await rm(spool, { recursive: true, force: true });
+      }
+    }
+  );
 });

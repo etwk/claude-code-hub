@@ -36,6 +36,7 @@ vi.mock("@/repository/system-config", () => ({
 
 vi.mock("@/repository/message", () => ({
   updateMessageRequestCost: vi.fn(),
+  updateMessageRequestCostWithBreakdown: vi.fn(),
   updateMessageRequestDetails: vi.fn(),
   updateMessageRequestDetailsDurably: vi.fn(),
   updateMessageRequestDuration: vi.fn(),
@@ -71,6 +72,7 @@ import { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { RateLimitService } from "@/lib/rate-limit";
 import {
   updateMessageRequestCost,
+  updateMessageRequestCostWithBreakdown,
   updateMessageRequestDetails,
   updateMessageRequestDetailsDurably,
 } from "@/repository/message";
@@ -274,6 +276,42 @@ describe("价格表缺失/查询失败：请求不计费且不报错", () => {
     expect(RateLimitService.trackCost).not.toHaveBeenCalled();
     expect(cloudSyncRequests).toEqual([{ reason: "missing-model" }]);
   });
+
+  it.each([
+    { usage: { input_tokens: 4, output_tokens: 0 }, expected: 2 },
+    { usage: null, expected: 0.25 },
+  ])(
+    "uses one lookup for persisted cost and rate limit tracking: $usage",
+    async ({ usage, expected }) => {
+      vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("redirected"));
+      vi.mocked(findLatestPriceByModel).mockResolvedValue({
+        id: 1,
+        modelName: "m2",
+        priceData: usage ? { input_cost_per_token: 0.5 } : { input_cost_per_request: 0.25 },
+        source: "manual",
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      });
+      const session = createSession({ originalModel: "m1", redirectedModel: "m2" });
+      session.setSessionId("priced-request");
+
+      await finalizeRequestStats(session, JSON.stringify({ type: "message", usage }), 200, 5);
+
+      expect(updateMessageRequestCostWithBreakdown).toHaveBeenCalledWith(
+        2000,
+        expect.anything(),
+        expect.objectContaining({ total: String(expected) })
+      );
+      expect(RateLimitService.trackCost).toHaveBeenCalledWith(
+        456,
+        99,
+        "priced-request",
+        expected,
+        expect.anything()
+      );
+      expect(vi.mocked(findLatestPriceByModel).mock.calls).toEqual([["m2"]]);
+    }
+  );
 
   it("价格查询抛错：应跳过计费且不影响响应", async () => {
     vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("original"));

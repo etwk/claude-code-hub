@@ -1,5 +1,6 @@
 import { cookies, headers } from "next/headers";
 import type { NextResponse } from "next/server";
+import { cache, cacheSignal } from "react";
 import {
   createSignedAdminSessionToken,
   isSignedAdminSessionTokenFormat,
@@ -245,7 +246,11 @@ export async function validateKey(
   if (!user.isEnabled) {
     return null;
   }
-  if (user.expiresAt && user.expiresAt.getTime() <= Date.now()) {
+  const now = Date.now();
+  if (
+    (user.expiresAt && user.expiresAt.getTime() <= now) ||
+    (key.expiresAt && key.expiresAt.getTime() <= now)
+  ) {
     return null;
   }
 
@@ -308,7 +313,11 @@ export async function validateAuthToken(
           });
           return null;
         }
-        return convertToAuthSession(sessionData, options);
+        // The key lookup can outlast the opaque session. Do not publish an
+        // expired result to any of the callers waiting on this validation.
+        return convertToAuthSession(sessionData, options).then((session) =>
+          sessionData.expiresAt > Date.now() ? session : null
+        );
       }
     } catch (error) {
       logger.warn("Opaque session read failed", {
@@ -371,6 +380,12 @@ async function validateSignedAdminSessionToken(
   return adminToken ? validateKey(adminToken, options) : null;
 }
 
+// React provides a separate cache for each server render. Keep only pending
+// validations, never completed credentials or failures.
+const getPendingSessionValidations = cache(
+  (_allowReadOnlyAccess: boolean) => new Map<string, Promise<AuthSession | null>>()
+);
+
 export async function getSession(options?: {
   /**
    * 允许仅访问只读页面（如 my-usage），跳过 canLoginWebUi 校验
@@ -394,7 +409,24 @@ export async function getSession(options?: {
     return null;
   }
 
-  return validateAuthToken(keyString, options);
+  // Route handlers and mutations outside a render validate independently.
+  const allowReadOnlyAccess = options?.allowReadOnlyAccess ?? false;
+  const validationOptions = { allowReadOnlyAccess };
+  if (!cacheSignal()) return validateAuthToken(keyString, validationOptions);
+
+  const pending = getPendingSessionValidations(allowReadOnlyAccess);
+  const existing = pending.get(keyString);
+  if (existing) {
+    // User/key fields include mutable arrays and Dates; do not share them
+    // between callers that previously received independent validation results.
+    return existing.then((session) => session && structuredClone(session));
+  }
+
+  const validation = validateAuthToken(keyString, validationOptions).finally(() => {
+    pending.delete(keyString);
+  });
+  pending.set(keyString, validation);
+  return validation;
 }
 
 type SessionStoreReader = {

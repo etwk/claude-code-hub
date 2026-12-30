@@ -1,5 +1,6 @@
+import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { ProxySession } from "@/app/v1/_lib/proxy/session";
 
 const mocks = vi.hoisted(() => ({
   releaseProviderSession: vi.fn(async (_providerId: number, _sessionId: string) => {}),
@@ -23,7 +24,6 @@ describe("ProxyForwarder provider failure session release", () => {
   });
 
   it("tracks baseline ownership independently for consecutive refs to one Provider", async () => {
-    const { ProxySession } = await import("@/app/v1/_lib/proxy/session");
     const session = Object.create(ProxySession.prototype) as ProxySession;
 
     session.recordProviderSessionRef(42, { retainOnSuccess: true });
@@ -150,58 +150,39 @@ describe("ProxyForwarder provider failure session release", () => {
     const resumeResponseTimeout = vi.fn();
     const releaseAgent = vi.fn();
     const responseController = new AbortController();
-    const setTargetCacheTtlResolved = vi.fn();
-    const setTargetContext1mApplied = vi.fn();
-    const target = {
-      request: { message: null, buffer: null, log: null, note: null },
-      requestUrl: new URL("https://example.com/v1/messages"),
-      forwardedRequestBody: null,
-      providerChain: [],
-      specialSettings: [],
-      originalModelName: null,
-      currentModelRedirect: null,
-      getCacheTtlResolved: vi.fn(() => null),
-      setCacheTtlResolved: setTargetCacheTtlResolved,
-      getContext1mApplied: vi.fn(() => false),
-      setContext1mApplied: setTargetContext1mApplied,
-    } as unknown as ProxySession;
-    const source = {
-      request: { message: "winner", buffer: null, log: null, note: null },
-      requestUrl: new URL("https://shadow.example.com/v1/messages"),
-      forwardedRequestBody: '{"model":"winner"}',
-      providerChain: [],
-      specialSettings: [],
-      originalModelName: "winner-model",
-      currentModelRedirect: null,
-      getCacheTtlResolved: vi.fn(() => "5m"),
-      setCacheTtlResolved: vi.fn(),
-      getContext1mApplied: vi.fn(() => true),
-      setContext1mApplied: vi.fn(),
-      clearResponseTimeout,
-      pauseResponseTimeout,
-      resumeResponseTimeout,
-      responseController,
-      releaseAgent,
-    } as unknown as ProxySession;
+    const target = Object.assign(
+      await ProxySession.fromContext(new Context(new Request("https://example.com/v1/messages"))),
+      {
+        clearResponseTimeout: vi.fn(),
+        pauseResponseTimeout: vi.fn(),
+        resumeResponseTimeout: vi.fn(),
+        responseController: new AbortController(),
+        releaseAgent: vi.fn(),
+      }
+    );
+    const source = Object.assign(
+      await ProxySession.fromContext(
+        new Context(new Request("https://shadow.example.com/v1/messages"))
+      ),
+      {
+        clearResponseTimeout,
+        pauseResponseTimeout,
+        resumeResponseTimeout,
+        responseController,
+        releaseAgent,
+      }
+    );
+    source.setCacheTtlResolved("5m");
+    source.setContext1mApplied(true);
 
     forwarderInternals.syncWinningAttemptSession(target, source);
 
-    expect(
-      (target as ProxySession & { clearResponseTimeout?: () => void }).clearResponseTimeout
-    ).toBe(clearResponseTimeout);
-    expect(
-      (target as ProxySession & { pauseResponseTimeout?: () => void }).pauseResponseTimeout
-    ).toBe(pauseResponseTimeout);
-    expect(
-      (target as ProxySession & { resumeResponseTimeout?: () => void }).resumeResponseTimeout
-    ).toBe(resumeResponseTimeout);
-    expect(
-      (target as ProxySession & { responseController?: AbortController }).responseController
-    ).toBe(responseController);
-    expect((target as ProxySession & { releaseAgent?: () => void }).releaseAgent).toBe(
-      releaseAgent
-    );
-    expect(setTargetCacheTtlResolved).toHaveBeenCalledWith("5m");
-    expect(setTargetContext1mApplied).toHaveBeenCalledWith(true);
+    expect(target.clearResponseTimeout).toBe(clearResponseTimeout);
+    expect(target.pauseResponseTimeout).toBe(pauseResponseTimeout);
+    expect(target.resumeResponseTimeout).toBe(resumeResponseTimeout);
+    expect(target.responseController).toBe(responseController);
+    expect(target.releaseAgent).toBe(releaseAgent);
+    expect(target.getCacheTtlResolved()).toBe("5m");
+    expect(target.getContext1mApplied()).toBe(true);
   });
 });

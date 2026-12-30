@@ -223,7 +223,7 @@ describe("ProxyForwarder - openai image constraints", () => {
     await doForward(session, provider, provider.url);
 
     expect(capturedHeaders?.get("content-type")).toContain("multipart/form-data");
-    const bodyText = new TextDecoder().decode(new Uint8Array(capturedBody as ArrayBuffer));
+    const bodyText = await new Response(capturedBody).text();
     expect(bodyText).toContain('name="model"');
     expect(bodyText).toContain("target-model");
   });
@@ -447,7 +447,7 @@ describe("ProxyForwarder - openai image constraints", () => {
 
     vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode").mockImplementationOnce(
       async (_url: string, init: RequestInit) => {
-        capturedBody = new TextDecoder().decode(new Uint8Array(init.body as ArrayBuffer));
+        capturedBody = await new Response(init.body).text();
         return new Response("ok", {
           status: 200,
           headers: { "content-type": "text/plain" },
@@ -494,7 +494,7 @@ describe("ProxyForwarder - openai image constraints", () => {
 
     vi.spyOn(ProxyForwarder as never, "fetchWithoutAutoDecode").mockImplementationOnce(
       async (_url: string, init: RequestInit) => {
-        capturedBody = new TextDecoder().decode(new Uint8Array(init.body as ArrayBuffer));
+        capturedBody = await new Response(init.body).text();
         return new Response("ok", {
           status: 200,
           headers: { "content-type": "text/plain" },
@@ -523,8 +523,8 @@ describe("ProxyForwarder - openai image constraints", () => {
     delete logicalBody.mask;
 
     syncOpenAIImageMultipartFromLogicalBody(metadata, logicalBody);
-    const serialized = await serializeOpenAIImageMultipartRequest(metadata);
-    const bodyText = new TextDecoder().decode(new Uint8Array(serialized.body));
+    const serialized = serializeOpenAIImageMultipartRequest(metadata);
+    const bodyText = await new Response(serialized.body).text();
     expect(bodyText).not.toContain('name="mask"');
   });
 });

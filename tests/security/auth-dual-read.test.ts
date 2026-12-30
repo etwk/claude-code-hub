@@ -1,7 +1,31 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
+import type * as React from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Key } from "@/types/key";
 import type { User } from "@/types/user";
+
+// Model React's per-render cache boundary without requiring a Next server.
+// Calls without a render use the actual default React implementation (no memoization).
+const renderCache = new AsyncLocalStorage<Map<unknown, Map<boolean, unknown>>>();
+vi.mock("react", async (importOriginal) => {
+  const react = await importOriginal<typeof React>();
+  return {
+    ...react,
+    cacheSignal: () => (renderCache.getStore() ? AbortSignal.abort() : react.cacheSignal()),
+    cache<T>(factory: (flag: boolean) => T) {
+      const outsideRender = react.cache(factory);
+      return (flag: boolean): T => {
+        const render = renderCache.getStore();
+        if (!render) return outsideRender(flag);
+        let values = render.get(factory);
+        if (!values) render.set(factory, (values = new Map()));
+        if (!values.has(flag)) values.set(flag, factory(flag));
+        return values.get(flag) as T;
+      };
+    },
+  };
+});
 
 const mockCookies = vi.hoisted(() => vi.fn());
 const mockHeaders = vi.hoisted(() => vi.fn());
@@ -122,6 +146,24 @@ function buildKey(id: number, userId: number, keyString: string, canLoginWebUi =
   };
 }
 
+vi.mock("@/actions/model-prices", () => ({ hasPriceTable: async () => true }));
+vi.mock("@/i18n/routing", () => ({ redirect: vi.fn() }));
+vi.mock("@/app/[locale]/dashboard/_components/dashboard-header", () => ({
+  DashboardHeader: () => null,
+}));
+vi.mock("@/app/[locale]/dashboard/_components/dashboard-main", () => ({
+  DashboardMain: () => null,
+}));
+vi.mock("@/app/[locale]/dashboard/_components/webhook-migration-dialog", () => ({
+  WebhookMigrationDialog: () => null,
+}));
+vi.mock("@/app/[locale]/dashboard/_components/dashboard-bento-sections", () => ({
+  DashboardBentoSection: () => null,
+}));
+vi.mock("@/app/[locale]/dashboard/_components/dashboard-skeletons", () => ({
+  DashboardOverviewSkeleton: () => null,
+}));
+
 function buildAuthResult(keyString: string, userId = 1) {
   return {
     user: buildUser(userId),
@@ -131,6 +173,7 @@ function buildAuthResult(keyString: string, userId = 1) {
 
 describe("auth dual-read session resolver", () => {
   beforeEach(() => {
+    // Dynamic imports below exercise a fresh lazy session store for each case.
     vi.resetModules();
     vi.clearAllMocks();
 
@@ -143,6 +186,163 @@ describe("auth dual-read session resolver", () => {
     mockReadSession.mockResolvedValue(null);
     mockFindKeyList.mockResolvedValue([]);
     mockValidateApiKeyAndGetUser.mockResolvedValue(null);
+  });
+
+  it("shares one validation between the dashboard layout and page in the same render", async () => {
+    setAuthToken("dashboard");
+    const result = buildAuthResult("dashboard");
+    result.user.role = "admin";
+    mockValidateApiKeyAndGetUser.mockResolvedValue(result);
+    const { default: DashboardLayout } = await import("@/app/[locale]/dashboard/layout");
+    const { default: DashboardPage } = await import("@/app/[locale]/dashboard/page");
+    const { redirect } = await import("@/i18n/routing");
+    const params = Promise.resolve({ locale: "en" });
+
+    const [layout, page] = await renderCache.run(new Map(), () =>
+      Promise.all([DashboardLayout({ params, children: null }), DashboardPage({ params })])
+    );
+    expect(redirect).not.toHaveBeenCalled();
+    expect(layout).toMatchObject({ props: { children: [{ props: { session: result } }, {}, {}] } });
+    expect(page).toMatchObject({ props: { children: { props: { isAdmin: true } } } });
+    expect(mockValidateApiKeyAndGetUser).toHaveBeenCalledTimes(1);
+  });
+
+  it("separates permission options and observes a changed credential within a render", async () => {
+    const onlyRead = buildAuthResult("readonly");
+    onlyRead.key.canLoginWebUi = false;
+    setAuthToken("readonly");
+    mockValidateApiKeyAndGetUser.mockImplementation(async (token: string) =>
+      token === "readonly" ? onlyRead : buildAuthResult(token, 2)
+    );
+    const { getSession, validateSession } = await import("@/lib/auth");
+
+    await renderCache.run(new Map(), async () => {
+      const [a, b, strict] = await Promise.all([
+        getSession({ allowReadOnlyAccess: true }),
+        validateSession({ allowReadOnlyAccess: true }),
+        getSession(),
+      ]);
+      expect(strict).toBeNull();
+      expect(a).toEqual(onlyRead);
+      expect(b).toEqual(onlyRead);
+      if (!a || !b) throw new Error("Expected both read-only callers to be authenticated");
+      a.user.allowedModels?.push("changed");
+      a.key.createdAt.setUTCFullYear(2000);
+      expect(b.user.allowedModels).toEqual([]);
+      expect(b.key.createdAt.getUTCFullYear()).toBe(2026);
+      expect(mockValidateApiKeyAndGetUser).toHaveBeenCalledTimes(2);
+
+      setAuthToken(undefined);
+      mockHeadersStore.get.mockReturnValue("Bearer other-user");
+      expect((await getSession())?.user.id).toBe(2);
+    });
+  });
+
+  it("does not reuse a pending validation after the render's credential changes", async () => {
+    setAuthToken("old-cookie");
+    const old = Promise.withResolvers<{ user: User; key: Key }>();
+    const started = Promise.withResolvers<void>();
+    mockValidateApiKeyAndGetUser
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return old.promise;
+      })
+      .mockResolvedValueOnce(buildAuthResult("new-cookie", 2));
+    const { getSession } = await import("@/lib/auth");
+
+    await renderCache.run(new Map(), async () => {
+      const earlier = getSession();
+      await started.promise;
+      setAuthToken("new-cookie");
+      const later = await getSession();
+      old.resolve(buildAuthResult("old-cookie"));
+      expect((await earlier)?.user.id).toBe(1);
+      expect(later?.user.id).toBe(2);
+    });
+    expect(mockValidateApiKeyAndGetUser.mock.calls).toEqual([["old-cookie"], ["new-cookie"]]);
+  });
+
+  it("revalidates in overlapping renders and outside a React render", async () => {
+    setAuthToken("same-token");
+    const old = Promise.withResolvers<{ user: User; key: Key }>();
+    const started = Promise.withResolvers<void>();
+    mockValidateApiKeyAndGetUser.mockImplementationOnce(() => {
+      started.resolve();
+      return old.promise;
+    });
+    const { getSession } = await import("@/lib/auth");
+
+    const earlier = renderCache.run(new Map(), () => getSession());
+    await started.promise;
+    const [other, outsideA, outsideB] = await Promise.all([
+      renderCache.run(new Map(), () => getSession()),
+      getSession(),
+      getSession(),
+    ]);
+    old.resolve(buildAuthResult("same-token"));
+    expect([other, outsideA, outsideB]).toEqual([null, null, null]);
+    expect((await earlier)?.user.id).toBe(1);
+    expect(mockValidateApiKeyAndGetUser).toHaveBeenCalledTimes(4);
+  });
+
+  it("retries a rejected validation and observes later revocation in the same render", async () => {
+    setAuthToken("subject");
+    const error = new Error("validation unavailable");
+    mockValidateApiKeyAndGetUser
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(buildAuthResult("subject"));
+    const { getSession } = await import("@/lib/auth");
+
+    await renderCache.run(new Map(), async () => {
+      const failures = await Promise.allSettled([
+        getSession(),
+        getSession({ allowReadOnlyAccess: false }),
+      ]);
+      expect(failures).toEqual([
+        { status: "rejected", reason: error },
+        { status: "rejected", reason: error },
+      ]);
+      expect(mockValidateApiKeyAndGetUser).toHaveBeenCalledTimes(1);
+      expect((await getSession())?.user.id).toBe(1);
+      await expect(getSession()).resolves.toBeNull();
+      expect(mockValidateApiKeyAndGetUser).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it("shares opaque lookup without granting access if the session expires during validation", async () => {
+    setSessionMode("opaque");
+    setAuthToken("sid_expiring");
+    const authResult = buildAuthResult("opaque-key");
+    const expiresAt = Date.now() + 60_000;
+    mockReadSession.mockResolvedValue({
+      sessionId: "sid_expiring",
+      keyFingerprint: toFingerprint(authResult.key.key),
+      userId: 1,
+      userRole: "user",
+      createdAt: expiresAt - 60_000,
+      expiresAt,
+    });
+    mockFindKeyList.mockResolvedValue([authResult.key]);
+    const pending = Promise.withResolvers<{ user: User; key: Key }>();
+    const started = Promise.withResolvers<void>();
+    mockValidateApiKeyAndGetUser.mockImplementation(() => {
+      started.resolve();
+      return pending.promise;
+    });
+    const { getSession } = await import("@/lib/auth");
+    const now = vi.spyOn(Date, "now").mockReturnValue(expiresAt - 1);
+    try {
+      const calls = renderCache.run(new Map(), () => Promise.all([getSession(), getSession()]));
+      await started.promise;
+      now.mockReturnValue(expiresAt);
+      pending.resolve(authResult);
+      await expect(calls).resolves.toEqual([null, null]);
+      expect(mockReadSession).toHaveBeenCalledTimes(1);
+      expect(mockFindKeyList).toHaveBeenCalledTimes(1);
+      expect(mockValidateApiKeyAndGetUser).toHaveBeenCalledTimes(1);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it("legacy mode keeps legacy key validation path unchanged", async () => {

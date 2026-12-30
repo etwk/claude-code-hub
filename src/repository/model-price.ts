@@ -33,6 +33,8 @@ export interface PaginatedResult<T> {
 
 /**
  * 获取指定模型的最新价格。
+ * Reads stay independent here: a later request must see a committed edit or
+ * cloud sync even if an earlier read of the same model has not returned yet.
  *
  * 精确名未命中时按以下顺序回退(用于带斜杠/区域前缀/日期后缀等调用名变体):
  * 1. 归一化候选名(去托管商前缀、取最后一段、剥区域前缀等)的精确匹配

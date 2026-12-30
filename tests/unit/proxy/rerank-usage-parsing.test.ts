@@ -382,9 +382,8 @@ describe("rerank usage in existing cost accounting", () => {
         responseText
       );
 
-      expect(billable).toEqual(usageMetrics);
-      expect(billable).not.toBeNull();
-      expect(calculateRequestCost(billable!, tokenPrice).toString()).toBe(cost);
+      expect(billable).toEqual({ usage: usageMetrics });
+      expect(calculateRequestCost(billable!.usage, tokenPrice).toString()).toBe(cost);
       expect(session.getResolvedPricingByBillingSource).not.toHaveBeenCalled();
     }
   );
@@ -407,8 +406,10 @@ describe("rerank usage in existing cost accounting", () => {
     );
 
     expect(usageMetrics).toBeNull();
-    expect(billable).toEqual({ input_tokens: 0, output_tokens: 0 });
-    expect(calculateRequestCost(billable!, price).toString()).toBe("0.25");
+    expect(billable?.usage).toEqual({ input_tokens: 0, output_tokens: 0 });
+    expect(
+      calculateRequestCost(billable!.usage, billable!.perRequestPricing!.priceData).toString()
+    ).toBe("0.25");
   });
 
   it("does not fabricate token billing without usage or a configured per-request price", async () => {

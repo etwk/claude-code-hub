@@ -35,6 +35,7 @@ import {
 import { COST_SCALE, Decimal } from "@/lib/utils/currency";
 import { isNonBillingEndpoint } from "@/lib/utils/performance-formatter";
 import { hasValidPriceData } from "@/lib/utils/price-data";
+import type { ResolvedPricing } from "@/lib/utils/pricing-resolution";
 import { isSSEText, parseSSEData } from "@/lib/utils/sse";
 import {
   detectUpstreamErrorFromSseOrJsonText,
@@ -83,8 +84,12 @@ import {
   createReplaySpoolIfOwner,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
-import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
-import type { ProxySession } from "./session";
+import {
+  isFileDownloadResponse,
+  isJsonResponseContentType,
+  isMalformedJsonResponseBody,
+} from "./response-content-type";
+import type { PricingModelOverride, ProxySession } from "./session";
 import {
   consumeDeferredStreamingFinalization,
   type DeferredStreamingBindingHeartbeat,
@@ -1219,7 +1224,7 @@ function cleanResponseHeaders(headers: Headers): Headers {
 
 function ensurePricingResolutionSpecialSetting(
   session: ProxySession,
-  resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>>
+  resolvedPricing: ResolvedPricing
 ): void {
   if (!resolvedPricing) return;
 
@@ -1542,8 +1547,7 @@ function hasBillableInputCostPerRequest(priceData: { input_cost_per_request?: un
   );
 }
 
-function hasPositiveBillableTokens(usage: UsageMetrics | null): boolean {
-  if (!usage) return false;
+function hasPositiveBillableTokens(usage: UsageMetrics): boolean {
   const tokens =
     (usage.input_tokens ?? 0) +
     (usage.output_tokens ?? 0) +
@@ -1765,8 +1769,9 @@ export async function resolveBillableUsageMetricsForCost(
   provider: Provider | null,
   usageMetrics: UsageMetrics | null,
   statusCode: number,
-  responseBody?: string | ResponseBodyEvidence | null
-): Promise<UsageMetrics | null> {
+  responseBody?: string | ResponseBodyEvidence | null,
+  modelOverride?: PricingModelOverride
+): Promise<{ usage: UsageMetrics; perRequestPricing?: ResolvedPricing } | null> {
   if (isNonBillingUsageEndpoint(session)) {
     return null;
   }
@@ -1790,11 +1795,11 @@ export async function resolveBillableUsageMetricsForCost(
       return null;
     }
 
-    if (!hasPositiveBillableTokens(usageMetrics)) {
+    if (!usageMetrics || !hasPositiveBillableTokens(usageMetrics)) {
       return null;
     }
     // The failed-request opt-in covers reported tokens, not measured units.
-    if (usageMetrics?.ocr_pages || usageMetrics?.audio_seconds || usageMetrics?.input_characters) {
+    if (usageMetrics.ocr_pages || usageMetrics.audio_seconds || usageMetrics.input_characters) {
       usageMetrics = { ...usageMetrics };
       delete usageMetrics.ocr_pages;
       delete usageMetrics.audio_seconds;
@@ -1809,7 +1814,7 @@ export async function resolveBillableUsageMetricsForCost(
       redirectedModel: session.getCurrentModel(),
     });
 
-    return usageMetrics;
+    return { usage: usageMetrics };
   }
 
   if (responseBody != null) {
@@ -1830,12 +1835,14 @@ export async function resolveBillableUsageMetricsForCost(
   }
 
   if (usageMetrics) {
-    return usageMetrics;
+    return { usage: usageMetrics };
   }
 
-  let resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>>;
+  let resolvedPricing: ResolvedPricing | null;
   try {
-    resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+    resolvedPricing = modelOverride
+      ? await session.getResolvedPricingByBillingSource(provider, modelOverride)
+      : await session.getResolvedPricingByBillingSource(provider);
   } catch (error) {
     logger.error("[CostCalculation] Failed to resolve per-request pricing, skipping billing", {
       error: error instanceof Error ? error.message : String(error),
@@ -1851,7 +1858,7 @@ export async function resolveBillableUsageMetricsForCost(
 
   // 成功响应可能没有 token usage（例如 OpenAI Images），但本地价格表仍可配置按次价格。
   // 这里用显式零 token sentinel 只承载 input_cost_per_request，不新增按图、按 token 等语义。
-  return { input_tokens: 0, output_tokens: 0 };
+  return { usage: { input_tokens: 0, output_tokens: 0 }, perRequestPricing: resolvedPricing };
 }
 
 type FinalizeDeferredStreamingResult = {
@@ -2876,13 +2883,13 @@ export function isSpeechAudio(session: ProxySession, response: Response): boolea
   );
 }
 
-function finalizeSpeechAttempt(
+function finalizeBinaryAttempt(
   session: ProxySession,
   provider: Provider,
   status: number,
   error?: Error
 ) {
-  const attempt = session.speechAttempt;
+  const attempt = session.binaryResponseAttempt;
   const cancelled = status === 499;
   session.addProviderToChain(provider, {
     endpointId: attempt?.endpointId,
@@ -2950,7 +2957,13 @@ function speechUsage(input: unknown): UsageMetrics | null {
 export class ProxyResponseHandler {
   static async dispatch(session: ProxySession, response: Response): Promise<Response> {
     if (isSpeechAudio(session, response)) {
-      return ProxyResponseHandler.handleNonStream(session, response, true);
+      return ProxyResponseHandler.handleNonStream(session, response, "speech");
+    }
+    if (
+      response.ok &&
+      isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
+    ) {
+      return ProxyResponseHandler.handleNonStream(session, response, "download");
     }
     const snapshotSession = session as ProxySession & {
       detailSnapshotResponseBeforeSource?: Response | null;
@@ -3009,8 +3022,10 @@ export class ProxyResponseHandler {
   private static async handleNonStream(
     session: ProxySession,
     response: Response,
-    speechAudio = false
+    binary: "speech" | "download" | null = null
   ): Promise<Response> {
+    const speechAudio = binary === "speech";
+    const download = binary === "download";
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
@@ -3063,7 +3078,7 @@ export class ProxyResponseHandler {
     };
 
     // --- GEMINI HANDLING ---
-    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
+    if (!binary && (provider.providerType === "gemini" || provider.providerType === "gemini-cli")) {
       // 判断是否需要透传（客户端和提供商格式都必须是 Gemini）
       const isGeminiPassthrough =
         (session.originalFormat === "gemini" || session.originalFormat === "gemini-cli") &&
@@ -3423,16 +3438,16 @@ export class ProxyResponseHandler {
       }
     }
 
-    const responseForLog = speechAudio ? null : response.clone();
+    const responseForLog = binary ? null : response.clone();
 
-    if (responseTransformFailed || speechAudio) {
+    if (responseTransformFailed || binary) {
       await abortReplayOwnership(
         session,
-        speechAudio ? "binary_speech" : "non_stream_transform_error"
+        binary ? `binary_${binary}` : "non_stream_transform_error"
       );
     }
     const replaySpool =
-      responseTransformFailed || speechAudio ? null : createBufferedReplaySpool(finalResponse);
+      responseTransformFailed || binary ? null : createBufferedReplaySpool(finalResponse);
     let replayCompletionScheduled = false;
 
     // 使用 AsyncTaskManager 管理后台处理任务
@@ -3448,37 +3463,63 @@ export class ProxyResponseHandler {
       abortController.abort();
     });
 
-    // Keep only the measurement while the client consumes audio. The shared pump
-    // applies backpressure and reports a terminal result even on cancellation.
-    const speechMetrics =
-      speechAudio && response.ok ? speechUsage(session.request.message.input) : null;
-    let receivedAudio = false;
-    let speechCancelled = false;
-    const audioPump =
-      speechAudio && response.body
+    // No tee: stats and billing observe only the terminal result and speech measurement.
+    const speechMetrics = speechAudio ? speechUsage(session.request.message.input) : null;
+    const binaryRuntime = session as ProxySession & {
+      pauseResponseTimeout?: () => void;
+      resumeResponseTimeout?: () => void;
+      responseController?: AbortController;
+    };
+    let receivedBytes = false;
+    let binaryCancelled = false;
+    const binaryPump =
+      binary && response.body
         ? createDemandDrivenResponsePump({
             source: response.body,
-            onChunk: () => AsyncTaskManager.touch(taskId),
+            onReadStart: download ? binaryRuntime.resumeResponseTimeout : undefined,
+            onChunk: (chunk) => {
+              AsyncTaskManager.touch(taskId);
+              if (download) {
+                // The provider budget runs while we wait for upstream, not downstream demand.
+                binaryRuntime.pauseResponseTimeout?.();
+                if (chunk.byteLength) session.recordFirstByte(Date.now());
+              }
+            },
             onDelivery: (chunk) => {
-              if (chunk.byteLength) receivedAudio = true;
+              if (chunk.byteLength) receivedBytes = true;
             },
             onDeliveryTimeout: () => {
-              speechCancelled = true;
+              binaryCancelled = true;
             },
             onClientCancel: () => {
-              speechCancelled = true;
+              binaryCancelled = true;
               abortController.abort();
             },
           })
         : null;
-    let cleanupAudio: (() => void) | undefined;
-    if (audioPump) {
-      finalResponse = new Response(audioPump.stream, response);
-      cleanupAudio = bindClientAbortListener(abortController.signal, () => {
-        const reason = abortController.signal.reason;
-        audioPump.errorClient(reason);
-        audioPump.cancelSource(reason);
+    let cleanupBinary: (() => void) | undefined;
+    let cleanupDownloadTimeout: (() => void) | undefined;
+    if (binaryPump) {
+      const headers = new Headers(response.headers);
+      headers.delete("transfer-encoding");
+      finalResponse = new Response(binaryPump.stream, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
       });
+      cleanupBinary = bindClientAbortListener(abortController.signal, () => {
+        binaryPump.abort(abortController.signal.reason);
+      });
+      const timeoutSignal = binaryRuntime.responseController?.signal;
+      if (download && timeoutSignal) {
+        cleanupDownloadTimeout = bindClientAbortListener(timeoutSignal, () => {
+          const reason =
+            session.clientAbortSignal?.aborted || binaryCancelled
+              ? new Error("Client disconnected")
+              : new Error("File download response timed out");
+          binaryPump.abort(reason);
+        });
+      }
     }
 
     const runProcessingTask = async () => {
@@ -3571,10 +3612,7 @@ export class ProxyResponseHandler {
 
       try {
         // 检查客户端是否断开
-        if (
-          !speechAudio &&
-          (session.clientAbortSignal?.aborted || abortController.signal.aborted)
-        ) {
+        if (!binary && (session.clientAbortSignal?.aborted || abortController.signal.aborted)) {
           logger.info("ResponseHandler: Non-stream task cancelled (client disconnected)", {
             taskId,
             providerId: provider.id,
@@ -3594,12 +3632,12 @@ export class ProxyResponseHandler {
           return;
         }
 
-        const audioResult = audioPump ? await audioPump.completion : null;
+        const binaryResult = binaryPump ? await binaryPump.completion : null;
         const responseText = responseForLog
           ? await readResponseTextWithTaskActivity(responseForLog, taskId)
           : "";
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
-        const body = speechAudio ? null : new ResponseBodyEvidence(responseText);
+        const body = binary ? null : new ResponseBodyEvidence(responseText);
 
         // ⭐ 响应体读取完成：清除响应超时定时器
         const sessionWithCleanup = session as typeof session & {
@@ -3608,13 +3646,28 @@ export class ProxyResponseHandler {
         if (sessionWithCleanup.clearResponseTimeout) {
           sessionWithCleanup.clearResponseTimeout();
         }
-        if (speechAudio && (!audioResult?.streamEndedNormally || !receivedAudio)) {
-          const cancelled = speechCancelled || session.clientAbortSignal?.aborted;
-          const status = cancelled ? 499 : statusCode >= 400 ? statusCode : 502;
-          const error = audioResult?.error ?? new Error("Empty audio response");
+        if (
+          binary &&
+          ((binaryResult && !binaryResult.streamEndedNormally) ||
+            (speechAudio && !receivedBytes) ||
+            (!binaryResult && session.clientAbortSignal?.aborted))
+        ) {
+          const cancelled = binaryCancelled || session.clientAbortSignal?.aborted;
+          const status = cancelled ? 499 : 502;
+          const downloadTimeout =
+            binaryRuntime.responseController?.signal.aborted && !abortController.signal.aborted;
+          const error = download
+            ? new Error(
+                cancelled
+                  ? "Client disconnected"
+                  : downloadTimeout
+                    ? "File download response timed out"
+                    : "File download interrupted"
+              )
+            : (binaryResult?.error ?? new Error("Empty audio response"));
           // A client that has already received speech owes the input charge even
           // when it stops playback. A prefetched chunk alone is not delivery.
-          if (cancelled && receivedAudio && speechMetrics && messageContext) {
+          if (cancelled && receivedBytes && speechMetrics && messageContext) {
             const billing = sessionBillingInputs(session, provider, false);
             const cost = await updateRequestCostFromUsage(
               messageContext.id,
@@ -3630,12 +3683,13 @@ export class ProxyResponseHandler {
           await finalizeNonStreamAbort({
             statusCode: status,
             error,
-            postTerminalSideEffects: finalizeSpeechAttempt(session, provider, status, error),
+            postTerminalSideEffects: finalizeBinaryAttempt(session, provider, status, error),
           });
           return;
         }
-        const postTerminalSideEffects: Array<() => Promise<void>> =
-          speechAudio && response.ok ? finalizeSpeechAttempt(session, provider, statusCode) : [];
+        const postTerminalSideEffects: Array<() => Promise<void>> = binary
+          ? finalizeBinaryAttempt(session, provider, statusCode)
+          : [];
         if (replaySpool && body) {
           const replayMalformedJson = isMalformedJsonResponseBody(
             finalResponse.headers.get("content-type"),
@@ -3688,13 +3742,14 @@ export class ProxyResponseHandler {
         // 关键：必须在 normalizeUsageWithSwap 之后再快照 billable 视图，
         // 否则 updateRequestCostFromUsage / trackCostToRedis 会用未归一化的旧值，
         // 导致缓存 TTL swap、bucket 归一化等场景下的账单与限流统计错位。
-        const billableUsageMetrics = await resolveBillableUsageMetricsForCost(
+        const billable = await resolveBillableUsageMetricsForCost(
           session,
           provider,
           usageMetrics,
           statusCode,
           body
         );
+        const billableUsageMetrics = billable?.usage ?? null;
 
         if (billableUsageMetrics) {
           maybeSetCodexContext1m(session, provider, billableUsageMetrics.input_tokens);
@@ -3735,34 +3790,38 @@ export class ProxyResponseHandler {
         }
 
         // 存储响应体到 Redis（5分钟过期）
-        if (!speechAudio && session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
-          const beforeBody = (await consumeBeforeResponseBodySnapshot(session)) ?? responseText;
-          void SessionManager.storeSessionResponseBodySet(
-            session.sessionId,
-            {
-              legacy: responseText,
-              before: beforeBody,
-              after: clientVisibleResponseText,
-            },
-            session.requestSequence,
-            getSessionRequestOwnerKeyId(session)
-          ).catch((err) => {
-            logger.error("[ResponseHandler] Failed to store response body set:", err);
-          });
-
-          // after 快照复用本任务已经读取到的响应文本，避免再启动一个未受
-          // AsyncTaskManager 管理的 clone().text() 读取分支。
-          persistNonStreamAfterSnapshot(finalResponse);
+        if (session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
+          if (!binary) {
+            const beforeBody = (await consumeBeforeResponseBodySnapshot(session)) ?? responseText;
+            void SessionManager.storeSessionResponseBodySet(
+              session.sessionId,
+              {
+                legacy: responseText,
+                before: beforeBody,
+                after: clientVisibleResponseText,
+              },
+              session.requestSequence,
+              getSessionRequestOwnerKeyId(session)
+            ).catch((err) => {
+              logger.error("[ResponseHandler] Failed to store response body set:", err);
+            });
+          }
+          // File transfers retain headers and status only; never snapshot their bytes.
+          if (!speechAudio) persistNonStreamAfterSnapshot(finalResponse);
         }
 
+        let recordedPricing: ResolvedPricing | null | undefined;
         if (billableUsageMetrics && messageContext) {
           const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
           const costUpdateResult = await updateRequestCostFromUsage(
             messageContext.id,
             session,
             billableUsageMetrics,
-            billing
+            billing,
+            false,
+            billable?.perRequestPricing
           );
+          recordedPricing = costUpdateResult.resolvedPricing;
           if (costUpdateResult.longContextPricingApplied) {
             ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
           }
@@ -3781,7 +3840,11 @@ export class ProxyResponseHandler {
         if (billableUsageMetrics) {
           try {
             if (session.request.model) {
-              const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+              const resolvedPricing =
+                recordedPricing === undefined
+                  ? (billable?.perRequestPricing ??
+                    (await session.getResolvedPricingByBillingSource(provider)))
+                  : recordedPricing;
               if (resolvedPricing) {
                 ensurePricingResolutionSpecialSetting(session, resolvedPricing);
                 const longContextPricing =
@@ -4088,7 +4151,8 @@ export class ProxyResponseHandler {
         if (replaySpool && !replaySpool.isTerminal && !replayCompletionScheduled) {
           await replaySpool.abort("non_stream_finalize_error");
         }
-        cleanupAudio?.();
+        cleanupBinary?.();
+        cleanupDownloadTimeout?.();
         cleanupTaskAbortBinding();
         cleanupClientAbortListener();
         await finalizeNonStreamDiscoveryResources(session, discoveryLeaseLifecycle);
@@ -5391,7 +5455,7 @@ export class ProxyResponseHandler {
           }
         }
 
-        const billableUsageForCost = await awaitFinalization(
+        const billable = await awaitFinalization(
           resolveBillableUsageMetricsForCost(
             session,
             provider,
@@ -5400,6 +5464,7 @@ export class ProxyResponseHandler {
             body
           )
         );
+        const billableUsageForCost = billable?.usage ?? null;
 
         const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
         const costUpdateResult = await awaitFinalization(
@@ -5413,7 +5478,8 @@ export class ProxyResponseHandler {
             // an alternative can still be mid-launch when the initial provider commits, so
             // isHedgeWinner may read false even though a loser will bill — using it would
             // let the winner's replacement clobber that loser's additive write.
-            finalized.billHedgeLosers
+            finalized.billHedgeLosers,
+            billable?.perRequestPricing
           )
         );
         if (costUpdateResult.longContextPricingApplied) {
@@ -5435,9 +5501,7 @@ export class ProxyResponseHandler {
         if (billableUsageForCost) {
           try {
             if (session.request.model) {
-              const resolvedPricing = await awaitFinalization(
-                session.getResolvedPricingByBillingSource(provider)
-              );
+              const { resolvedPricing } = costUpdateResult;
               if (resolvedPricing) {
                 ensurePricingResolutionSpecialSetting(session, resolvedPricing);
                 const longContextPricing =
@@ -7023,10 +7087,11 @@ async function updateRequestCostFromUsage(
   // replacement (cost_usd = winnerCost + SUM(hedge_losers[].costUsd)) so it coexists
   // with losers' concurrent additive writes without clobbering or double-counting.
   // Used for hedge-path winners when billHedgeLosers is on.
-  winnerLoserAware: boolean = false
+  winnerLoserAware: boolean = false,
+  perRequestPricing?: ResolvedPricing
 ): Promise<{
   costUsd: string | null;
-  resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>> | null;
+  resolvedPricing: ResolvedPricing | null;
   longContextPricing: ResolvedLongContextPricing | null;
   longContextPricingApplied: boolean;
 }> {
@@ -7072,7 +7137,8 @@ async function updateRequestCostFromUsage(
   }
 
   try {
-    const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+    const resolvedPricing =
+      perRequestPricing ?? (await session.getResolvedPricingByBillingSource(provider));
 
     if (!resolvedPricing?.priceData || !hasValidPriceData(resolvedPricing.priceData)) {
       logger.warn("[CostCalculation] No price data found, skipping billing", {
@@ -7288,26 +7354,27 @@ export async function finalizeHedgeLoserBilling(params: {
     }
 
     // Same billable gate as the winner: status-code / fake-200 / non-billing checks.
-    const billableUsage = await resolveBillableUsageMetricsForCost(
+    const modelOverride = billingContext
+      ? {
+          originalModel: billingContext.originalModel,
+          redirectedModel: billingContext.redirectedModel,
+        }
+      : undefined;
+    const billable = await resolveBillableUsageMetricsForCost(
       loserSession,
       provider,
       usageForCost,
       upstreamStatusCode,
-      body
+      body,
+      modelOverride
     );
-    if (!billableUsage) {
+    if (!billable) {
       return null;
     }
-
-    const resolvedPricing = await loserSession.getResolvedPricingByBillingSource(
-      provider,
-      billingContext
-        ? {
-            originalModel: billingContext.originalModel,
-            redirectedModel: billingContext.redirectedModel,
-          }
-        : undefined
-    );
+    const billableUsage = billable.usage;
+    const resolvedPricing =
+      billable.perRequestPricing ??
+      (await loserSession.getResolvedPricingByBillingSource(provider, modelOverride));
     if (!resolvedPricing?.priceData || !hasValidPriceData(resolvedPricing.priceData)) {
       return null;
     }
@@ -7452,7 +7519,7 @@ export async function finalizeRequestStats(
   }
   const priorityServiceTierApplied = codexPriorityBillingDecision?.effectivePriority ?? false;
   if (!usageMetrics) {
-    const billablePerRequestUsage = await resolveBillableUsageMetricsForCost(
+    const billable = await resolveBillableUsageMetricsForCost(
       session,
       provider,
       null,
@@ -7461,14 +7528,15 @@ export async function finalizeRequestStats(
     );
     let perRequestCostUsd: string | undefined;
 
-    if (billablePerRequestUsage) {
+    if (billable) {
       const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
       const costUpdateResult = await updateRequestCostFromUsage(
         messageContext.id,
         session,
-        billablePerRequestUsage,
+        billable.usage,
         billing,
-        winnerLoserAware
+        winnerLoserAware,
+        billable.perRequestPricing
       );
       if (costUpdateResult.resolvedPricing) {
         ensurePricingResolutionSpecialSetting(session, costUpdateResult.resolvedPricing);
@@ -7477,7 +7545,7 @@ export async function finalizeRequestStats(
         ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
       }
 
-      await trackCostToRedis(session, billablePerRequestUsage, billing, {
+      await trackCostToRedis(session, billable.usage, billing, {
         resolvedPricing: costUpdateResult.resolvedPricing,
         longContextPricing: costUpdateResult.longContextPricing,
       });
@@ -7567,12 +7635,9 @@ export async function finalizeRequestStats(
     let costUsdStr: string | undefined;
     try {
       if (billableNormalizedUsage && session.request.model) {
-        const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+        const { resolvedPricing, longContextPricing } = costUpdateResult;
         if (resolvedPricing) {
           ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-          const longContextPricing =
-            matchLongContextPricing(billableNormalizedUsage, resolvedPricing.priceData)?.pricing ??
-            null;
           const cost = calculateRequestCost(
             billableNormalizedUsage,
             resolvedPricing.priceData,
@@ -7693,7 +7758,7 @@ async function trackCostToRedis(
   usage: UsageMetrics | null,
   billing: BillingComputeInputs,
   pricingOverrides?: {
-    resolvedPricing?: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>> | null;
+    resolvedPricing?: ResolvedPricing | null;
     longContextPricing?: ResolvedLongContextPricing | null;
   },
   eventContext?: CostTrackingEventContext

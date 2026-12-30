@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   SIGNED_ADMIN_SESSION_TOKEN_PREFIX,
   createSignedAdminSessionToken,
@@ -78,6 +78,18 @@ describe("signed admin session token", () => {
         now: now + 60_001,
       })
     ).resolves.toBe(false);
+  });
+
+  it("does not accept a session that expires before verification completes", async () => {
+    const token = await createSignedAdminSessionToken({ adminToken, ttlSeconds: 1, now });
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now + 999);
+    try {
+      const pending = verifySignedAdminSessionToken(token, { adminToken, maxTtlSeconds: 1 });
+      clock.mockReturnValue(now + 1000);
+      await expect(pending).resolves.toBe(false);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("rejects a token issued too far in the future", async () => {
