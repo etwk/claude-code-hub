@@ -471,6 +471,16 @@ describe("video reservation budgets", () => {
         ('first', 3, 5, 32, '2026-03-19', 'blocked', false, '/v1/messages'),
         ('first', 3, 5, 32, '2026-03-19', NULL, false, '/v1/messages/count_tokens/'),
         ('other', 7, 9, 64, '2026-03-19', NULL, false, '/v1/videos');
+      CREATE VIEW usage_cost_hourly AS
+        WITH scopes(scope) AS (VALUES ('key'), ('user'), ('provider'))
+        SELECT scope, CAST(CASE scope WHEN 'key' THEN key WHEN 'user' THEN user_id
+          ELSE final_provider_id END AS text) AS owner,
+          strftime('%Y-%m-%dT%H:00:00.000Z', created_at) AS bucket,
+          endpoint IN ('/v1/videos', '/v1/music') AS is_job, SUM(cost_usd) AS cost_usd
+        FROM usage_ledger CROSS JOIN scopes
+        WHERE blocked_by IS NULL AND NOT is_replay AND (endpoint IS NULL OR
+          lower(rtrim(endpoint, '/')) NOT IN ('/v1/messages/count_tokens', '/v1/responses/compact'))
+        GROUP BY scope, owner, bucket, is_job;
     `);
   });
 
@@ -499,8 +509,9 @@ describe("video reservation budgets", () => {
   );
 
   it("sends the key's own string to its ledger sum, so Postgres plans for that key", async () => {
-    // A key read by subquery is unknown when Postgres plans, which scanned the whole ledger.
+    // A partial reset hour still needs the raw index with the authenticated key bound.
     actor.key.limitTotalUsd = 100;
+    actor.key.costResetAt = new Date("2026-03-19T10:15:00Z");
     const execute = vi.spyOn(tx, "execute");
     await expect(admit()).resolves.toBeUndefined();
     const ledger = execute.mock.calls
