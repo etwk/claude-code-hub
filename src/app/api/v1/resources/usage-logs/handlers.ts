@@ -1,7 +1,8 @@
 import type { Context } from "hono";
 import type { ActionResult } from "@/actions/types";
-import type { UsageLogsExportDownload } from "@/actions/usage-logs";
+import { startUsageLogsExport } from "@/actions/usage-logs";
 import { callAction } from "@/lib/api/v1/_shared/action-bridge";
+import { API_VERSION_HEADER, MANAGEMENT_API_VERSION } from "@/lib/api/v1/_shared/constants";
 import {
   createProblemResponse,
   fromZodError,
@@ -16,6 +17,8 @@ import {
   UsageLogsExportCreateSchema,
   UsageLogsQuerySchema,
 } from "@/lib/api/v1/schemas/usage-logs";
+import { openUsageLogsExportDownload } from "@/lib/usage-logs/export/jobs";
+import { openUsageLogsSyncCsv } from "@/lib/usage-logs/export/sync-csv";
 
 export async function listUsageLogs(c: Context): Promise<Response> {
   const query = parseUsageLogsQuery(c);
@@ -85,11 +88,9 @@ export async function suggestSessionIds(c: Context): Promise<Response> {
 export async function createUsageLogsExport(c: Context): Promise<Response> {
   const body = await parseHonoJsonBody(c, UsageLogsExportCreateSchema);
   if (!body.ok) return body.response;
-  const actions = await import("@/actions/usage-logs");
   const preferAsync = (c.req.header("prefer") ?? "").toLowerCase().includes("respond-async");
 
-  // XLSX is assembled in-memory from every matching row, so it is only offered
-  // via the async job flow (sync exports always return CSV).
+  // Preserve the synchronous CSV JSON envelope and async-only XLSX contract.
   if (!preferAsync && body.data.format === "xlsx") {
     return createProblemResponse({
       status: 400,
@@ -99,20 +100,31 @@ export async function createUsageLogsExport(c: Context): Promise<Response> {
     });
   }
 
-  const result = preferAsync
-    ? await callAction(c, actions.startUsageLogsExport, [body.data] as never[], c.get("auth"))
-    : await callAction(c, actions.exportUsageLogs, [body.data] as never[], c.get("auth"));
-  if (!result.ok) return actionError(c, result);
-
   if (preferAsync) {
-    const jobId = (result.data as { jobId: string }).jobId;
+    const result = await callAction(c, startUsageLogsExport, [body.data] as never[], c.get("auth"));
+    if (!result.ok) return actionError(c, result);
+    const { jobId } = result.data;
     return jsonResponse(
       { jobId, status: "queued", statusUrl: `/api/v1/usage-logs/exports/${jobId}` },
       { status: 202, headers: { Location: `/api/v1/usage-logs/exports/${jobId}` } }
     );
   }
 
-  return jsonResponse({ csv: result.data });
+  const result = await callAction(
+    c,
+    openUsageLogsSyncCsv,
+    [body.data, c.req.raw.signal] as never[],
+    c.get("auth")
+  );
+  return result.ok
+    ? new Response(result.data.body, {
+        headers: {
+          "Content-Type": "application/json",
+          [API_VERSION_HEADER]: MANAGEMENT_API_VERSION,
+          "Content-Length": String(result.data.bytes),
+        },
+      })
+    : actionError(c, result);
 }
 
 export async function getUsageLogsExportStatus(c: Context): Promise<Response> {
@@ -128,27 +140,28 @@ export async function getUsageLogsExportStatus(c: Context): Promise<Response> {
 export async function downloadUsageLogsExport(c: Context): Promise<Response> {
   const params = parseJobParams(c);
   if (params instanceof Response) return params;
-  const actions = await import("@/actions/usage-logs");
-  const result = await callAction(
-    c,
-    actions.downloadUsageLogsExport,
-    [params.jobId] as never[],
-    c.get("auth")
-  );
-  if (!result.ok) return actionError(c, result);
-  const download = result.data as UsageLogsExportDownload;
-  const isXlsx = download.format === "xlsx";
-  const body =
-    download.encoding === "base64" ? Buffer.from(download.content, "base64") : download.content;
-  const contentType = isXlsx
-    ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    : "text/csv; charset=utf-8";
-  return new Response(body, {
-    headers: {
-      "Content-Type": contentType,
-      "Content-Disposition": `attachment; filename="${download.filename}"`,
-    },
-  });
+  try {
+    const result = await callAction(
+      c,
+      openUsageLogsExportDownload,
+      [params.jobId, c.req.raw.signal] as never[],
+      c.get("auth")
+    );
+    if (!result.ok) return actionError(c, result);
+    const download = result.data;
+    return new Response(download.body, {
+      headers: {
+        "Content-Type":
+          download.format === "xlsx"
+            ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            : "text/csv; charset=utf-8",
+        "Content-Disposition": `attachment; filename="${download.filename}"`,
+        "Content-Length": String(download.bytes),
+      },
+    });
+  } catch {
+    return actionError(c, { ok: false, error: "Failed to download export" });
+  }
 }
 
 function parseUsageLogsQuery(c: Context): UsageLogsActionQueryInput | Response {

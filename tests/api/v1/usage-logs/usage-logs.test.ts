@@ -10,10 +10,10 @@ const getModelListMock = vi.hoisted(() => vi.fn());
 const getStatusCodeListMock = vi.hoisted(() => vi.fn());
 const getEndpointListMock = vi.hoisted(() => vi.fn());
 const getUsageLogSessionIdSuggestionsMock = vi.hoisted(() => vi.fn());
-const exportUsageLogsMock = vi.hoisted(() => vi.fn());
+const openUsageLogsSyncCsvMock = vi.hoisted(() => vi.fn());
 const startUsageLogsExportMock = vi.hoisted(() => vi.fn());
 const getUsageLogsExportStatusMock = vi.hoisted(() => vi.fn());
-const downloadUsageLogsExportMock = vi.hoisted(() => vi.fn());
+const openUsageLogsExportDownloadMock = vi.hoisted(() => vi.fn());
 
 vi.mock("@/lib/auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/auth")>();
@@ -29,10 +29,16 @@ vi.mock("@/actions/usage-logs", () => ({
   getStatusCodeList: getStatusCodeListMock,
   getEndpointList: getEndpointListMock,
   getUsageLogSessionIdSuggestions: getUsageLogSessionIdSuggestionsMock,
-  exportUsageLogs: exportUsageLogsMock,
   startUsageLogsExport: startUsageLogsExportMock,
   getUsageLogsExportStatus: getUsageLogsExportStatusMock,
-  downloadUsageLogsExport: downloadUsageLogsExportMock,
+}));
+
+vi.mock("@/lib/usage-logs/export/jobs", () => ({
+  openUsageLogsExportDownload: openUsageLogsExportDownloadMock,
+}));
+
+vi.mock("@/lib/usage-logs/export/sync-csv", () => ({
+  openUsageLogsSyncCsv: openUsageLogsSyncCsvMock,
 }));
 
 const { callV1Route } = await import("../test-utils");
@@ -73,7 +79,13 @@ describe("v1 usage log endpoints", () => {
       ok: true,
       data: ["session-a"],
     });
-    exportUsageLogsMock.mockResolvedValue({ ok: true, data: "Time,Model\nnow,claude" });
+    openUsageLogsSyncCsvMock.mockImplementation(async () => {
+      const content = JSON.stringify({ csv: "Time,Model\nnow,claude" });
+      return {
+        ok: true,
+        data: { body: new Response(content).body, bytes: Buffer.byteLength(content) },
+      };
+    });
     startUsageLogsExportMock.mockResolvedValue({ ok: true, data: { jobId: "job-1" } });
     getUsageLogsExportStatusMock.mockResolvedValue({
       ok: true,
@@ -85,14 +97,17 @@ describe("v1 usage log endpoints", () => {
         progressPercent: 100,
       },
     });
-    downloadUsageLogsExportMock.mockResolvedValue({
-      ok: true,
-      data: {
-        content: "Time,Model\nnow,claude",
-        encoding: "utf8",
-        format: "csv",
-        filename: "usage-logs-job-1.csv",
-      },
+    openUsageLogsExportDownloadMock.mockImplementation(async () => {
+      const content = "Time,Model\nnow,claude";
+      return {
+        ok: true,
+        data: {
+          body: new Response(content).body,
+          bytes: Buffer.byteLength(content),
+          format: "csv",
+          filename: "usage-logs-job-1.csv",
+        },
+      };
     });
   });
 
@@ -412,7 +427,10 @@ describe("v1 usage log endpoints", () => {
     });
     expect(sync.response.status).toBe(200);
     expect(sync.json).toEqual({ csv: "Time,Model\nnow,claude" });
-    expect(exportUsageLogsMock).toHaveBeenCalledWith({ model: "claude", format: "csv" });
+    expect(openUsageLogsSyncCsvMock).toHaveBeenCalledWith(
+      { model: "claude", format: "csv" },
+      expect.any(AbortSignal)
+    );
 
     const asyncJob = await callV1Route({
       method: "POST",
@@ -463,11 +481,12 @@ describe("v1 usage log endpoints", () => {
     expect(asyncXlsx.response.status).toBe(202);
     expect(startUsageLogsExportMock).toHaveBeenCalledWith({ model: "claude", format: "xlsx" });
 
-    downloadUsageLogsExportMock.mockResolvedValueOnce({
+    const bytes = Buffer.from("PK-xlsx-bytes");
+    openUsageLogsExportDownloadMock.mockResolvedValueOnce({
       ok: true,
       data: {
-        content: Buffer.from("PK-xlsx-bytes").toString("base64"),
-        encoding: "base64",
+        body: new Response(bytes).body,
+        bytes: bytes.length,
         format: "xlsx",
         filename: "usage-logs-job-1.xlsx",
       },
@@ -480,6 +499,7 @@ describe("v1 usage log endpoints", () => {
     expect(download.response.status).toBe(200);
     expect(download.response.headers.get("content-type")).toContain("spreadsheetml.sheet");
     expect(download.response.headers.get("content-disposition")).toContain(".xlsx");
+    expect(download.text).toBe("PK-xlsx-bytes");
   });
 
   test("returns problem+json for action failures and documents paths", async () => {

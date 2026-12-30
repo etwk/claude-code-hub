@@ -5,6 +5,7 @@ import {
   getUsageLogsExportStatus,
   startUsageLogsExport,
 } from "@/actions/usage-logs";
+import { exportResultStore, exportStatusStore, exportTestRedis } from "./usage-logs-export-fixture";
 
 const {
   getSessionMock,
@@ -19,8 +20,6 @@ const {
   findUsageLogsBatchMock: vi.fn(),
   findUsageLogsStatsMock: vi.fn(),
 }));
-const exportStatusStore = new Map<string, unknown>();
-const exportCsvStore = new Map<string, string>();
 
 vi.mock("@/lib/auth", () => {
   return {
@@ -32,49 +31,7 @@ vi.mock("@/lib/utils/timezone", () => ({
   resolveSystemTimezone: vi.fn(async () => "UTC"),
 }));
 
-vi.mock("@/lib/redis/redis-kv-store", () => ({
-  RedisKVStore: class MockRedisKVStore<T> {
-    private readonly prefix: string;
-
-    constructor(options: { prefix: string }) {
-      this.prefix = options.prefix;
-    }
-
-    async set(key: string, value: T) {
-      if (this.prefix.includes(":status:")) {
-        exportStatusStore.set(key, value);
-      } else {
-        exportCsvStore.set(key, value as string);
-      }
-      return true;
-    }
-
-    async get(key: string) {
-      if (this.prefix.includes(":status:")) {
-        return (exportStatusStore.get(key) as T | undefined) ?? null;
-      }
-      return ((exportCsvStore.get(key) as T | undefined) ?? null) as T | null;
-    }
-
-    async getAndDelete(key: string) {
-      if (this.prefix.includes(":status:")) {
-        const value = (exportStatusStore.get(key) as T | undefined) ?? null;
-        exportStatusStore.delete(key);
-        return value;
-      }
-      const value = ((exportCsvStore.get(key) as T | undefined) ?? null) as T | null;
-      exportCsvStore.delete(key);
-      return value;
-    }
-
-    async delete(key: string) {
-      if (this.prefix.includes(":status:")) {
-        return exportStatusStore.delete(key);
-      }
-      return exportCsvStore.delete(key);
-    }
-  },
-}));
+vi.mock("@/lib/redis/client", () => ({ getRedisClient: () => exportTestRedis }));
 
 vi.mock("@/repository/usage-logs", () => {
   return {
@@ -161,7 +118,7 @@ describe("Usage logs CSV export retryCount", () => {
     vi.clearAllMocks();
     vi.useRealTimers();
     exportStatusStore.clear();
-    exportCsvStore.clear();
+    exportResultStore.clear();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
     countUsageLogsForExportMock.mockResolvedValue(0);
     findUsageLogsBatchMock.mockResolvedValue({ logs: [], nextCursor: null, hasMore: false });
@@ -415,7 +372,7 @@ describe("Usage logs CSV export retryCount", () => {
       ok: false,
       error: "Export job not found or expired",
     });
-    expect(exportCsvStore.size).toBe(0);
+    expect(exportResultStore.size).toBe(0);
   });
 
   test("startUsageLogsExport: 异步导出任务完成后可轮询并下载", async () => {
