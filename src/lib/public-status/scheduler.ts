@@ -1,3 +1,4 @@
+import type Redis from "ioredis";
 import { logger } from "@/lib/logger";
 import {
   acquireLeaderLock,
@@ -7,15 +8,18 @@ import {
   startLeaderLockKeepAlive,
 } from "@/lib/provider-endpoints/leader-lock";
 import { getRedisClient } from "@/lib/redis";
-import { scanPattern } from "@/lib/redis/scan-helper";
 import { readCurrentInternalPublicStatusConfigSnapshot } from "./config-snapshot";
+import {
+  acknowledgePublicStatusHint,
+  listPublicStatusHints,
+  readPublicStatusHint,
+} from "./pending-hints";
 import { rebuildPublicStatusProjection } from "./rebuild-worker";
-import { buildPublicStatusManifestKey, PUBLIC_STATUS_REDIS_PREFIX } from "./redis-contract";
+import { buildPublicStatusManifestKey } from "./redis-contract";
 
 const LOCK_KEY = "locks:public-status-rebuild-scheduler";
 const TICK_INTERVAL_MS = 30_000;
 const LOCK_TTL_MS = 30_000;
-const REBUILD_HINT_PATTERN = `${PUBLIC_STATUS_REDIS_PREFIX}:rebuild-hint:*`;
 
 const schedulerState = globalThis as unknown as {
   __CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_STARTED__?: boolean;
@@ -25,21 +29,6 @@ const schedulerState = globalThis as unknown as {
   __CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_STOP_REQUESTED__?: boolean;
   __CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_CURRENT_PROMISE__?: Promise<void>;
 };
-
-function parseRebuildHintKey(
-  key: string
-): { hintKey: string; intervalMinutes: number; rangeHours: number } | null {
-  const match = key.match(/rebuild-hint:(\d+)m:(\d+)h$/);
-  if (!match) {
-    return null;
-  }
-
-  return {
-    hintKey: key,
-    intervalMinutes: Number(match[1]),
-    rangeHours: Number(match[2]),
-  };
-}
 
 async function ensureLeaderLock(): Promise<boolean> {
   const current = schedulerState.__CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_LOCK__;
@@ -62,17 +51,10 @@ async function ensureLeaderLock(): Promise<boolean> {
   return true;
 }
 
-async function collectTargets(): Promise<
-  Array<{ intervalMinutes: number; rangeHours: number; hintKey?: string }>
-> {
-  const redis = getRedisClient({ allowWhenRateLimitDisabled: true });
-  if (redis?.status !== "ready") {
-    return [];
-  }
-
+async function collectTargets(redis: Redis) {
   const targets = new Map<
     string,
-    { intervalMinutes: number; rangeHours: number; hintKey?: string }
+    { intervalMinutes: number; rangeHours: number; hintKey?: string; needsDefaultRebuild?: boolean }
   >();
   const configSnapshot = await readCurrentInternalPublicStatusConfigSnapshot({ redis });
   if (configSnapshot && configSnapshot.groups.length > 0) {
@@ -82,48 +64,31 @@ async function collectTargets(): Promise<
       rangeHours: configSnapshot.defaultRangeHours,
     });
     const manifestRaw = await redis.get(manifestKey);
-    if (!manifestRaw) {
-      const key = `${configSnapshot.defaultIntervalMinutes}:${configSnapshot.defaultRangeHours}`;
-      targets.set(key, {
-        intervalMinutes: configSnapshot.defaultIntervalMinutes,
-        rangeHours: configSnapshot.defaultRangeHours,
-      });
-    } else {
-      let manifest: {
-        freshUntil?: string;
-        configVersion?: string;
-      } = {};
+    type ManifestFreshness = { freshUntil?: string; configVersion?: string };
+    let manifest: ManifestFreshness | null = null;
+    if (manifestRaw) {
       try {
-        manifest = JSON.parse(manifestRaw) as typeof manifest;
+        manifest = JSON.parse(manifestRaw) as ManifestFreshness | null;
       } catch {
         // 视为 manifest 损坏，按缺失/过期处理。
       }
-      if (
-        manifest.configVersion !== configSnapshot.configVersion ||
-        !manifest.freshUntil ||
-        Date.now() >= Date.parse(manifest.freshUntil)
-      ) {
-        const key = `${configSnapshot.defaultIntervalMinutes}:${configSnapshot.defaultRangeHours}`;
-        targets.set(key, {
-          intervalMinutes: configSnapshot.defaultIntervalMinutes,
-          rangeHours: configSnapshot.defaultRangeHours,
-        });
-      }
+    }
+    if (
+      manifest?.configVersion !== configSnapshot.configVersion ||
+      !manifest.freshUntil ||
+      Date.now() >= Date.parse(manifest.freshUntil)
+    ) {
+      targets.set(`${configSnapshot.defaultIntervalMinutes}:${configSnapshot.defaultRangeHours}`, {
+        intervalMinutes: configSnapshot.defaultIntervalMinutes,
+        rangeHours: configSnapshot.defaultRangeHours,
+        needsDefaultRebuild: true,
+      });
     }
   }
 
-  const hintKeys = await scanPattern(redis, REBUILD_HINT_PATTERN, 100);
-  for (const hintKey of hintKeys) {
-    const parsed = parseRebuildHintKey(hintKey);
-    if (!parsed) {
-      continue;
-    }
-
-    targets.set(`${parsed.intervalMinutes}:${parsed.rangeHours}`, {
-      intervalMinutes: parsed.intervalMinutes,
-      rangeHours: parsed.rangeHours,
-      hintKey: parsed.hintKey,
-    });
+  for (const target of await listPublicStatusHints(redis)) {
+    const key = `${target.intervalMinutes}:${target.rangeHours}`;
+    targets.set(key, { ...targets.get(key), ...target });
   }
 
   return [...targets.values()];
@@ -149,10 +114,11 @@ async function runCycle(): Promise<void> {
       return;
     }
 
-    const isLeader = await ensureLeaderLock();
-    if (!isLeader) {
+    if (!(await ensureLeaderLock())) {
       return;
     }
+    const lock = schedulerState.__CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_LOCK__;
+    if (!lock) return;
 
     stopKeepAlive = startLeaderLockKeepAlive({
       getLock: () => schedulerState.__CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_LOCK__,
@@ -167,21 +133,24 @@ async function runCycle(): Promise<void> {
       },
     }).stop;
 
-    const targets = await collectTargets();
+    const stopped = () =>
+      leadershipLost || schedulerState.__CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_STOP_REQUESTED__;
+    const targets = await collectTargets(redis);
     for (const target of targets) {
-      if (leadershipLost || schedulerState.__CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_STOP_REQUESTED__) {
-        break;
-      }
+      if (stopped()) break;
+
+      const observed = target.hintKey ? await readPublicStatusHint(redis, target.hintKey) : null;
+      if (stopped()) break;
+      if (!observed && !target.needsDefaultRebuild) continue;
+
       const result = await rebuildPublicStatusProjection({
         intervalMinutes: target.intervalMinutes,
         rangeHours: target.rangeHours,
         redis,
       });
-      if (schedulerState.__CCH_PUBLIC_STATUS_REBUILD_SCHEDULER_STOP_REQUESTED__) {
-        break;
-      }
-      if (result.status === "updated" && target.hintKey) {
-        await redis.del(target.hintKey);
+      if (stopped()) break;
+      if (result.status === "updated" && target.hintKey && observed) {
+        await acknowledgePublicStatusHint(redis, target.hintKey, observed, lock);
       }
     }
   } catch (error) {
