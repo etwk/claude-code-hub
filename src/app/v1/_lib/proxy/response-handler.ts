@@ -39,6 +39,7 @@ import { isSSEText, parseSSEData } from "@/lib/utils/sse";
 import {
   detectUpstreamErrorFromSseOrJsonText,
   inferUpstreamErrorStatusCodeFromText,
+  type UpstreamErrorDetectionResult,
 } from "@/lib/utils/upstream-error-detection";
 import {
   addMessageRequestHedgeLoserCost,
@@ -49,6 +50,7 @@ import {
   updateMessageRequestWinnerCost,
 } from "@/repository/message";
 import type { HedgeLoserBilling, StoredCostBreakdown } from "@/types/cost-breakdown";
+import type { ParsedSSEEvent } from "@/types/message";
 import type { Provider } from "@/types/provider";
 import type { SessionUsageUpdate } from "@/types/session";
 import type { LongContextPricingSpecialSetting } from "@/types/special-settings";
@@ -1256,44 +1258,129 @@ function getRequestedCodexServiceTier(
   return typeof request.service_tier === "string" ? request.service_tier : null;
 }
 
-export function parseServiceTierFromResponseText(responseText: string): string | null {
-  let lastSeenServiceTier: string | null = null;
+export type ParsedResponseUsage = {
+  usageRecord: Record<string, unknown> | null;
+  usageMetrics: UsageMetrics | null;
+};
 
-  const applyValue = (value: unknown) => {
-    if (typeof value === "string" && value.trim()) {
-      lastSeenServiceTier = value.trim();
+type GeminiChunkEvidence = ParsedResponseUsage & {
+  hasMarker: boolean;
+  hasProtocolError: boolean;
+  hasTerminalUsage: boolean;
+};
+
+type ParsedResponseJson = { value: unknown } | { error: unknown };
+
+/** Lazy, finalization-local views of one captured body, never of the live stream. */
+class ResponseBodyEvidence {
+  private sse?: boolean;
+  private events?: readonly ParsedSSEEvent[];
+  private gemini?: GeminiChunkEvidence;
+  private json?: ParsedResponseJson;
+  private trimmedJson?: ParsedResponseJson;
+  private upstreamError?: UpstreamErrorDetectionResult;
+
+  constructor(readonly text: string) {}
+
+  get isSse(): boolean {
+    return (this.sse ??= isSSEText(this.text));
+  }
+
+  get sseEvents(): readonly ParsedSSEEvent[] {
+    return (this.events ??= parseSSEData(this.text));
+  }
+
+  // Gemini's loose SSE / NDJSON fallback has different frame boundaries. Retain
+  // only its accounting and terminal evidence, not all of its parsed payloads.
+  get geminiChunks(): GeminiChunkEvidence {
+    if (this.gemini) return this.gemini;
+    const evidence: GeminiChunkEvidence = {
+      usageRecord: null,
+      usageMetrics: null,
+      hasMarker: false,
+      hasProtocolError: false,
+      hasTerminalUsage: false,
+    };
+    const trimmed = this.text.trim();
+    for (const candidate of extractJsonChunks(this.text)) {
+      let value: unknown;
+      try {
+        value = candidate === trimmed ? this.readJson(trimmed) : JSON.parse(candidate);
+      } catch {
+        // A malformed/incomplete chunk cannot supply evidence for finalization.
+        continue;
+      }
+      if (!isRecord(value)) continue;
+      evidence.hasProtocolError ||= isDiscoveryProtocolErrorPayload(value);
+      evidence.hasMarker ||= hasGeminiCompletionMarker(value);
+      evidence.hasTerminalUsage ||= hasGeminiTerminalUsage(value);
+      const payload = isRecord(value.response) ? value.response : value;
+      const usage = isRecord(payload.usageMetadata)
+        ? payload.usageMetadata
+        : isRecord(payload.usage)
+          ? payload.usage
+          : null;
+      const metrics = usage && extractUsageMetrics(usage);
+      if (metrics) {
+        evidence.usageRecord = usage;
+        evidence.usageMetrics = metrics;
+      }
     }
+    return (this.gemini = evidence);
+  }
+
+  // The detector passes trim()'d input, whose non-JSON whitespace must not
+  // make an otherwise invalid raw body valid for the accounting readers.
+  readJson(text = this.text): unknown {
+    let useRawSlot = text === this.text;
+    if (!useRawSlot) {
+      let start = 0;
+      let end = this.text.length;
+      while (start < end && " \r\n\t".includes(this.text.charAt(start))) start++;
+      while (end > start && " \r\n\t".includes(this.text.charAt(end - 1))) end--;
+      useRawSlot = end - start === text.length;
+    }
+    let result = useRawSlot ? this.json : this.trimmedJson;
+    if (!result) {
+      try {
+        result = { value: JSON.parse(text) as unknown };
+      } catch (error) {
+        result = { error };
+      }
+      if (useRawSlot) this.json = result;
+      else this.trimmedJson = result;
+    }
+    if ("error" in result) throw result.error;
+    return result.value;
+  }
+
+  detectUpstreamError(): UpstreamErrorDetectionResult {
+    return (this.upstreamError ??= detectUpstreamErrorFromSseOrJsonText(this.text, {}, this));
+  }
+}
+
+export function parseServiceTierFromResponseText(responseText: string): string | null {
+  return parseServiceTier(new ResponseBodyEvidence(responseText));
+}
+
+function parseServiceTier(body: ResponseBodyEvidence): string | null {
+  let lastSeenServiceTier: string | null = null;
+  const readTier = (value: unknown) => (typeof value === "string" ? value.trim() : "");
+  const applyTier = (value: unknown) => {
+    if (!isRecord(value)) return;
+    const nested = isRecord(value.response) ? value.response.service_tier : null;
+    lastSeenServiceTier = readTier(nested) || readTier(value.service_tier) || lastSeenServiceTier;
   };
 
-  try {
-    const parsedValue = JSON.parse(responseText);
-    if (parsedValue && typeof parsedValue === "object" && !Array.isArray(parsedValue)) {
-      const parsed = parsedValue as Record<string, unknown>;
-      applyValue(parsed.service_tier);
-      if (parsed.response && typeof parsed.response === "object") {
-        applyValue((parsed.response as Record<string, unknown>).service_tier);
-      }
-    }
-  } catch {
-    // ignore, fallback to SSE parsing below
-  }
-
-  if (lastSeenServiceTier) {
-    return lastSeenServiceTier;
-  }
-
-  if (isSSEText(responseText)) {
-    const events = parseSSEData(responseText);
-    for (const event of events) {
-      if (!event.data || typeof event.data !== "object") continue;
-      const data = event.data as Record<string, unknown>;
-      applyValue(data.service_tier);
-      if (data.response && typeof data.response === "object") {
-        applyValue((data.response as Record<string, unknown>).service_tier);
-      }
+  if (body.isSse) {
+    for (const event of body.sseEvents) applyTier(event.data);
+  } else {
+    try {
+      applyTier(body.readJson());
+    } catch {
+      // A malformed JSON response cannot report a service tier.
     }
   }
-
   return lastSeenServiceTier;
 }
 
@@ -1500,6 +1587,16 @@ function hasGeminiCompletionMarker(data: unknown): boolean {
   );
 }
 
+function hasGeminiTerminalUsage(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  const payload = isRecord(value.response) ? value.response : value;
+  return (
+    hasGeminiCompletionMarker(payload) &&
+    (hasPositiveOutputTokens(extractUsageMetrics(payload.usageMetadata)) ||
+      hasPositiveOutputTokens(extractUsageMetrics(payload.usage)))
+  );
+}
+
 /**
  * 判断流式响应文本中是否存在“与格式匹配的终止完成标记”，用以区分
  * “上游已完整结束（仅客户端先断开）”与“流被客户端中断而截断”。
@@ -1508,11 +1605,11 @@ function hasGeminiCompletionMarker(data: unknown): boolean {
  * Gemini 在中间事件即带 usageMetadata，截断流同样会出现正向 token。
  */
 function inspectStreamCompletion(
-  text: string,
+  body: ResponseBodyEvidence,
   format: ProxySession["originalFormat"],
   pathname?: string
 ): { hasMarker: boolean; hasProtocolError: boolean; sawIncomplete: boolean } {
-  const events = parseSSEData(text);
+  const events = body.sseEvents;
   if (mapProviderTypeToFamily(undefined, pathname) === "gemini-interactions") {
     return {
       hasMarker: events.some((event) => isCleanInteractionsCompletion(event.event, event.data)),
@@ -1525,21 +1622,10 @@ function inspectStreamCompletion(
       ),
     };
   }
-  const payloads: unknown[] = events.map((event) => event.data);
-
-  // Native Gemini passthrough is NDJSON rather than SSE. Reuse the shared
-  // structured stream extractor so a valid finishReason can authorize Sticky.
-  if (format === "gemini" || format === "gemini-cli") {
-    for (const candidate of extractJsonChunks(text)) {
-      try {
-        payloads.push(JSON.parse(candidate) as unknown);
-      } catch {
-        // Malformed or incomplete JSON cannot establish completion.
-      }
-    }
-  }
-
-  const hasProtocolError = payloads.some(isDiscoveryProtocolErrorPayload);
+  // Native Gemini can use NDJSON instead of SSE. Keep the legacy chunk fallback.
+  const chunks = format === "gemini" || format === "gemini-cli" ? body.geminiChunks : null;
+  const hasProtocolError =
+    events.some((event) => isDiscoveryProtocolErrorPayload(event.data)) || chunks?.hasProtocolError;
   if (hasProtocolError) {
     return { hasMarker: false, hasProtocolError: true, sawIncomplete: false };
   }
@@ -1587,7 +1673,9 @@ function inspectStreamCompletion(
     case "gemini":
     case "gemini-cli":
       return {
-        hasMarker: payloads.some(hasGeminiCompletionMarker),
+        hasMarker:
+          events.some((event) => hasGeminiCompletionMarker(event.data)) ||
+          chunks?.hasMarker === true,
         hasProtocolError: false,
         sawIncomplete: false,
       };
@@ -1598,11 +1686,11 @@ export function hasStreamCompletionMarker(
   text: string,
   format: ProxySession["originalFormat"]
 ): boolean {
-  return inspectStreamCompletion(text, format).hasMarker;
+  return inspectStreamCompletion(new ResponseBodyEvidence(text), format).hasMarker;
 }
 
 function hasReplayCompletionMarker(
-  text: string,
+  body: ResponseBodyEvidence,
   format: ProxySession["originalFormat"],
   pathname: string
 ): boolean {
@@ -1610,23 +1698,23 @@ function hasReplayCompletionMarker(
     format !== "openai" ||
     mapProviderTypeToFamily(undefined, pathname) === "gemini-interactions"
   ) {
-    return inspectStreamCompletion(text, format, pathname).hasMarker;
+    return inspectStreamCompletion(body, format, pathname).hasMarker;
   }
 
   // finish_reason 证明语义完成，但 OpenAI Chat 仍可能在随后发送 usage 与 [DONE]。
   // Replay 只有读到客户端可见的 wire 终止标记后才允许发布 completed。
-  return parseSSEData(text).some(
+  return body.sseEvents.some(
     (event) =>
       event.event === "message" && typeof event.data === "string" && event.data.trim() === "[DONE]"
   );
 }
 
 function hasTerminalStreamUsageEvidence(
-  text: string,
+  body: ResponseBodyEvidence,
   format: ProxySession["originalFormat"],
   hasCompletionMarker: boolean
 ): boolean {
-  const events = parseSSEData(text);
+  const events = body.sseEvents;
   const hasPositiveUsage = (value: unknown): boolean =>
     hasPositiveOutputTokens(extractUsageMetrics(value));
 
@@ -1664,24 +1752,11 @@ function hasTerminalStreamUsageEvidence(
       return hasTerminalUsage && hasCompletionMarker;
     }
     case "gemini":
-    case "gemini-cli": {
-      const payloads: unknown[] = events.map((event) => event.data);
-      for (const candidate of extractJsonChunks(text)) {
-        try {
-          payloads.push(JSON.parse(candidate) as unknown);
-        } catch {
-          // 不完整 JSON 不能建立终态 usage 证据。
-        }
-      }
-      return payloads.some((value) => {
-        if (!isRecord(value)) return false;
-        const payload = isRecord(value.response) ? value.response : value;
-        return (
-          hasGeminiCompletionMarker(payload) &&
-          (hasPositiveUsage(payload.usageMetadata) || hasPositiveUsage(payload.usage))
-        );
-      });
-    }
+    case "gemini-cli":
+      return (
+        events.some((event) => hasGeminiTerminalUsage(event.data)) ||
+        body.geminiChunks.hasTerminalUsage
+      );
   }
 }
 
@@ -1690,7 +1765,7 @@ export async function resolveBillableUsageMetricsForCost(
   provider: Provider | null,
   usageMetrics: UsageMetrics | null,
   statusCode: number,
-  responseText?: string | null
+  responseBody?: string | ResponseBodyEvidence | null
 ): Promise<UsageMetrics | null> {
   if (isNonBillingUsageEndpoint(session)) {
     return null;
@@ -1737,10 +1812,12 @@ export async function resolveBillableUsageMetricsForCost(
     return usageMetrics;
   }
 
-  if (responseText !== undefined && responseText !== null) {
-    const detected = detectUpstreamErrorFromSseOrJsonText(responseText, {
-      maxJsonCharsForMessageCheck: 0,
-    });
+  if (responseBody != null) {
+    const options = { maxJsonCharsForMessageCheck: 0 };
+    const detected =
+      typeof responseBody === "string"
+        ? detectUpstreamErrorFromSseOrJsonText(responseBody, options)
+        : detectUpstreamErrorFromSseOrJsonText(responseBody.text, options, responseBody);
     if (detected.isError) {
       logger.warn("[CostCalculation] Skipping billing for fake-200 error payload", {
         code: detected.code,
@@ -1803,14 +1880,6 @@ type FinalizeDeferredStreamingResult = {
    * 以便与异步累加的输家费用共存而互不覆盖。
    */
   billHedgeLosers: boolean;
-  /**
-   * clientAbortCompleteSuccess 门控解析出的 usage（U11：drain 路径避免对同一份
-   * allContent 二次解析）。providerType 与调用方不一致时调用方需自行重新解析。
-   */
-  clientAbortGateUsage?: {
-    usageMetrics: UsageMetrics | null;
-    providerType: Provider["providerType"] | undefined;
-  };
   /** Circuit and Session side effects, committed after durable terminal details. */
   commitSideEffects?: () => Promise<void>;
   /** Attempt-scoped ref cleanup; idempotent via ProxySession ownership consumption. */
@@ -1850,7 +1919,7 @@ type FinalizeDeferredStreamingResult = {
  */
 function finalizeDeferredStreamingFinalizationIfNeeded(
   session: ProxySession,
-  allContent: string,
+  body: ResponseBodyEvidence,
   upstreamStatusCode: number,
   streamEndedNormally: boolean,
   clientAborted: boolean,
@@ -2070,8 +2139,12 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
   const hasDiscoveryBindingIntent =
     meta?.bindingIntent === "create" || meta?.bindingIntent === "renew";
   const parseResponseDiagnostics = session.getEndpointPolicy().kind !== "raw_passthrough";
-  const completionContent =
-    clientAborted && clientAbortSnapshot ? clientAbortSnapshot.text : allContent;
+  // Detached billing can include frames that did not arrive before the cancellation.
+  const completionBody =
+    clientAborted && clientAbortSnapshot && clientAbortSnapshot.text !== body.text
+      ? new ResponseBodyEvidence(clientAbortSnapshot.text)
+      : body;
+  const completionContent = completionBody.text;
   const completionObservation =
     clientAborted && clientAbortSnapshot
       ? protocolObservationFromMetering(clientAbortSnapshot)
@@ -2079,11 +2152,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
   const textCompletionInspection =
     parseResponseDiagnostics &&
     (!completionObservation || completionObservation.observationIncomplete)
-      ? inspectStreamCompletion(
-          completionContent,
-          session.originalFormat,
-          session.requestUrl.pathname
-        )
+      ? inspectStreamCompletion(completionBody, session.originalFormat, session.requestUrl.pathname)
       : null;
   const completionInspection = (() => {
     if (completionObservation) {
@@ -2147,7 +2216,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
         completionContent.trim().length > 0
       : streamEndedNormally);
   const bodyDetected = shouldDetectFake200
-    ? detectUpstreamErrorFromSseOrJsonText(completionContent)
+    ? completionBody.detectUpstreamError()
     : ({ isError: false } as const);
   const protocolFailure = parseResponseDiagnostics
     ? (completionObservation?.failure ?? null)
@@ -2167,7 +2236,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
   const successfulPostcommitMalformed =
     postcommitMalformed &&
     hasTerminalStreamUsageEvidence(
-      completionContent,
+      completionBody,
       session.originalFormat,
       completionInspection.hasMarker
     );
@@ -2205,36 +2274,16 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
         } as const)
       : bodyDetected;
   const hasAuthoritativeUpstreamFailure = detected.isError || upstreamStatusCode >= 400;
-  let clientAbortGateUsage: FinalizeDeferredStreamingResult["clientAbortGateUsage"];
-  const clientAbortCompleteSuccess = (() => {
-    if (!clientAborted || upstreamStatusCode < 200 || upstreamStatusCode >= 300) {
-      return false;
-    }
-    if (protocolFailure) return false;
-    if (completionInspection.sawIncomplete) return false;
-
-    const abortDetected = detectUpstreamErrorFromSseOrJsonText(completionContent);
-    if (abortDetected.isError) {
-      return false;
-    }
-
-    // Usage drained after cancellation remains billable evidence, not proof that
-    // the request completed before its caller disconnected.
-    if (!completionInspection.hasMarker) {
-      return false;
-    }
-
-    const { usageMetrics } = parseUsageFromResponseText(
-      allContent,
-      provider?.providerType,
-      session.requestUrl.pathname
-    );
-    clientAbortGateUsage = {
-      usageMetrics,
-      providerType: provider?.providerType,
-    };
-    return true;
-  })();
+  // Usage drained after cancellation remains billable evidence, not proof that
+  // the request completed before its caller disconnected.
+  const clientAbortCompleteSuccess =
+    clientAborted &&
+    upstreamStatusCode >= 200 &&
+    upstreamStatusCode < 300 &&
+    !protocolFailure &&
+    !completionInspection.sawIncomplete &&
+    completionInspection.hasMarker &&
+    !completionBody.detectUpstreamError().isError;
 
   const healthAttributionElapsedMs =
     meta?.healthAttemptStartedAtMonotonic == null
@@ -2314,7 +2363,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
   } else if (upstreamStatusCode >= 400) {
     effectiveStatusCode = upstreamStatusCode;
     if (parseResponseDiagnostics && completionContent.trim().length > 0) {
-      const upstreamError = detectUpstreamErrorFromSseOrJsonText(completionContent);
+      const upstreamError = completionBody.detectUpstreamError();
       errorMessage = upstreamError.isError ? upstreamError.code : `HTTP ${upstreamStatusCode}`;
     } else {
       errorMessage = `HTTP ${upstreamStatusCode}`;
@@ -2368,7 +2417,6 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
       providerIdForPersistence,
       isHedgeWinner,
       billHedgeLosers,
-      clientAbortGateUsage,
       commitSideEffects,
       finalizeAttemptResources: finalizeProviderSessionRef,
       allowAuxiliarySessionBinding,
@@ -2428,7 +2476,6 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
       providerIdForPersistence,
       isHedgeWinner,
       billHedgeLosers,
-      clientAbortGateUsage,
       commitSideEffects,
       finalizeAttemptResources: finalizeProviderSessionRef,
       allowAuxiliarySessionBinding,
@@ -2491,7 +2538,6 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
       providerIdForPersistence,
       isHedgeWinner,
       billHedgeLosers,
-      clientAbortGateUsage,
       commitSideEffects,
       finalizeAttemptResources: finalizeProviderSessionRef,
       allowAuxiliarySessionBinding,
@@ -2565,7 +2611,6 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
       providerIdForPersistence,
       isHedgeWinner,
       billHedgeLosers,
-      clientAbortGateUsage,
       commitSideEffects,
       finalizeAttemptResources: finalizeProviderSessionRef,
       allowAuxiliarySessionBinding,
@@ -2633,7 +2678,6 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
       providerIdForPersistence,
       isHedgeWinner,
       billHedgeLosers,
-      clientAbortGateUsage,
       commitSideEffects,
       finalizeAttemptResources: finalizeProviderSessionRef,
       allowAuxiliarySessionBinding,
@@ -2812,7 +2856,6 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
     providerIdForPersistence,
     isHedgeWinner,
     billHedgeLosers,
-    clientAbortGateUsage,
     commitSideEffects,
     finalizeAttemptResources: finalizeProviderSessionRef,
     allowAuxiliarySessionBinding,
@@ -2991,7 +3034,6 @@ export class ProxyResponseHandler {
       return createReplaySpoolIfOwner(session, targetResponse, "buffered");
     };
 
-    const responseForLog = speechAudio ? null : response.clone();
     const statusCode = response.status;
 
     let finalResponse = response;
@@ -3054,6 +3096,7 @@ export class ProxyResponseHandler {
         const runStatsTask = async () => {
           try {
             const responseText = await readResponseTextWithTaskActivity(responseForStats, taskId);
+            const body = new ResponseBodyEvidence(responseText);
 
             const sessionWithCleanup = session as typeof session & {
               clearResponseTimeout?: () => void;
@@ -3079,7 +3122,7 @@ export class ProxyResponseHandler {
             let errorMessageForFinalize: string | undefined;
             let commitProviderFailure: (() => Promise<void>) | undefined;
             if (statusCode >= 400) {
-              const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
+              const detected = body.detectUpstreamError();
               errorMessageForFinalize = detected.isError ? detected.code : `HTTP ${statusCode}`;
               const isResourceNotFound = statusCode === 404;
 
@@ -3123,7 +3166,7 @@ export class ProxyResponseHandler {
                 response.headers.get("content-type"),
                 responseText
               );
-              const replayDetected = detectUpstreamErrorFromSseOrJsonText(responseText);
+              const replayDetected = body.detectUpstreamError();
               if (
                 statusCode >= 200 &&
                 statusCode < 300 &&
@@ -3168,7 +3211,7 @@ export class ProxyResponseHandler {
             };
             const finalizedUsage = await finalizeRequestStats(
               session,
-              responseText,
+              body,
               statusCode,
               duration,
               errorMessageForFinalize,
@@ -3380,6 +3423,8 @@ export class ProxyResponseHandler {
       }
     }
 
+    const responseForLog = speechAudio ? null : response.clone();
+
     if (responseTransformFailed || speechAudio) {
       await abortReplayOwnership(
         session,
@@ -3554,6 +3599,7 @@ export class ProxyResponseHandler {
           ? await readResponseTextWithTaskActivity(responseForLog, taskId)
           : "";
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
+        const body = speechAudio ? null : new ResponseBodyEvidence(responseText);
 
         // ⭐ 响应体读取完成：清除响应超时定时器
         const sessionWithCleanup = session as typeof session & {
@@ -3590,12 +3636,12 @@ export class ProxyResponseHandler {
         }
         const postTerminalSideEffects: Array<() => Promise<void>> =
           speechAudio && response.ok ? finalizeSpeechAttempt(session, provider, statusCode) : [];
-        if (replaySpool) {
+        if (replaySpool && body) {
           const replayMalformedJson = isMalformedJsonResponseBody(
             finalResponse.headers.get("content-type"),
             clientVisibleResponseText
           );
-          const replayDetected = detectUpstreamErrorFromSseOrJsonText(responseText);
+          const replayDetected = body.detectUpstreamError();
           if (
             statusCode >= 200 &&
             statusCode < 300 &&
@@ -3617,16 +3663,11 @@ export class ProxyResponseHandler {
           }
         }
 
-        let usageMetrics = speechAudio
-          ? speechMetrics
-          : parseUsageFromResponseText(
-              responseText,
-              provider.providerType,
-              session.requestUrl.pathname
-            ).usageMetrics;
-        const actualServiceTier = speechAudio
-          ? null
-          : parseServiceTierFromResponseText(responseText);
+        let usageMetrics = body
+          ? parseUsage(body, provider.providerType, session.requestUrl.pathname).usageMetrics
+          : speechMetrics;
+        const actualServiceTier =
+          body && provider.providerType === "codex" ? parseServiceTier(body) : null;
         const codexPriorityBillingDecision = await resolveCodexPriorityBillingDecision(
           session,
           actualServiceTier
@@ -3652,7 +3693,7 @@ export class ProxyResponseHandler {
           provider,
           usageMetrics,
           statusCode,
-          speechAudio ? null : responseText
+          body
         );
 
         if (billableUsageMetrics) {
@@ -3661,6 +3702,7 @@ export class ProxyResponseHandler {
 
         // Codex: Extract prompt_cache_key and update session binding
         if (
+          body &&
           provider.providerType === "codex" &&
           statusCode >= 200 &&
           statusCode < 300 &&
@@ -3669,7 +3711,7 @@ export class ProxyResponseHandler {
           isSessionBindingMutationAllowed(session)
         ) {
           try {
-            const responseData = JSON.parse(responseText) as Record<string, unknown>;
+            const responseData = body.readJson() as Record<string, unknown>;
             const promptCacheKey = SessionManager.extractCodexPromptCacheKey(responseData);
             if (promptCacheKey) {
               const sessionId = session.sessionId;
@@ -3822,7 +3864,8 @@ export class ProxyResponseHandler {
         // 非200状态码处理：先构造审计链，durable details 后再更新熔断器。
         let terminalErrorMessage: string | undefined;
         if (statusCode >= 400) {
-          const detected = detectUpstreamErrorFromSseOrJsonText(responseText);
+          const detected =
+            body?.detectUpstreamError() ?? detectUpstreamErrorFromSseOrJsonText(responseText);
           const errorMessageForDb = detected.isError ? detected.code : `HTTP ${statusCode}`;
           terminalErrorMessage = errorMessageForDb;
           const isResourceNotFound = statusCode === 404;
@@ -4560,9 +4603,10 @@ export class ProxyResponseHandler {
               (passthroughClientDetached || !streamProtocolObserver) && clientAbortMeter
                 ? clientAbortMeter.finish()
                 : null;
-            const finalized = await finalizeDeferredStreamingFinalizationIfNeeded(
+            const body = new ResponseBodyEvidence(allContent);
+            const finalized = finalizeDeferredStreamingFinalizationIfNeeded(
               session,
-              allContent,
+              body,
               statusCode,
               streamEndedNormally,
               clientAborted,
@@ -4577,7 +4621,7 @@ export class ProxyResponseHandler {
             latestFinalizeAttemptResources = finalized.finalizeAttemptResources;
             const finalizedUsage = await finalizeRequestStats(
               session,
-              allContent,
+              body,
               finalized.effectiveStatusCode,
               duration,
               finalized.errorMessage ?? undefined,
@@ -4638,9 +4682,10 @@ export class ProxyResponseHandler {
                   ? clientAbortMeter.finish()
                   : null;
 
-              const finalized = await finalizeDeferredStreamingFinalizationIfNeeded(
+              const body = new ResponseBodyEvidence(allContent);
+              const finalized = finalizeDeferredStreamingFinalizationIfNeeded(
                 session,
-                allContent,
+                body,
                 statusCode,
                 false,
                 clientAborted,
@@ -4655,7 +4700,7 @@ export class ProxyResponseHandler {
 
               await finalizeRequestStats(
                 session,
-                allContent,
+                body,
                 finalized.effectiveStatusCode,
                 duration,
                 finalized.errorMessage ?? undefined,
@@ -5227,9 +5272,10 @@ export class ProxyResponseHandler {
         const finalProtocolObservation =
           streamProtocolObserver?.finish() ??
           (clientAbortMeter ? protocolObservationFromMetering(clientAbortMeter.finish()) : null);
+        const body = new ResponseBodyEvidence(allContent);
         const finalized = finalizeDeferredStreamingFinalizationIfNeeded(
           session,
-          allContent,
+          body,
           statusCode,
           streamEndedNormally,
           clientAborted,
@@ -5283,18 +5329,13 @@ export class ProxyResponseHandler {
         const tracker = ProxyStatusTracker.getInstance();
         tracker.endRequest(messageContext.user.id, messageContext.id);
 
-        // U11：门控已在 finalize 内解析过同一份 allContent，类型一致时直接复用
-        const usageResult =
-          finalized.clientAbortGateUsage?.providerType === provider.providerType
-            ? { usageMetrics: finalized.clientAbortGateUsage.usageMetrics }
-            : parseUsageFromResponseText(
-                allContent,
-                provider.providerType,
-                session.requestUrl.pathname
-              );
-        usageForCost = usageResult.usageMetrics;
+        usageForCost = parseUsage(
+          body,
+          provider.providerType,
+          session.requestUrl.pathname
+        ).usageMetrics;
 
-        const actualServiceTier = parseServiceTierFromResponseText(allContent);
+        const actualServiceTier = provider.providerType === "codex" ? parseServiceTier(body) : null;
         const codexPriorityBillingDecision = await awaitFinalization(
           resolveCodexPriorityBillingDecision(session, actualServiceTier)
         );
@@ -5329,8 +5370,7 @@ export class ProxyResponseHandler {
           finalized.allowAuxiliarySessionBinding
         ) {
           try {
-            const sseEvents = parseSSEData(allContent);
-            for (const event of sseEvents) {
+            for (const event of body.sseEvents) {
               if (typeof event.data === "object" && event.data) {
                 const promptCacheKey = SessionManager.extractCodexPromptCacheKey(
                   event.data as Record<string, unknown>
@@ -5357,7 +5397,7 @@ export class ProxyResponseHandler {
             provider,
             usageForCost,
             effectiveStatusCode,
-            allContent
+            body
           )
         );
 
@@ -5542,16 +5582,12 @@ export class ProxyResponseHandler {
             finalProtocolObservation?.sawTerminal === true &&
             !finalProtocolObservation.sawIncomplete &&
             !finalProtocolObservation.failure &&
-            !detectUpstreamErrorFromSseOrJsonText(allContent).isError;
+            !body.detectUpstreamError().isError;
           const isReplayableSuccess =
             (finalized.isSuccessfulCompletion || detachedUpstreamCompleted) &&
             !finalProtocolObservation?.observationIncomplete &&
             !finalized.replayIneligibleReason &&
-            hasReplayCompletionMarker(
-              allContent,
-              session.originalFormat,
-              session.requestUrl.pathname
-            );
+            hasReplayCompletionMarker(body, session.originalFormat, session.requestUrl.pathname);
           if (isReplayableSuccess) {
             streamReplayCompletionScheduled = true;
             postTerminalSideEffects.push(async () => {
@@ -6502,13 +6538,10 @@ function sumInteractionsImageTokens(details: unknown, includeDocuments = false):
   return tokens;
 }
 
-function parseInteractionsUsageFromResponseText(responseText: string): {
-  usageRecord: Record<string, unknown> | null;
-  usageMetrics: UsageMetrics | null;
-} {
+function parseInteractionsUsage(body: ResponseBodyEvidence): ParsedResponseUsage {
   let usageRecord: Record<string, unknown> | null = null;
-  if (isSSEText(responseText)) {
-    for (const event of parseSSEData(responseText)) {
+  if (body.isSse) {
+    for (const event of body.sseEvents) {
       if (!isRecord(event.data)) continue;
       const eventType = interactionsEventType(event.event, event.data);
       const interaction =
@@ -6527,7 +6560,7 @@ function parseInteractionsUsageFromResponseText(responseText: string): {
     }
   } else {
     try {
-      const parsed: unknown = JSON.parse(responseText);
+      const parsed = body.readJson();
       if (isRecord(parsed)) {
         const interaction = isRecord(parsed.interaction) ? parsed.interaction : parsed;
         if (isInteractionsUsage(interaction.usage)) usageRecord = interaction.usage;
@@ -6608,13 +6641,18 @@ export function parseUsageFromResponseText(
   responseText: string,
   providerType: string | null | undefined,
   pathname?: string
-): {
-  usageRecord: Record<string, unknown> | null;
-  usageMetrics: UsageMetrics | null;
-} {
+): ParsedResponseUsage {
+  return parseUsage(new ResponseBodyEvidence(responseText), providerType, pathname);
+}
+
+function parseUsage(
+  body: ResponseBodyEvidence,
+  providerType: string | null | undefined,
+  pathname?: string
+): ParsedResponseUsage {
   const normalizedPath = pathname === undefined ? undefined : normalizeEndpointPath(pathname);
   if (mapProviderTypeToFamily(providerType, normalizedPath) === "gemini-interactions") {
-    return parseInteractionsUsageFromResponseText(responseText);
+    return parseInteractionsUsage(body);
   }
 
   if (
@@ -6622,10 +6660,7 @@ export function parseUsageFromResponseText(
     (normalizedPath === V1_ENDPOINT_PATHS.RERANK || normalizedPath === V1_ENDPOINT_PATHS.SYSTEMONE)
   ) {
     try {
-      return parseOptionalTokenUsage(
-        JSON.parse(responseText),
-        normalizedPath === V1_ENDPOINT_PATHS.RERANK
-      );
+      return parseOptionalTokenUsage(body.readJson(), normalizedPath === V1_ENDPOINT_PATHS.RERANK);
     } catch {
       return { usageRecord: null, usageMetrics: null };
     }
@@ -6659,7 +6694,7 @@ export function parseUsageFromResponseText(
   };
 
   try {
-    const parsedValue = JSON.parse(responseText);
+    const parsedValue = body.isSse ? undefined : body.readJson();
 
     if (parsedValue && typeof parsedValue === "object" && !Array.isArray(parsedValue)) {
       const parsed = parsedValue as Record<string, unknown>;
@@ -6719,42 +6754,18 @@ export function parseUsageFromResponseText(
   // while each line is an independent response chunk. Usage is cumulative, so the
   // last valid usageMetadata/usage object is authoritative.
   if (!usageMetrics && (providerType === "gemini" || providerType === "gemini-cli")) {
-    let lastGeminiUsageRecord: Record<string, unknown> | null = null;
-    let lastGeminiUsageMetrics: UsageMetrics | null = null;
-    for (const candidate of extractJsonChunks(responseText)) {
-      try {
-        const parsed = JSON.parse(candidate) as unknown;
-        if (!isRecord(parsed)) continue;
-        const payload = isRecord(parsed.response) ? parsed.response : parsed;
-        const usageValue = isRecord(payload.usageMetadata)
-          ? payload.usageMetadata
-          : isRecord(payload.usage)
-            ? payload.usage
-            : null;
-        if (!usageValue) continue;
-        const extracted = extractUsageMetrics(usageValue);
-        if (!extracted) continue;
-        lastGeminiUsageRecord = usageValue;
-        lastGeminiUsageMetrics = extracted;
-      } catch {
-        // malformed line 不影响后续独立 NDJSON chunk 的 usage 提取。
-      }
-    }
-    if (lastGeminiUsageMetrics) {
-      usageRecord = lastGeminiUsageRecord;
-      usageMetrics = adjustUsageForProviderType(
-        lastGeminiUsageMetrics,
-        providerType,
-        lastGeminiUsageRecord
-      );
+    const chunks = body.geminiChunks;
+    if (chunks.usageMetrics) {
+      usageRecord = chunks.usageRecord;
+      usageMetrics = adjustUsageForProviderType(chunks.usageMetrics, providerType, usageRecord);
     }
   }
 
   // SSE 解析：支持两种格式
   // 1. 标准 SSE (event: + data:) - Claude/OpenAI
   // 2. 纯 data: 格式 - Gemini
-  if (!usageMetrics && isSSEText(responseText)) {
-    const events = parseSSEData(responseText);
+  if (!usageMetrics && body.isSse) {
+    const events = body.sseEvents;
 
     // Claude SSE 特殊处理：
     // - message_delta 通常包含更完整的 usage（应优先使用）
@@ -7251,8 +7262,9 @@ export async function finalizeHedgeLoserBilling(params: {
       return null;
     }
 
-    const { usageMetrics } = parseUsageFromResponseText(
-      allContent,
+    const body = new ResponseBodyEvidence(allContent);
+    const { usageMetrics } = parseUsage(
+      body,
       provider.providerType,
       loserSession.requestUrl.pathname
     );
@@ -7281,7 +7293,7 @@ export async function finalizeHedgeLoserBilling(params: {
       provider,
       usageForCost,
       upstreamStatusCode,
-      allContent
+      body
     );
     if (!billableUsage) {
       return null;
@@ -7300,7 +7312,7 @@ export async function finalizeHedgeLoserBilling(params: {
       return null;
     }
 
-    const actualServiceTier = parseServiceTierFromResponseText(allContent);
+    const actualServiceTier = provider.providerType === "codex" ? parseServiceTier(body) : null;
     const priorityServiceTierApplied =
       (
         await resolveCodexPriorityBillingDecision(loserSession, actualServiceTier, {
@@ -7400,7 +7412,7 @@ export async function finalizeHedgeLoserBilling(params: {
  */
 export async function finalizeRequestStats(
   session: ProxySession,
-  responseText: string,
+  responseBody: string | ResponseBodyEvidence,
   statusCode: number,
   duration: number,
   errorMessage?: string,
@@ -7418,7 +7430,10 @@ export async function finalizeRequestStats(
   if (!provider || !messageContext) {
     return null;
   }
-  const resolvedIsStream = isStreaming ?? isSSEText(responseText);
+  const body =
+    typeof responseBody === "string" ? new ResponseBodyEvidence(responseBody) : responseBody;
+  const responseText = body.text;
+  const resolvedIsStream = isStreaming ?? body.isSse;
 
   const providerIdForPersistence = providerIdOverride ?? session.provider?.id;
   // Hedge-path (e.g. Gemini passthrough) winners reach finalization here instead of via
@@ -7426,12 +7441,8 @@ export async function finalizeRequestStats(
   // the binding/chain) so the winner cost write uses the loser-sum-aware mode and does not
   // clobber concurrently-billed loser increments.
   const winnerLoserAware = peekDeferredStreamingFinalization(session)?.billHedgeLosers === true;
-  const { usageMetrics } = parseUsageFromResponseText(
-    responseText,
-    provider.providerType,
-    session.requestUrl.pathname
-  );
-  const actualServiceTier = parseServiceTierFromResponseText(responseText);
+  const { usageMetrics } = parseUsage(body, provider.providerType, session.requestUrl.pathname);
+  const actualServiceTier = provider.providerType === "codex" ? parseServiceTier(body) : null;
   const codexPriorityBillingDecision = await resolveCodexPriorityBillingDecision(
     session,
     actualServiceTier
@@ -7446,7 +7457,7 @@ export async function finalizeRequestStats(
       provider,
       null,
       statusCode,
-      responseText
+      body
     );
     let perRequestCostUsd: string | undefined;
 
