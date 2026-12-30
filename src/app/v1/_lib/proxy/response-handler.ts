@@ -84,7 +84,11 @@ import {
   createReplaySpoolIfOwner,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
-import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
+import {
+  isFileDownloadResponse,
+  isJsonResponseContentType,
+  isMalformedJsonResponseBody,
+} from "./response-content-type";
 import type { PricingModelOverride, ProxySession } from "./session";
 import {
   consumeDeferredStreamingFinalization,
