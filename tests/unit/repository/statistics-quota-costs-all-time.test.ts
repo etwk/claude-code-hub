@@ -1,176 +1,49 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { DatabaseSync } from "node:sqlite";
+import { drizzle } from "drizzle-orm/pg-proxy";
+import { afterEach, expect, it, vi } from "vitest";
+import { sumKeyQuotaCostsById, sumUserQuotaCosts } from "@/repository/statistics";
 
-import type { QuotaCostRanges } from "@/repository/statistics";
+// Run the actual Drizzle statement, including the total's separate upper bound.
+const { execute } = vi.hoisted(() => ({ execute: vi.fn() }));
+vi.mock("@/drizzle/db", () => ({ db: drizzle(execute) }));
 
-function concatSqlStringChunks(sqlObject: unknown): string {
-  if (!sqlObject || typeof sqlObject !== "object") return "";
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
-  const maybeSql = sqlObject as { queryChunks?: unknown[] };
-  if (!Array.isArray(maybeSql.queryChunks)) return "";
-
-  return maybeSql.queryChunks
-    .filter((chunk): chunk is string => typeof chunk === "string")
-    .join("");
-}
-
-function createRanges(): QuotaCostRanges {
-  const base = new Date("2026-01-01T00:00:00.000Z");
-  const plus = (ms: number) => new Date(base.getTime() + ms);
-
-  return {
-    range5h: { startTime: base, endTime: plus(5 * 60 * 60 * 1000) },
-    rangeDaily: { startTime: base, endTime: plus(24 * 60 * 60 * 1000) },
-    rangeWeekly: { startTime: base, endTime: plus(7 * 24 * 60 * 60 * 1000) },
-    rangeMonthly: { startTime: base, endTime: plus(30 * 24 * 60 * 60 * 1000) },
-  };
-}
-
-describe("sumUserQuotaCosts & sumKeyQuotaCostsById - all-time query support", () => {
-  beforeEach(() => {
-    vi.resetModules();
-  });
-
-  afterEach(() => {
-    vi.restoreAllMocks();
-  });
-
-  it("sumUserQuotaCosts should treat Infinity as all-time (no created_at cutoff)", async () => {
-    const ranges = createRanges();
-    let capturedAndArgs: unknown[] | undefined;
-    let capturedSelectFields: Record<string, unknown> | undefined;
-
-    vi.doMock("drizzle-orm", async () => {
-      const actual = await vi.importActual<typeof import("drizzle-orm")>("drizzle-orm");
-      const sqlMock = Object.assign(
-        (strings: TemplateStringsArray, ...values: unknown[]) => ({
-          queryChunks: [...strings, ...values],
-        }),
-        {
-          raw: vi.fn(),
-          join: vi.fn(),
-          identifier: vi.fn(),
-        }
-      );
-      return {
-        ...actual,
-        relations: vi.fn(() => ({})),
-        eq: vi.fn((...args: unknown[]) => ({ kind: "eq", args })),
-        gte: vi.fn((...args: unknown[]) => ({ kind: "gte", args })),
-        inArray: vi.fn((...args: unknown[]) => ({ kind: "inArray", args })),
-        isNull: vi.fn((...args: unknown[]) => ({ kind: "isNull", args })),
-        lt: vi.fn((...args: unknown[]) => ({ kind: "lt", args })),
-        sql: sqlMock,
-        and: (...args: unknown[]) => {
-          capturedAndArgs = args;
-          return { kind: "and", args };
-        },
-      };
+it("keeps old spend in all-time key and user totals, but not in rolling ranges or after a reset", async () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec(`
+      CREATE TABLE keys(id, key);
+      INSERT INTO keys VALUES (3, 'first');
+      CREATE TABLE usage_cost_hourly(scope, owner, bucket, cost_usd, is_job);
+      INSERT INTO usage_cost_hourly VALUES
+        ('key', 'first', '2021-01-01T00:00:00.000Z', 2, false),
+        ('key', 'first', '2026-03-19T10:00:00.000Z', 3, true),
+        ('user', '1', '2021-01-01T00:00:00.000Z', 10, false),
+        ('user', '1', '2026-03-19T10:00:00.000Z', 3, true),
+        ('user', '1', '2026-03-19T12:00:00.000Z', 5, true);
+    `);
+    execute.mockImplementation(async (sql: string, params: (number | string)[]) => {
+      const statement = db.prepare(sql.replace(/\$\d+/g, "?"));
+      statement.setReturnArrays(true);
+      return { rows: statement.all(...params) };
     });
-
-    vi.doMock("@/drizzle/db", () => ({
-      db: {
-        select: vi.fn().mockImplementation((fields: Record<string, unknown>) => {
-          capturedSelectFields = fields;
-          return {
-            from: vi.fn().mockReturnValue({
-              where: vi.fn().mockResolvedValue([
-                {
-                  cost5h: "0",
-                  costDaily: "0",
-                  costWeekly: "0",
-                  costMonthly: "0",
-                  costTotal: "0",
-                },
-              ]),
-            }),
-          };
-        }),
-      },
-    }));
-
-    const { sumUserQuotaCosts } = await import("@/repository/statistics");
-    await sumUserQuotaCosts(1, ranges, Infinity);
-
-    expect(capturedAndArgs).toBeDefined();
-    expect(capturedAndArgs?.length).toBe(3);
-
-    expect(capturedSelectFields).toBeDefined();
-    expect(concatSqlStringChunks(capturedSelectFields?.costTotal)).not.toContain("FILTER");
-  });
-
-  it("sumKeyQuotaCostsById should treat Infinity as all-time (no created_at cutoff)", async () => {
-    const ranges = createRanges();
-    let capturedAndArgs: unknown[] | undefined;
-    let capturedSelectFields: Record<string, unknown> | undefined;
-
-    vi.doMock("drizzle-orm", async () => {
-      const actual = await vi.importActual<typeof import("drizzle-orm")>("drizzle-orm");
-      const sqlMock = Object.assign(
-        (strings: TemplateStringsArray, ...values: unknown[]) => ({
-          queryChunks: [...strings, ...values],
-        }),
-        {
-          raw: vi.fn(),
-          join: vi.fn(),
-          identifier: vi.fn(),
-        }
-      );
-      return {
-        ...actual,
-        relations: vi.fn(() => ({})),
-        eq: vi.fn((...args: unknown[]) => ({ kind: "eq", args })),
-        gte: vi.fn((...args: unknown[]) => ({ kind: "gte", args })),
-        inArray: vi.fn((...args: unknown[]) => ({ kind: "inArray", args })),
-        isNull: vi.fn((...args: unknown[]) => ({ kind: "isNull", args })),
-        lt: vi.fn((...args: unknown[]) => ({ kind: "lt", args })),
-        sql: sqlMock,
-        and: (...args: unknown[]) => {
-          capturedAndArgs = args;
-          return { kind: "and", args };
-        },
-      };
+    const endTime = new Date("2026-03-19T12:00:00Z");
+    vi.spyOn(Date, "now").mockReturnValue(endTime.getTime());
+    const range = { startTime: new Date("2026-03-19T07:00:00Z"), endTime };
+    const ranges = { range5h: range, rangeDaily: range, rangeWeekly: range, rangeMonthly: range };
+    expect(await sumUserQuotaCosts(1, ranges, Infinity)).toMatchObject({
+      cost5h: 3,
+      costTotal: 13,
     });
-
-    let selectCallIndex = 0;
-    vi.doMock("@/drizzle/db", () => ({
-      db: {
-        select: vi.fn().mockImplementation((fields: Record<string, unknown>) => {
-          selectCallIndex += 1;
-          const currentCallIndex = selectCallIndex;
-
-          return {
-            from: vi.fn().mockReturnValue({
-              where: vi.fn().mockImplementation(() => {
-                if (currentCallIndex === 1) {
-                  return {
-                    limit: vi.fn().mockResolvedValue([{ key: "test-key-string" }]),
-                  };
-                }
-
-                capturedSelectFields = fields;
-                return Promise.resolve([
-                  {
-                    cost5h: "0",
-                    costDaily: "0",
-                    costWeekly: "0",
-                    costMonthly: "0",
-                    costTotal: "0",
-                  },
-                ]);
-              }),
-            }),
-          };
-        }),
-      },
-    }));
-
-    const { sumKeyQuotaCostsById } = await import("@/repository/statistics");
-    await sumKeyQuotaCostsById(123, ranges, Infinity);
-
-    expect(capturedAndArgs).toBeDefined();
-    expect(capturedAndArgs?.length).toBe(3);
-
-    expect(capturedSelectFields).toBeDefined();
-    expect(concatSqlStringChunks(capturedSelectFields?.costTotal)).not.toContain("FILTER");
-  });
+    expect(await sumKeyQuotaCostsById(3, ranges, Infinity)).toMatchObject({
+      costDaily: 3,
+      costTotal: 5,
+    });
+    expect((await sumUserQuotaCosts(1, ranges, Infinity, range.startTime)).costTotal).toBe(3);
+  } finally {
+    db.close();
+  }
 });

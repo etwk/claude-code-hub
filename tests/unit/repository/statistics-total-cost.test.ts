@@ -11,7 +11,7 @@ describe("sumUserTotalCost & sumKeyTotalCost - all-time query support", () => {
 
   describe("All-time query (Infinity maxAgeDays)", () => {
     it("should not add date filter when maxAgeDays is Infinity", async () => {
-      let capturedConditions: unknown;
+      let capturedConditions: unknown = "not queried";
 
       vi.doMock("@/drizzle/db", () => ({
         db: {
@@ -30,9 +30,8 @@ describe("sumUserTotalCost & sumKeyTotalCost - all-time query support", () => {
       const result = await sumUserTotalCost(1, Infinity);
 
       expect(result).toBe(100);
-      // The conditions should not contain a date filter (gte on createdAt)
-      // With Infinity, we expect only 3 conditions: userId eq, deletedAt isNull, warmup exclude
-      expect(capturedConditions).toBeDefined();
+      // All-time includes history before any default max-age cutoff.
+      expect(capturedConditions).toBeUndefined();
     });
 
     it("should not add date filter for sumKeyTotalCost with Infinity", async () => {

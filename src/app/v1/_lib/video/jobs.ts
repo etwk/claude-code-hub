@@ -286,6 +286,7 @@ export async function updateJob(job: VideoJob, update: VideoUpdate): Promise<Vid
         completedAt: current.completedAt === null ? null : new Date(current.completedAt * 1000),
         expiresAt: current.expiresAt === null ? null : new Date(current.expiresAt * 1000),
         requestId: settlement?.requestId,
+        ...settlement?.anchors,
         lastObservedAt: sql`now()`,
       })
       .where(eq(videoJobs.id, row.id));

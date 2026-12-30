@@ -1,5 +1,6 @@
 import {
   pgTable,
+  primaryKey,
   serial,
   varchar,
   text,
@@ -1267,6 +1268,12 @@ export const videoJobs = pgTable('video_jobs', {
     .where(sql`${table.status} IN ('queued', 'in_progress')`),
   heldProviderIdx: index('idx_video_jobs_held_provider').on(table.providerId)
     .where(sql`${table.status} IN ('queued', 'in_progress')`),
+  fixedKeyIdx: index('idx_video_jobs_fixed_key').on(table.keyId, table.key5hUntil)
+    .where(sql`${table.status} = 'completed' AND ${table.key5hUntil} IS NOT NULL`),
+  fixedUserIdx: index('idx_video_jobs_fixed_user').on(table.userId, table.user5hUntil)
+    .where(sql`${table.status} = 'completed' AND ${table.user5hUntil} IS NOT NULL`),
+  fixedProviderIdx: index('idx_video_jobs_fixed_provider').on(table.providerId, table.provider5hUntil)
+    .where(sql`${table.status} = 'completed' AND ${table.provider5hUntil} IS NOT NULL`),
   validKind: check('video_jobs_kind', sql`${table.kind} IN ('video', 'music')`),
   validDelivery: check('video_jobs_delivery', sql`(${table.deliveredSeconds} IS NOT NULL) = (${table.kind} = 'music' AND ${table.status} = 'completed')`),
   validStatus: check('video_jobs_status', sql`${table.status} IN ('queued', 'in_progress', 'completed', 'failed')`),
@@ -1275,6 +1282,18 @@ export const videoJobs = pgTable('video_jobs', {
   validSettlement: check('video_jobs_settlement', sql`(${table.status} = 'completed') = (${table.requestId} IS NOT NULL)`),
   validDeletion: check('video_jobs_deletion', sql`${table.deletedAt} IS NULL OR ${table.status} IN ('completed', 'failed')`),
 }));
+
+// At most two rows per owner-hour regardless of key/provider fan-out. Job spend
+// stays separate for the Redis ordinary-cost floor in fixed windows.
+export const usageCostHourly = pgTable('usage_cost_hourly', {
+  scope: varchar('scope', { enum: ['key', 'user', 'provider'] }).notNull(),
+  owner: varchar('owner').notNull(),
+  bucket: timestamp('bucket', { withTimezone: true }).notNull(),
+  isJob: boolean('is_job').notNull(),
+  costUsd: numeric('cost_usd').notNull(),
+}, (table) => [
+  primaryKey({ columns: [table.scope, table.owner, table.bucket, table.isJob] }),
+]);
 
 // Usage Ledger table - immutable audit log, no FK constraints, no deletedAt/updatedAt
 export const usageLedger = pgTable('usage_ledger', {

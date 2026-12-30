@@ -1,41 +1,25 @@
 import "server-only";
 
-import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { and, eq, gte, lt, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
 import { usageLedger } from "@/drizzle/schema";
 import { LEDGER_BILLING_CONDITION } from "./_shared/ledger-conditions";
-
-type EntityType = "user" | "key" | "provider";
-
-function entityCondition(entityType: EntityType, entityId: number | string) {
-  if (entityType === "user") {
-    return eq(usageLedger.userId, entityId as number);
-  } else if (entityType === "key") {
-    return eq(usageLedger.key, entityId as string);
-  } else {
-    return eq(usageLedger.finalProviderId, entityId as number);
-  }
-}
+import { type CostScope, costRows } from "./_shared/ledger-costs";
 
 /**
  * Unified cost sum for quota checks within a time range.
  */
 export async function sumLedgerCostInTimeRange(
-  entityType: EntityType,
+  entityType: CostScope,
   entityId: number | string,
   startTime: Date,
   endTime: Date
 ): Promise<string> {
   const result = await db
-    .select({ total: sql<string>`COALESCE(SUM(${usageLedger.costUsd}), '0')` })
-    .from(usageLedger)
+    .select({ total: sql<string>`COALESCE(SUM(costs.cost_usd), 0)` })
+    .from(costRows(entityType, entityId, [startTime, endTime]))
     .where(
-      and(
-        entityCondition(entityType, entityId),
-        gte(usageLedger.createdAt, startTime),
-        lt(usageLedger.createdAt, endTime),
-        LEDGER_BILLING_CONDITION
-      )
+      sql`costs.created_at >= ${startTime.toISOString()} AND costs.created_at < ${endTime.toISOString()}`
     );
   return result[0]?.total ?? "0";
 }
@@ -45,7 +29,7 @@ export async function sumLedgerCostInTimeRange(
  * resetAt=null means all-time; a valid Date means cumulative from that point.
  */
 export async function sumLedgerTotalCost(
-  entityType: EntityType,
+  entityType: CostScope,
   entityId: number | string,
   resetAt?: Date | null
 ): Promise<string> {
@@ -53,15 +37,9 @@ export async function sumLedgerTotalCost(
     resetAt instanceof Date && !Number.isNaN(resetAt.getTime()) ? resetAt : null;
 
   const result = await db
-    .select({ total: sql<string>`COALESCE(SUM(${usageLedger.costUsd}), '0')` })
-    .from(usageLedger)
-    .where(
-      and(
-        entityCondition(entityType, entityId),
-        LEDGER_BILLING_CONDITION,
-        ...(effectiveStart ? [gte(usageLedger.createdAt, effectiveStart)] : [])
-      )
-    );
+    .select({ total: sql<string>`COALESCE(SUM(costs.cost_usd), 0)` })
+    .from(costRows(entityType, entityId, [effectiveStart]))
+    .where(effectiveStart ? sql`costs.created_at >= ${effectiveStart.toISOString()}` : undefined);
   return result[0]?.total ?? "0";
 }
 
@@ -83,40 +61,19 @@ export async function sumLedgerTotalCostBatch(
     result.set(String(id), "0");
   }
 
-  const timeConditions: ReturnType<typeof gte>[] = [];
-  if (Number.isFinite(maxAgeDays) && maxAgeDays > 0) {
-    const cutoffDate = new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000);
-    timeConditions.push(gte(usageLedger.createdAt, cutoffDate));
-  }
-
-  if (entityType === "user") {
-    const ids = entityIds as number[];
-    const rows = await db
-      .select({
-        entityId: usageLedger.userId,
-        total: sql<string>`COALESCE(SUM(${usageLedger.costUsd}), '0')`,
-      })
-      .from(usageLedger)
-      .where(and(inArray(usageLedger.userId, ids), LEDGER_BILLING_CONDITION, ...timeConditions))
-      .groupBy(usageLedger.userId);
-    for (const row of rows) {
-      result.set(String(row.entityId), row.total ?? "0");
-    }
-  } else {
-    const ids = entityIds as string[];
-    const rows = await db
-      .select({
-        entityId: usageLedger.key,
-        total: sql<string>`COALESCE(SUM(${usageLedger.costUsd}), '0')`,
-      })
-      .from(usageLedger)
-      .where(and(inArray(usageLedger.key, ids), LEDGER_BILLING_CONDITION, ...timeConditions))
-      .groupBy(usageLedger.key);
-    for (const row of rows) {
-      result.set(row.entityId, row.total ?? "0");
-    }
-  }
-
+  const cutoff =
+    Number.isFinite(maxAgeDays) && maxAgeDays > 0
+      ? new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000)
+      : null;
+  const rows = await db
+    .select({
+      entityId: sql<number | string>`costs.owner`,
+      total: sql<string>`SUM(costs.cost_usd)`,
+    })
+    .from(costRows(entityType, entityIds, [cutoff]))
+    .where(cutoff ? sql`costs.created_at >= ${cutoff.toISOString()}` : undefined)
+    .groupBy(sql`costs.owner`);
+  for (const row of rows) result.set(String(row.entityId), row.total ?? "0");
   return result;
 }
 
@@ -131,14 +88,16 @@ export async function sumLedgerQuotaCosts(
 ): Promise<string[]> {
   if (ranges.length === 0) return [];
 
-  const caseParts = ranges.map(
+  const totals = ranges.map(
     ({ start, end }, i) =>
-      sql`COALESCE(SUM(CASE WHEN ${usageLedger.createdAt} >= ${start} AND ${usageLedger.createdAt} < ${end} THEN ${usageLedger.costUsd} ELSE 0 END), '0') AS ${sql.raw(`r${i}`)}`
+      sql`COALESCE(SUM(costs.cost_usd) FILTER (WHERE costs.created_at >= ${start.toISOString()} AND costs.created_at < ${end.toISOString()}), 0) AS ${sql.identifier(`r${i}`)}`
   );
-
-  const selectExpr = sql.join(caseParts, sql`, `);
-  const entityCond = entityCondition(entityType, entityId);
-  const query = sql`SELECT ${selectExpr} FROM ${usageLedger} WHERE ${and(entityCond, LEDGER_BILLING_CONDITION)}`;
+  const bounds = ranges.flatMap(({ start, end }) => [start, end]);
+  const earliest = new Date(Math.min(...ranges.map(({ start }) => start.getTime())));
+  const latest = new Date(Math.max(...ranges.map(({ end }) => end.getTime())));
+  const query = sql`
+    SELECT ${sql.join(totals, sql`, `)} FROM ${costRows(entityType, entityId, bounds)}
+    WHERE costs.created_at >= ${earliest.toISOString()} AND costs.created_at < ${latest.toISOString()}`;
 
   const rows = await db.execute(query);
   const row = (rows as unknown as Record<string, string>[])[0] ?? {};
@@ -159,7 +118,7 @@ export async function countLedgerRequestsInTimeRange(
     .from(usageLedger)
     .where(
       and(
-        entityCondition(entityType, entityId),
+        eq(entityType === "user" ? usageLedger.userId : usageLedger.key, entityId),
         gte(usageLedger.createdAt, startTime),
         lt(usageLedger.createdAt, endTime),
         LEDGER_BILLING_CONDITION

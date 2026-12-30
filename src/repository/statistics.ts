@@ -4,7 +4,7 @@ import { fromZonedTime } from "date-fns-tz";
 import type { SQL } from "drizzle-orm";
 import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
-import { keys, messageRequest, usageLedger } from "@/drizzle/schema";
+import { keys, messageRequest, usageCostHourly, usageLedger } from "@/drizzle/schema";
 import { TTLMap } from "@/lib/cache/ttl-map";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import type {
@@ -18,7 +18,9 @@ import type {
   TimeRange,
 } from "@/types/statistics";
 import { LEDGER_BILLING_CONDITION } from "./_shared/ledger-conditions";
+import { costRows } from "./_shared/ledger-costs";
 import { EXCLUDE_WARMUP_CONDITION } from "./_shared/message-request-conditions";
+import { sumLedgerCostInTimeRange, sumLedgerTotalCost } from "./usage-ledger";
 
 /**
  * Key ID -> key string cache
@@ -503,27 +505,9 @@ export async function sumKeyTotalCost(
   maxAgeDays: number = 365,
   resetAt?: Date | null
 ): Promise<number> {
-  const conditions = [eq(usageLedger.key, keyHash), LEDGER_BILLING_CONDITION];
-
-  // Use the more recent of resetAt and maxAgeDays cutoff
-  const maxAgeCutoff =
-    Number.isFinite(maxAgeDays) && maxAgeDays > 0
-      ? new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000)
-      : null;
-  let cutoff = maxAgeCutoff;
-  if (resetAt instanceof Date && !Number.isNaN(resetAt.getTime())) {
-    cutoff = maxAgeCutoff && maxAgeCutoff > resetAt ? maxAgeCutoff : resetAt;
-  }
-  if (cutoff) {
-    conditions.push(gte(usageLedger.createdAt, cutoff));
-  }
-
-  const result = await db
-    .select({ total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-    .from(usageLedger)
-    .where(and(...conditions));
-
-  return Number(result[0]?.total || 0);
+  return Number(
+    await sumLedgerTotalCost("key", keyHash, resolveTotalCostCutoff(maxAgeDays, resetAt))
+  );
 }
 
 /**
@@ -536,27 +520,9 @@ export async function sumUserTotalCost(
   maxAgeDays: number = 365,
   resetAt?: Date | null
 ): Promise<number> {
-  const conditions = [eq(usageLedger.userId, userId), LEDGER_BILLING_CONDITION];
-
-  // Use the more recent of resetAt and maxAgeDays cutoff
-  const maxAgeCutoff =
-    Number.isFinite(maxAgeDays) && maxAgeDays > 0
-      ? new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000)
-      : null;
-  let cutoff = maxAgeCutoff;
-  if (resetAt instanceof Date && !Number.isNaN(resetAt.getTime())) {
-    cutoff = maxAgeCutoff && maxAgeCutoff > resetAt ? maxAgeCutoff : resetAt;
-  }
-  if (cutoff) {
-    conditions.push(gte(usageLedger.createdAt, cutoff));
-  }
-
-  const result = await db
-    .select({ total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-    .from(usageLedger)
-    .where(and(...conditions));
-
-  return Number(result[0]?.total || 0);
+  return Number(
+    await sumLedgerTotalCost("user", userId, resolveTotalCostCutoff(maxAgeDays, resetAt))
+  );
 }
 
 function isValidResetAt(resetAt: Date | null | undefined): resetAt is Date {
@@ -602,7 +568,7 @@ async function sumTotalCostWithCutoffs(
   entries: readonly TotalCostCutoffEntry[]
 ): Promise<Map<number, number>> {
   const totals = new Map<number, number>();
-  const entityColumn = entityType === "user" ? usageLedger.userId : usageLedger.key;
+  const column = entityType === "user" ? "userId" : "key";
 
   const deduped = new Map<number, TotalCostCutoffEntry>();
   for (const entry of entries) {
@@ -618,13 +584,22 @@ async function sumTotalCostWithCutoffs(
         : sql`(${entityId}::int, ${entityKey as string}::text, ${cutoff.toISOString()}::timestamptz)`
     );
 
+    // Different resets can split different hours. Only read each owner's
+    // own partial hour; an aligned cutoff has no raw portion.
     const rows = await db.execute(sql`
-      SELECT c.entity_id AS entity_id, COALESCE(SUM(${usageLedger.costUsd}), 0) AS total
+      SELECT c.entity_id, COALESCE(SUM(charges.cost_usd), 0) AS total
       FROM (VALUES ${sql.join(valueRows, sql`, `)}) AS c(entity_id, entity_key, cutoff)
-      LEFT JOIN ${usageLedger}
-        ON ${entityColumn} = c.entity_key
-       AND ${usageLedger.createdAt} >= c.cutoff
-       AND ${LEDGER_BILLING_CONDITION}
+      LEFT JOIN LATERAL (
+        SELECT ${usageCostHourly.costUsd} FROM ${usageCostHourly}
+        WHERE ${usageCostHourly.scope} = ${entityType} AND ${usageCostHourly.owner} = c.entity_key::text
+          AND ${usageCostHourly.bucket} >= c.cutoff
+        UNION ALL
+        SELECT ${usageLedger.costUsd} FROM ${usageLedger}
+        WHERE ${usageLedger[column]} = c.entity_key AND ${LEDGER_BILLING_CONDITION}
+          AND ${usageLedger.createdAt} >= c.cutoff
+          AND ${usageLedger.createdAt} < date_trunc('hour', c.cutoff, 'UTC') + interval '1 hour'
+          AND c.cutoff <> date_trunc('hour', c.cutoff, 'UTC')
+      ) charges ON true
       GROUP BY c.entity_id
     `);
 
@@ -678,20 +653,15 @@ export async function sumUserTotalCostBatch(
 
   // Batch query for users without costResetAt
   if (batchUserIds.length > 0) {
-    const conditions: SQL[] = [inArray(usageLedger.userId, batchUserIds), LEDGER_BILLING_CONDITION];
-    if (Number.isFinite(maxAgeDays) && maxAgeDays > 0) {
-      const cutoffDate = new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000);
-      conditions.push(gte(usageLedger.createdAt, cutoffDate));
-    }
-
+    const cutoff = resolveTotalCostCutoff(maxAgeDays);
     const rows = await db
       .select({
-        userId: usageLedger.userId,
-        total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)`,
+        userId: sql<number>`CAST(costs.owner AS integer)`,
+        total: sql<string>`SUM(costs.cost_usd)`,
       })
-      .from(usageLedger)
-      .where(and(...conditions))
-      .groupBy(usageLedger.userId);
+      .from(costRows("user", batchUserIds, [cutoff]))
+      .where(cutoff ? sql`costs.created_at >= ${cutoff.toISOString()}` : undefined)
+      .groupBy(sql`costs.owner`);
 
     for (const row of rows) result.set(row.userId, Number(row.total || 0));
   }
@@ -701,8 +671,7 @@ export async function sumUserTotalCostBatch(
 
 /**
  * Batch query: total cost grouped by key_id using a two-step PK lookup then aggregate.
- * Avoids varchar LEFT JOIN by first resolving key strings via PK, then aggregating on
- * usage_ledger directly (hits idx_usage_ledger_key_cost index).
+ * Resolve key strings via PK, then aggregate by the original billing identity.
  * @param keyIds - Array of key IDs
  * @param maxAgeDays - Only include records newer than this many days (default 365, use Infinity to include all)
  * @returns Map of keyId -> totalCost
@@ -758,26 +727,13 @@ export async function sumKeyTotalCostBatchByIds(
 
   // Step 2: Batch aggregate for keys without costResetAt
   if (batchKeyMappings.length > 0) {
-    const conditions: SQL[] = [
-      inArray(
-        usageLedger.key,
-        batchKeyMappings.map(({ key }) => key)
-      ),
-      LEDGER_BILLING_CONDITION,
-    ];
-    if (Number.isFinite(maxAgeDays) && maxAgeDays > 0) {
-      const cutoffDate = new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000);
-      conditions.push(gte(usageLedger.createdAt, cutoffDate));
-    }
-
+    const cutoff = resolveTotalCostCutoff(maxAgeDays);
+    const owners = batchKeyMappings.map(({ key }) => key);
     const rows = await db
-      .select({
-        key: usageLedger.key,
-        total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)`,
-      })
-      .from(usageLedger)
-      .where(and(...conditions))
-      .groupBy(usageLedger.key);
+      .select({ key: sql<string>`costs.owner`, total: sql<string>`SUM(costs.cost_usd)` })
+      .from(costRows("key", owners, [cutoff]))
+      .where(cutoff ? sql`costs.created_at >= ${cutoff.toISOString()}` : undefined)
+      .groupBy(sql`costs.owner`);
 
     const totalsByKey = new Map(rows.map((row) => [row.key, Number(row.total || 0)]));
     for (const { id, key } of batchKeyMappings) {
@@ -802,21 +758,7 @@ export async function sumProviderTotalCost(
   providerId: number,
   resetAt?: Date | null
 ): Promise<number> {
-  const effectiveStart =
-    resetAt instanceof Date && !Number.isNaN(resetAt.getTime()) ? resetAt : null;
-
-  const result = await db
-    .select({ total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-    .from(usageLedger)
-    .where(
-      and(
-        eq(usageLedger.finalProviderId, providerId),
-        LEDGER_BILLING_CONDITION,
-        ...(effectiveStart ? [gte(usageLedger.createdAt, effectiveStart)] : [])
-      )
-    );
-
-  return Number(result[0]?.total || 0);
+  return Number(await sumLedgerTotalCost("provider", providerId, resetAt));
 }
 
 /**
@@ -828,19 +770,7 @@ export async function sumUserCostInTimeRange(
   startTime: Date,
   endTime: Date
 ): Promise<number> {
-  const result = await db
-    .select({ total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-    .from(usageLedger)
-    .where(
-      and(
-        eq(usageLedger.userId, userId),
-        gte(usageLedger.createdAt, startTime),
-        lt(usageLedger.createdAt, endTime),
-        LEDGER_BILLING_CONDITION
-      )
-    );
-
-  return Number(result[0]?.total || 0);
+  return Number(await sumLedgerCostInTimeRange("user", userId, startTime, endTime));
 }
 
 /**
@@ -854,20 +784,7 @@ export async function sumKeyCostInTimeRange(
 ): Promise<number> {
   const keyString = await getKeyStringByIdCached(keyId);
   if (!keyString) return 0;
-
-  const result = await db
-    .select({ total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-    .from(usageLedger)
-    .where(
-      and(
-        eq(usageLedger.key, keyString), // 使用 key 字符串而非 ID
-        gte(usageLedger.createdAt, startTime),
-        lt(usageLedger.createdAt, endTime),
-        LEDGER_BILLING_CONDITION
-      )
-    );
-
-  return Number(result[0]?.total || 0);
+  return Number(await sumLedgerCostInTimeRange("key", keyString, startTime, endTime));
 }
 
 export interface QuotaCostRanges {
@@ -885,73 +802,37 @@ interface QuotaCostSummary {
   costTotal: number;
 }
 
-/**
- * 合并查询：一次 SQL 返回用户各周期消费与总消费
- *
- * 说明：
- * - 通过 FILTER 子句避免多次往返/重复扫描
- * - scanStart/scanEnd 仅用于缩小扫描范围（不改变语义）
- * - total 使用 maxAgeDays 做时间截断（与 sumUserTotalCost 语义一致）
- */
-export async function sumUserQuotaCosts(
-  userId: number,
+// The quota page caps even its total at scanEnd, unlike admission's open-ended total.
+async function quotaCosts(
+  scope: "key" | "user",
+  owner: string | number,
   ranges: QuotaCostRanges,
-  maxAgeDays: number = 365,
-  resetAt?: Date | null
+  cutoff: Date | null
 ): Promise<QuotaCostSummary> {
-  const maxAgeCutoff =
-    Number.isFinite(maxAgeDays) && maxAgeDays > 0
-      ? new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000)
-      : null;
-  // Use the more recent of maxAgeCutoff and resetAt
-  let cutoffDate = maxAgeCutoff;
-  if (resetAt instanceof Date && !Number.isNaN(resetAt.getTime())) {
-    cutoffDate = maxAgeCutoff && maxAgeCutoff > resetAt ? maxAgeCutoff : resetAt;
-  }
-
-  const scanStart = cutoffDate
-    ? new Date(
-        Math.min(
-          ranges.range5h.startTime.getTime(),
-          ranges.rangeDaily.startTime.getTime(),
-          ranges.rangeWeekly.startTime.getTime(),
-          ranges.rangeMonthly.startTime.getTime(),
-          cutoffDate.getTime()
-        )
-      )
-    : null;
-  const scanEnd = new Date(
-    Math.max(
-      ranges.range5h.endTime.getTime(),
-      ranges.rangeDaily.endTime.getTime(),
-      ranges.rangeWeekly.endTime.getTime(),
-      ranges.rangeMonthly.endTime.getTime(),
-      Date.now()
-    )
-  );
-
-  const costTotal = cutoffDate
-    ? sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${cutoffDate.toISOString()}), 0)`
-    : sql<string>`COALESCE(SUM(${usageLedger.costUsd}), 0)`;
-
+  const periods = Object.values(ranges);
+  const scanStart =
+    cutoff && new Date(Math.min(cutoff.getTime(), ...periods.map((r) => r.startTime.getTime())));
+  const scanEnd = new Date(Math.max(Date.now(), ...periods.map((r) => r.endTime.getTime())));
+  const bounds = periods.flatMap((r) => [r.startTime, r.endTime]);
+  const subtotal = ({ startTime, endTime }: QuotaCostRanges["range5h"]) =>
+    sql<string>`COALESCE(SUM(costs.cost_usd) FILTER (WHERE costs.created_at >= ${startTime.toISOString()} AND costs.created_at < ${endTime.toISOString()}), 0)`;
   const [row] = await db
     .select({
-      cost5h: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.range5h.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.range5h.endTime.toISOString()}), 0)`,
-      costDaily: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.rangeDaily.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.rangeDaily.endTime.toISOString()}), 0)`,
-      costWeekly: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.rangeWeekly.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.rangeWeekly.endTime.toISOString()}), 0)`,
-      costMonthly: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.rangeMonthly.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.rangeMonthly.endTime.toISOString()}), 0)`,
-      costTotal,
+      cost5h: subtotal(ranges.range5h),
+      costDaily: subtotal(ranges.rangeDaily),
+      costWeekly: subtotal(ranges.rangeWeekly),
+      costMonthly: subtotal(ranges.rangeMonthly),
+      costTotal: cutoff
+        ? sql<string>`COALESCE(SUM(costs.cost_usd) FILTER (WHERE costs.created_at >= ${cutoff.toISOString()}), 0)`
+        : sql<string>`COALESCE(SUM(costs.cost_usd), 0)`,
     })
-    .from(usageLedger)
+    .from(costRows(scope, owner, [...bounds, cutoff, scanEnd]))
     .where(
       and(
-        eq(usageLedger.userId, userId),
-        LEDGER_BILLING_CONDITION,
-        ...(scanStart ? [gte(usageLedger.createdAt, scanStart)] : []),
-        lt(usageLedger.createdAt, scanEnd)
+        scanStart ? sql`costs.created_at >= ${scanStart.toISOString()}` : undefined,
+        sql`costs.created_at < ${scanEnd.toISOString()}`
       )
     );
-
   return {
     cost5h: Number(row?.cost5h ?? 0),
     costDaily: Number(row?.costDaily ?? 0),
@@ -961,9 +842,15 @@ export async function sumUserQuotaCosts(
   };
 }
 
-/**
- * 合并查询：一次 SQL 返回 Key 各周期消费与总消费（通过 keyId）
- */
+export async function sumUserQuotaCosts(
+  userId: number,
+  ranges: QuotaCostRanges,
+  maxAgeDays: number = 365,
+  resetAt?: Date | null
+): Promise<QuotaCostSummary> {
+  return quotaCosts("user", userId, ranges, resolveTotalCostCutoff(maxAgeDays, resetAt));
+}
+
 export async function sumKeyQuotaCostsById(
   keyId: number,
   ranges: QuotaCostRanges,
@@ -974,67 +861,7 @@ export async function sumKeyQuotaCostsById(
   if (!keyString) {
     return { cost5h: 0, costDaily: 0, costWeekly: 0, costMonthly: 0, costTotal: 0 };
   }
-
-  const maxAgeCutoff =
-    Number.isFinite(maxAgeDays) && maxAgeDays > 0
-      ? new Date(Date.now() - Math.floor(maxAgeDays) * 24 * 60 * 60 * 1000)
-      : null;
-  // Use the more recent of maxAgeCutoff and resetAt
-  let cutoffDate = maxAgeCutoff;
-  if (resetAt instanceof Date && !Number.isNaN(resetAt.getTime())) {
-    cutoffDate = maxAgeCutoff && maxAgeCutoff > resetAt ? maxAgeCutoff : resetAt;
-  }
-
-  const scanStart = cutoffDate
-    ? new Date(
-        Math.min(
-          ranges.range5h.startTime.getTime(),
-          ranges.rangeDaily.startTime.getTime(),
-          ranges.rangeWeekly.startTime.getTime(),
-          ranges.rangeMonthly.startTime.getTime(),
-          cutoffDate.getTime()
-        )
-      )
-    : null;
-  const scanEnd = new Date(
-    Math.max(
-      ranges.range5h.endTime.getTime(),
-      ranges.rangeDaily.endTime.getTime(),
-      ranges.rangeWeekly.endTime.getTime(),
-      ranges.rangeMonthly.endTime.getTime(),
-      Date.now()
-    )
-  );
-
-  const costTotal = cutoffDate
-    ? sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${cutoffDate.toISOString()}), 0)`
-    : sql<string>`COALESCE(SUM(${usageLedger.costUsd}), 0)`;
-
-  const [row] = await db
-    .select({
-      cost5h: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.range5h.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.range5h.endTime.toISOString()}), 0)`,
-      costDaily: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.rangeDaily.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.rangeDaily.endTime.toISOString()}), 0)`,
-      costWeekly: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.rangeWeekly.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.rangeWeekly.endTime.toISOString()}), 0)`,
-      costMonthly: sql<string>`COALESCE(SUM(${usageLedger.costUsd}) FILTER (WHERE ${usageLedger.createdAt} >= ${ranges.rangeMonthly.startTime.toISOString()} AND ${usageLedger.createdAt} < ${ranges.rangeMonthly.endTime.toISOString()}), 0)`,
-      costTotal,
-    })
-    .from(usageLedger)
-    .where(
-      and(
-        eq(usageLedger.key, keyString),
-        LEDGER_BILLING_CONDITION,
-        ...(scanStart ? [gte(usageLedger.createdAt, scanStart)] : []),
-        lt(usageLedger.createdAt, scanEnd)
-      )
-    );
-
-  return {
-    cost5h: Number(row?.cost5h ?? 0),
-    costDaily: Number(row?.costDaily ?? 0),
-    costWeekly: Number(row?.costWeekly ?? 0),
-    costMonthly: Number(row?.costMonthly ?? 0),
-    costTotal: Number(row?.costTotal ?? 0),
-  };
+  return quotaCosts("key", keyString, ranges, resolveTotalCostCutoff(maxAgeDays, resetAt));
 }
 
 export interface CostEntryInTimeRange {
@@ -1309,17 +1136,5 @@ export async function sumProviderCostInTimeRange(
   startTime: Date,
   endTime: Date
 ): Promise<number> {
-  const result = await db
-    .select({ total: sql<number>`COALESCE(SUM(${usageLedger.costUsd}), 0)` })
-    .from(usageLedger)
-    .where(
-      and(
-        eq(usageLedger.finalProviderId, providerId),
-        gte(usageLedger.createdAt, startTime),
-        lt(usageLedger.createdAt, endTime),
-        LEDGER_BILLING_CONDITION
-      )
-    );
-
-  return Number(result[0]?.total || 0);
+  return Number(await sumLedgerCostInTimeRange("provider", providerId, startTime, endTime));
 }

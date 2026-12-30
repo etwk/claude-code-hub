@@ -343,6 +343,143 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     expect(await sharedVideoLimit(actor)).not.toBeNull();
   });
 
+  test("an ordinary check during settlement sees the hold, then exactly one charge", async () => {
+    // These imports must use the temporary pool installed in beforeAll.
+    const { sharedVideoLimit } = await import("@/app/v1/_lib/video/costs");
+    const actor = { ...owner, key: { ...owner.key, limitTotalUsd: 2.5 } };
+    await sql`UPDATE keys SET limit_5h_reset_mode = 'fixed' WHERE id = 1`;
+    try {
+      const job = await bind("concurrent-budget", actor, queued.id);
+      // Settlement has inserted the charge, but hasn't yet released the hold or committed.
+      let during: number | undefined;
+      getFixed5hOrdinaryCost.mockImplementationOnce(async () => {
+        during = (await sharedVideoLimit(actor))?.current;
+        return null;
+      });
+      await jobs.updateJob(job, completed);
+      expect(during).toBe(2.5);
+      expect(await sharedVideoLimit(actor)).toMatchObject({ current: 2.5 });
+    } finally {
+      await sql`UPDATE keys SET limit_5h_reset_mode = 'rolling' WHERE id = 1`;
+    }
+  });
+
+  test("keeps exact charges at both partial-hour edges and at overlapping resets", async () => {
+    // Use the isolated database, including the real ledger and rollup triggers.
+    const stats = await import("@/repository/statistics");
+    const { sumLedgerQuotaCosts } = await import("@/repository/usage-ledger");
+    const { sharedVideoLimit } = await import("@/app/v1/_lib/video/costs");
+    await sql`INSERT INTO usage_ledger
+      (request_id, user_id, key, provider_id, final_provider_id, created_at, cost_usd, endpoint)
+      SELECT -n, 1, 'first', 2, 1, '2025-01-01 10:00Z'::timestamptz + delta, cost, endpoint
+      FROM (VALUES
+        (1, interval '15 min 0.122999 s', 1, NULL),
+        (2, interval '15 min 0.123 s', 2, '/v1/videos'),
+        (3, interval '59 min 59.999999 s', 4, '/v1/music'),
+        (4, interval '1 hour', 8, '/v1/music'),
+        (5, interval '2 hours', 16, '/v1/messages'),
+        (6, interval '2 hours 20 min 0.456 s', 32, '/v1/messages'),
+        (7, interval '1 hour', 64, '/V1/Responses/Compact///'),
+        (8, interval '15 min 0.123 s', 128, '/V1/MESSAGES/COUNT_TOKENS/'),
+        (9, interval '1 hour', NULL, NULL)
+      ) AS v(n, delta, cost, endpoint)`;
+    const start = new Date("2025-01-01T10:15:00.123Z");
+    const middle = new Date("2025-01-01T11:00:00Z");
+    const end = new Date("2025-01-01T12:20:00.456Z");
+    expect(await stats.sumKeyCostInTimeRange(1, start, middle)).toBe(6);
+    expect(await stats.sumUserCostInTimeRange(1, middle, end)).toBe(24);
+    expect(await stats.sumProviderCostInTimeRange(1, start, end)).toBe(30);
+    expect(await stats.sumProviderTotalCost(2)).toBe(0);
+    expect(await stats.sumProviderTotalCost(1, start)).toBe(62);
+    expect(await stats.sumKeyTotalCostBatchByIds([1, 2], Infinity, new Map([[1, start]]))).toEqual(
+      new Map([
+        [1, 62],
+        [2, 0],
+      ])
+    );
+    expect(await stats.sumUserTotalCostBatch([1, 2], Infinity, new Map([[1, middle]]))).toEqual(
+      new Map([
+        [1, 56],
+        [2, 0],
+      ])
+    );
+    const later = new Date("2025-01-01T10:45:00Z");
+    const costs = await sumLedgerQuotaCosts("key", "first", [
+      { start, end },
+      { start, end: later },
+      { start: later, end: middle },
+      { start, end: start },
+    ]);
+    expect(costs.map(Number)).toEqual([30, 2, 4, 0]);
+    await bind("reset-budget");
+    const key = { ...owner.key, costResetAt: start, limitTotalUsd: 64.5 };
+    expect(await sharedVideoLimit({ ...owner, key })).toMatchObject({ current: 64.5 });
+    expect(await stats.sumUserTotalCostBatch([1], Infinity)).toEqual(new Map([[1, 63]]));
+    const expiry = new Date(start.getTime() + 5 * 60 * 60 * 1000);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2025-01-01T14:00:00Z"));
+      getFixed5hOrdinaryCost.mockResolvedValueOnce({ end: expiry, ordinaryUsd: "100" });
+      // Two partial-hour jobs (2 + 4), one whole-hour song (8), and a live hold (2.5).
+      expect(
+        await sharedVideoLimit({
+          ...owner,
+          key: { ...key, costResetAt: null, limit5hResetMode: "fixed", limit5hUsd: 99 },
+        })
+      ).toMatchObject({ period: "5h", current: 116.5 });
+      expect(
+        await sharedVideoLimit({
+          ...owner,
+          key: { ...key, limit5hResetMode: "rolling", limit5hUsd: 60 },
+        })
+      ).toMatchObject({ period: "5h", current: 64.5 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("applies only the net change of a mixed insert, conflict update and bulk reset", async () => {
+    // Use the isolated pool configured in beforeAll.
+    const { sumUserTotalCost } = await import("@/repository/statistics");
+    await sql`INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id, cost_usd, created_at)
+      VALUES (-1, 1, 'first', 1, 1, 1, now()), (-2, 1, 'first', 1, 1, 2, now())`;
+    await sql`INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id, cost_usd, created_at)
+      VALUES (-1, 1, 'first', 1, 1, 3, now()), (-3, 1, 'first', 1, 1, 4, now())
+      ON CONFLICT (request_id) DO UPDATE SET cost_usd = EXCLUDED.cost_usd`;
+    expect(await sumUserTotalCost(1, Infinity)).toBe(9);
+    await sql`DELETE FROM usage_ledger WHERE request_id IN (-1, -3)`;
+    expect(await sumUserTotalCost(1, Infinity)).toBe(2);
+  });
+
+  test("corrects re-attributed, excluded and deleted charges, including concurrent same-hour deltas", async () => {
+    // Import against the test pool, not the configured application database.
+    const stats = await import("@/repository/statistics");
+    await Promise.all(
+      Array.from(
+        { length: 8 },
+        (_, i) => sql`
+      INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id, cost_usd, created_at)
+      VALUES (${-i - 1}, 1, 'first', 1, 1, 0.125, '2025-01-01 01:00Z')`
+      )
+    );
+    expect(await stats.sumUserTotalCost(1, Infinity)).toBe(1);
+    await sql`UPDATE usage_ledger SET key = 'second', user_id = 2, final_provider_id = 2,
+      created_at = '2025-01-02 02:00Z', cost_usd = 3, endpoint = '/v1/music' WHERE request_id = -1`;
+    await sql`UPDATE usage_ledger SET blocked_by = 'warmup' WHERE request_id = -2`;
+    await sql`UPDATE usage_ledger SET is_replay = true WHERE request_id = -3`;
+    await sql`DELETE FROM usage_ledger WHERE request_id = -4`;
+    await sql`UPDATE usage_ledger SET cost_usd = NULL WHERE request_id = -5`;
+    await sql`UPDATE usage_ledger SET cost_usd = cost_usd + 0.125 WHERE request_id = -6`;
+    expect(await stats.sumKeyTotalCost("first", Infinity)).toBe(0.5);
+    expect(await stats.sumUserTotalCost(1, Infinity)).toBe(0.5);
+    expect(await stats.sumProviderTotalCost(1)).toBe(0.5);
+    expect(await stats.sumUserTotalCost(2, Infinity)).toBe(3);
+    expect(await stats.sumKeyTotalCost("second", Infinity)).toBe(3);
+    expect(await stats.sumProviderTotalCost(2, new Date("2025-01-02T02:00Z"))).toBe(3);
+    await sql`TRUNCATE usage_ledger`;
+    expect(await stats.sumUserTotalCost(2, Infinity)).toBe(0);
+  });
+
   test("enforces an active fixed window after a lost cache update and frees it at reset", async () => {
     const actor: VideoActor = {
       ...owner,

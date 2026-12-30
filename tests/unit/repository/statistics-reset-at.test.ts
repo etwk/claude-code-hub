@@ -212,13 +212,12 @@ describe("statistics resetAt parameter", () => {
 
       expect(result.get(10)).toBe(9.25);
       expect(query.params.slice(0, 3)).toEqual([10, 10, expectedCutoff]);
-      expect(query.sql).toContain('ON "usage_ledger"."user_id" = c.entity_key');
+      expect(query.sql).toContain('"usage_ledger"."user_id" = c.entity_key');
       expect(query.sql).toContain('"usage_ledger"."created_at" >= c.cutoff');
       expect(query.sql).toContain('"usage_ledger"."blocked_by" IS NULL');
       expect(query.sql).toContain('"usage_ledger"."is_replay" = false');
       expect(query.params).toContain("/v1/messages/count_tokens");
       expect(query.params).toContain("/v1/responses/compact");
-      expect(query.sql).not.toMatch(/\bWHERE\b/i);
       expect(query.sql).not.toContain('"message_request"');
     });
 
@@ -231,7 +230,6 @@ describe("statistics resetAt parameter", () => {
 
       expect(result.get(10)).toBe(0);
       expect(dbExecuteMock).not.toHaveBeenCalled();
-      expect(query.sql).toContain('"usage_ledger"."created_at" >=');
       expect(query.params).toContain("2026-02-22T00:00:00.000Z");
     });
 
@@ -264,7 +262,6 @@ describe("statistics resetAt parameter", () => {
         30,
         resetAt.toISOString(),
       ]);
-      expect(executedQuery().params).toHaveLength(11);
     });
 
     test("chunks reset aggregation after 1000 unique IDs without losing totals", async () => {
@@ -383,7 +380,7 @@ describe("statistics resetAt parameter", () => {
         "sk-shared",
         laterReset.toISOString(),
       ]);
-      expect(query.sql).toContain('ON "usage_ledger"."key" = c.entity_key');
+      expect(query.sql).toContain('"usage_ledger"."key" = c.entity_key');
       expect(query.sql).toContain("GROUP BY c.entity_id");
       expect(dbExecuteMock).toHaveBeenCalledTimes(1);
     });
@@ -418,8 +415,7 @@ describe("statistics resetAt parameter", () => {
         [4, 0],
         [99, 0],
       ]);
-      const query = dialect.sqlToQuery(dbWhereMock.mock.calls[1][0] as SQL);
-      expect(query.sql).not.toContain('"usage_ledger"."created_at"');
+      expect(dbWhereMock.mock.calls[1][0]).toBeUndefined();
     });
 
     test("missing key mappings return zeros without an aggregate query", async () => {

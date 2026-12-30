@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, type SQL, sql } from "drizzle-orm";
+import { and, eq, type SQL, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
 import { keys, messageRequest, providers, usageLedger, users, videoJobs } from "@/drizzle/schema";
 import { PROVIDER_GROUP } from "@/lib/constants/provider.constants";
@@ -15,17 +15,10 @@ import { sanitizeMultiplier } from "@/lib/utils/cost-calculation";
 import { COST_SCALE, Decimal } from "@/lib/utils/currency";
 import { resolvePricingForModelRecords } from "@/lib/utils/pricing-resolution";
 import { resolveBillingProviderGroups } from "@/lib/utils/provider-group";
-import { LEDGER_BILLING_CONDITION } from "@/repository/_shared/ledger-conditions";
+import { type CostScope, costRows } from "@/repository/_shared/ledger-costs";
 import { findLatestPriceByModel } from "@/repository/model-price";
 import { getGroupCostMultiplier } from "@/repository/provider-groups";
-import {
-  JOB_ENDPOINTS,
-  JOB_WORDS,
-  type JobKind,
-  type VideoActor,
-  VideoError,
-  type VideoQuote,
-} from "./types";
+import { JOB_WORDS, type JobKind, type VideoActor, VideoError, type VideoQuote } from "./types";
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
@@ -112,7 +105,6 @@ function ledgerKey(keyId: number, userId: number) {
 
 type BudgetReader = Pick<Transaction, "execute">;
 type SharedOwner = Pick<VideoActor, "user" | "key">;
-type Scope = "key" | "user" | "provider";
 
 interface BudgetWindow {
   period: TimePeriod | "total";
@@ -134,34 +126,35 @@ interface BudgetHit {
 async function checkBudget(
   tx: BudgetReader,
   windows: BudgetWindow[],
-  ledgerOwner: SQL,
+  scope: CostScope,
+  ledgerOwner: number | string,
   jobOwner: SQL | undefined,
   costUsd: string | null
 ): Promise<BudgetHit | null> {
   let earliest = windows[0].start;
   const sums = windows.map(({ start, ordinaryUsd }, index) => {
     if (!start || (earliest && start < earliest)) earliest = start;
-    const filter = start ? sql`FILTER (WHERE ${gte(usageLedger.createdAt, start)})` : sql``;
-    const spent = sql`COALESCE(SUM(${usageLedger.costUsd}) ${filter}, 0) AS ${sql.identifier(`spent${index}`)}`;
+    const filter = start ? sql`FILTER (WHERE costs.created_at >= ${start.toISOString()})` : sql``;
+    const spent = sql`COALESCE(SUM(costs.cost_usd) ${filter}, 0) AS ${sql.identifier(`spent${index}`)}`;
     if (!ordinaryUsd || !start) return spent;
     // Keep settled jobs and live holds in the same SQL snapshot even if a
     // job completes after we read the Redis counter.
-    return sql`${spent}, COALESCE(SUM(${usageLedger.costUsd}) FILTER (
-      WHERE ${gte(usageLedger.createdAt, start)} AND ${inArray(usageLedger.endpoint, JOB_ENDPOINTS)}
+    return sql`${spent}, COALESCE(SUM(costs.cost_usd) FILTER (
+      WHERE costs.created_at >= ${start.toISOString()} AND costs.is_job
     ), 0) AS fixed_videos`;
   });
-  const active = inArray(videoJobs.status, ["queued", "in_progress"]);
-  const ledgerFilter = and(
+  const active = sql`${videoJobs.status} IN ('queued', 'in_progress')`;
+  const charges = costRows(
+    scope,
     ledgerOwner,
-    LEDGER_BILLING_CONDITION,
-    earliest ? gte(usageLedger.createdAt, earliest) : undefined
+    windows.map((window) => window.start)
   );
   const [row] = await tx.execute<Record<string, string>>(sql`
     SELECT (SELECT COALESCE(SUM(${videoJobs.costUsd}), 0) FROM ${videoJobs}
             WHERE ${and(jobOwner, active)}) AS held,
            ${sql.join(sums, sql`, `)}
-    FROM ${usageLedger}
-    WHERE ${ledgerFilter}
+    FROM ${charges}
+    ${earliest ? sql`WHERE costs.created_at >= ${earliest.toISOString()}` : sql``}
   `);
   const held = new Decimal(row.held);
   for (const [i, { period, limit, ordinaryUsd }] of windows.entries()) {
@@ -188,7 +181,7 @@ const FIXED_WINDOW_MS = 5 * 60 * 60 * 1000;
 // later videos. With neither anchor, the old window expired: do not roll it.
 async function fixedWindowEnd(
   tx: BudgetReader,
-  scope: Scope,
+  scope: CostScope,
   id: number,
   now: Date,
   resetAt: Date | null | undefined,
@@ -279,18 +272,13 @@ async function budgetHit(
       windows.push({ period: "total", start: start ?? null, limit: owner.limitTotalUsd });
     }
     if (!windows.length) continue;
-    // Bind the authenticated key's own string: Postgres plans an unnamed statement for the
-    // value, so it uses the key's index. A key read by subquery is unknown at planning and
-    // averages over every key, which scanned the whole ledger.
-    const ledgerOwner =
-      scope === "key"
-        ? eq(usageLedger.key, key.key)
-        : eq(scope === "user" ? usageLedger.userId : usageLedger.finalProviderId, owner.id);
+    // Bind the authenticated string directly, including on partial-hour index scans.
+    const ledgerOwner = scope === "key" ? key.key : owner.id;
     const jobOwner =
       scope === "key"
         ? and(eq(videoJobs.userId, user.id), eq(videoJobs.keyId, key.id))
         : eq(scope === "user" ? videoJobs.userId : videoJobs.providerId, owner.id);
-    const hit = await checkBudget(tx, windows, ledgerOwner, jobOwner, costUsd);
+    const hit = await checkBudget(tx, windows, scope, ledgerOwner, jobOwner, costUsd);
     if (hit) return hit;
   }
   return null;
@@ -397,8 +385,8 @@ export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferS
   // The job is still pending under the settlement lock. Add it exactly once
   // to the already-completed video component for each owner.
   const { key, user, provider } = settings;
-  const anchors: Partial<Pick<typeof videoJobs.$inferInsert, `${Scope}5hUntil`>> = {};
-  const fixed5h: Partial<Record<Scope, Fixed5hSnapshot>> = {};
+  const anchors: Partial<Pick<typeof videoJobs.$inferInsert, `${CostScope}5hUntil`>> = {};
+  const fixed5h: Partial<Record<CostScope, Fixed5hSnapshot>> = {};
   for (const scope of ["key", "user", "provider"] as const) {
     const owner = settings[scope];
     if (owner.limit5hResetMode !== "fixed") continue;
@@ -416,9 +404,6 @@ export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferS
       usageUsd: new Decimal(anchor?.videoUsd ?? 0).plus(job.costUsd).toFixed(COST_SCALE),
     };
   }
-  if (Object.keys(anchors).length) {
-    await tx.update(videoJobs).set(anchors).where(eq(videoJobs.id, job.id));
-  }
   const cost = Number(job.costUsd);
   const lease = (owner: typeof key) => ({
     id: owner.id,
@@ -426,6 +411,7 @@ export async function settleVideo(tx: Transaction, job: typeof videoJobs.$inferS
   });
   return {
     requestId,
+    anchors,
     async afterCommit() {
       const results = await Promise.allSettled([
         RateLimitService.trackCost(key.id, provider.id, job.id, cost, {
