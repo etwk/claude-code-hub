@@ -38,8 +38,8 @@ import type { DailyResetMode } from "./time-utils";
 /**
  * Parameters for getting/refreshing a cost lease
  */
-export interface GetCostLeaseParams {
-  entityType: LeaseEntityTypeType;
+export interface GetCostLeaseParams<EntityType extends LeaseEntityTypeType = LeaseEntityTypeType> {
+  entityType: EntityType;
   entityId: number;
   window: LeaseWindowType;
   limitAmount: number;
@@ -162,75 +162,69 @@ export class LeaseService {
     };
   }
 
-  /**
-   * Get a cost lease for an entity/window combination
-   *
-   * 1. Try to get cached lease from Redis
-   * 2. If valid (not expired), return it
-   * 3. If missing or expired, refresh from DB
-   * 4. If limitAmount changed, refresh from DB
-   * 5. On error, fail-open (return null)
-   */
+  private static getLeaseKey(params: GetCostLeaseParams): string {
+    return buildLeaseKey(params.entityType, params.entityId, params.window, params.resetMode);
+  }
+
+  private static validateCachedLease(
+    cached: string | null,
+    params: GetCostLeaseParams,
+    key: string
+  ): BudgetLease | null {
+    const lease = cached ? deserializeLease(cached) : null;
+    if (!lease || isLeaseExpired(lease)) return null;
+
+    if (
+      lease.window === "5h" &&
+      lease.resetMode === "fixed" &&
+      typeof lease.windowResetAtMs === "number" &&
+      lease.windowResetAtMs <= Date.now()
+    ) {
+      logger.debug("[LeaseService] Fixed 5h window already reset, force refresh", {
+        key,
+        windowResetAtMs: lease.windowResetAtMs,
+      });
+      return null;
+    }
+
+    if (lease.limitAmount !== params.limitAmount) {
+      logger.debug("[LeaseService] Limit changed, force refresh", {
+        key,
+        cachedLimit: lease.limitAmount,
+        newLimit: params.limitAmount,
+      });
+      return null;
+    }
+
+    const paramResetAtMs = params.costResetAt instanceof Date ? params.costResetAt.getTime() : null;
+    if ((lease.costResetAtMs ?? null) !== paramResetAtMs) {
+      logger.debug("[LeaseService] costResetAt changed, force refresh", {
+        key,
+        cachedResetAtMs: lease.costResetAtMs ?? null,
+        newResetAtMs: paramResetAtMs,
+      });
+      return null;
+    }
+
+    logger.debug("[LeaseService] Cache hit", {
+      key,
+      remaining: lease.remainingBudget,
+    });
+    return lease;
+  }
+
+  /** Get a valid cached lease, or refresh it. On error, fail open for this window. */
   static async getCostLease(params: GetCostLeaseParams): Promise<BudgetLease | null> {
-    const { entityType, entityId, window, limitAmount } = params;
+    const { entityType, entityId, window } = params;
 
     try {
       const redis = LeaseService.redis;
-      const leaseKey = buildLeaseKey(entityType, entityId, window, params.resetMode);
-
-      // Try Redis cache first
-      if (redis && redis.status === "ready") {
-        const cached = await redis.get(leaseKey);
-
-        if (cached) {
-          const lease = deserializeLease(cached);
-
-          if (lease && !isLeaseExpired(lease)) {
-            if (
-              lease.window === "5h" &&
-              lease.resetMode === "fixed" &&
-              typeof lease.windowResetAtMs === "number" &&
-              lease.windowResetAtMs <= Date.now()
-            ) {
-              logger.debug("[LeaseService] Fixed 5h window already reset, force refresh", {
-                key: leaseKey,
-                windowResetAtMs: lease.windowResetAtMs,
-              });
-              return await LeaseService.refreshCostLeaseFromDb(params);
-            }
-
-            // Check if limit changed - force refresh if so
-            if (lease.limitAmount !== limitAmount) {
-              logger.debug("[LeaseService] Limit changed, force refresh", {
-                key: leaseKey,
-                cachedLimit: lease.limitAmount,
-                newLimit: limitAmount,
-              });
-              return await LeaseService.refreshCostLeaseFromDb(params);
-            }
-
-            // Check if costResetAt changed - force refresh if so
-            const paramResetAtMs =
-              params.costResetAt instanceof Date ? params.costResetAt.getTime() : null;
-            if ((lease.costResetAtMs ?? null) !== paramResetAtMs) {
-              logger.debug("[LeaseService] costResetAt changed, force refresh", {
-                key: leaseKey,
-                cachedResetAtMs: lease.costResetAtMs ?? null,
-                newResetAtMs: paramResetAtMs,
-              });
-              return await LeaseService.refreshCostLeaseFromDb(params);
-            }
-
-            logger.debug("[LeaseService] Cache hit", {
-              key: leaseKey,
-              remaining: lease.remainingBudget,
-            });
-            return lease;
-          }
-        }
+      if (redis?.status === "ready") {
+        const key = LeaseService.getLeaseKey(params);
+        const cached = await redis.get(key);
+        const lease = LeaseService.validateCachedLease(cached, params, key);
+        if (lease) return lease;
       }
-
-      // Cache miss or expired - refresh from DB
       return await LeaseService.refreshCostLeaseFromDb(params);
     } catch (error) {
       logger.error("[LeaseService] getCostLease failed, fail-open", {
@@ -241,6 +235,57 @@ export class LeaseService {
       });
       return null;
     }
+  }
+
+  private static async prefetchCostLeases(
+    checks: readonly GetCostLeaseParams[]
+  ): Promise<{ keys: string[]; values: (string | null)[] } | null> {
+    try {
+      const redis = LeaseService.redis;
+      if (redis?.status === "ready") {
+        const keys = checks.map(LeaseService.getLeaseKey);
+        return { keys, values: await redis.mget(keys) };
+      }
+    } catch (error) {
+      logger.warn("[LeaseService] Batched read failed, checking leases individually", { error });
+    }
+    return null;
+  }
+
+  /** Read-only prefetch; evaluate/refresh only in policy order and stop at the first rejection. */
+  static async findExhaustedCostLease<Check extends GetCostLeaseParams>(
+    checks: readonly Check[],
+    options?: { batchRead: boolean }
+  ): Promise<{ check: Check; lease: BudgetLease } | null> {
+    let batch =
+      options?.batchRead && checks.length > 1
+        ? await LeaseService.prefetchCostLeases(checks)
+        : null;
+
+    for (let index = 0; index < checks.length; index += 1) {
+      const check = checks[index];
+      let lease = batch
+        ? LeaseService.validateCachedLease(batch.values[index], check, batch.keys[index])
+        : null;
+      if (!lease) {
+        // Retry this key with GET, which distinguishes a miss from WRONGTYPE.
+        // Never use the earlier snapshot after waiting on a possible refresh:
+        // a later lease may be settled, invalidated, or expire in the meantime.
+        batch = null;
+        lease = await LeaseService.getCostLease(check);
+      }
+      if (!lease) {
+        logger.warn("[RateLimit] Lease retrieval failed, fail-open", {
+          entityType: check.entityType,
+          entityId: check.entityId,
+          window: check.window,
+        });
+        continue;
+      }
+      if (lease.remainingBudget <= 0) return { check, lease };
+    }
+
+    return null;
   }
 
   /**
