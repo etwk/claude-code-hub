@@ -104,6 +104,45 @@ export async function sumLedgerQuotaCosts(
   return ranges.map((_, i) => row[`r${i}`] ?? "0");
 }
 
+// costRows binds the owner list again for each split hour. Cap parameters per statement
+// without limiting the number of owners considered for an alert run.
+const ALERT_OWNER_BATCH_SIZE = 256;
+
+/** Scheduled alert subtotals by ledger owner, in the same order as the input windows. */
+export async function sumLedgerAlertCostsByOwner(
+  scope: "key" | "provider",
+  owners: string[] | number[],
+  ranges: readonly { startTime: Date; endTime: Date }[]
+): Promise<Map<string, number[]>> {
+  const result = new Map<string, number[]>();
+  if (!owners.length || !ranges.length) return result;
+
+  const totals = ranges.map(
+    ({ startTime, endTime }, index) => sql`
+      COALESCE(SUM(costs.cost_usd) FILTER (
+        WHERE costs.created_at >= ${startTime.toISOString()}
+          AND costs.created_at < ${endTime.toISOString()}
+      ), 0) AS ${sql.identifier(`r${index}`)}`
+  );
+  const bounds = ranges.flatMap(({ startTime, endTime }) => [startTime, endTime]);
+  const earliest = new Date(Math.min(...ranges.map(({ startTime }) => startTime.getTime())));
+  const latest = new Date(Math.max(...ranges.map(({ endTime }) => endTime.getTime())));
+  for (let offset = 0; offset < owners.length; offset += ALERT_OWNER_BATCH_SIZE) {
+    const rows = await db.execute<Record<string, string>>(sql`
+      SELECT costs.owner, ${sql.join(totals, sql`, `)}
+      FROM ${costRows(scope, owners.slice(offset, offset + ALERT_OWNER_BATCH_SIZE), bounds)}
+      WHERE costs.created_at >= ${earliest.toISOString()} AND costs.created_at < ${latest.toISOString()}
+      GROUP BY costs.owner`);
+    for (const row of rows) {
+      result.set(
+        row.owner,
+        ranges.map((_, index) => Number(row[`r${index}`]))
+      );
+    }
+  }
+  return result;
+}
+
 /**
  * Request count within a time range for rate-limit checks.
  */

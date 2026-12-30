@@ -6,7 +6,11 @@ import {
   handleOpenAICompatibleModels,
 } from "@/app/v1/_lib/models/available-models";
 import { authorizeJob, checkVideoPrompt, videoProvider } from "@/app/v1/_lib/video/access";
-import { reconcileVideos } from "@/app/v1/_lib/video/reconciler";
+import {
+  reconcileVideos,
+  startVideoReconciler,
+  stopVideoReconciler,
+} from "@/app/v1/_lib/video/reconciler";
 import type { VideoActor, VideoJob } from "@/app/v1/_lib/video/types";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
@@ -303,6 +307,94 @@ describe("persisted job reconciliation", () => {
   beforeEach(() => {
     mocks.pending.mockResolvedValue([job]);
     mocks.update.mockResolvedValue({ ...job, status: "completed", progress: 100 });
+  });
+
+  it("polls eight slow jobs in two deadline waves without overlapping ticks", async () => {
+    vi.useFakeTimers();
+    // Native AbortSignal timers do not advance with fake time.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const deadline = new AbortController();
+      setTimeout(() => deadline.abort(), ms);
+      return deadline.signal;
+    });
+    const batch = Array.from({ length: 8 }, (_, i) => ({
+      ...job,
+      id: `local-${i}`,
+      upstreamId: `upstream-${i}`,
+    }));
+    mocks.pending.mockResolvedValueOnce(batch).mockResolvedValue([]);
+    let inFlight = 0;
+    let peak = 0;
+    mocks.upstream.mockImplementation((_: URL, { signal }: { signal: AbortSignal }) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      const { promise, reject } = Promise.withResolvers();
+      signal.addEventListener(
+        "abort",
+        () => {
+          inFlight--;
+          reject(signal.reason);
+        },
+        { once: true }
+      );
+      return promise;
+    });
+    try {
+      startVideoReconciler();
+      startVideoReconciler();
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(mocks.upstream).toHaveBeenCalledTimes(4);
+      expect(inFlight).toBe(4);
+      await vi.advanceTimersByTimeAsync(5_001);
+      expect(mocks.pending.mock.calls).toEqual([[8]]);
+      expect(mocks.upstream).toHaveBeenCalledTimes(8);
+      expect(inFlight).toBe(4);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(inFlight).toBe(0);
+      expect(peak).toBe(4);
+      expect(timeout.mock.calls).toEqual(Array.from({ length: 8 }, () => [10_000]));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(mocks.pending.mock.calls).toEqual([[8], [8]]);
+      expect(mocks.retire).not.toHaveBeenCalled();
+    } finally {
+      await stopVideoReconciler();
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for in-flight cancellation and never starts the remaining claimed jobs", async () => {
+    const batch = Array.from({ length: 8 }, (_, i) => ({
+      ...job,
+      id: `local-${i}`,
+      upstreamId: `upstream-${i}`,
+    }));
+    mocks.pending.mockResolvedValueOnce(batch);
+    const cancellations: AbortSignal[] = [];
+    const { promise: started, resolve: allStarted } = Promise.withResolvers<void>();
+    const { promise: released, resolve: release } = Promise.withResolvers<void>();
+    mocks.upstream.mockImplementation(async (_: URL, { signal }: { signal: AbortSignal }) => {
+      cancellations.push(signal);
+      if (cancellations.length === 4) allStarted();
+      await released;
+      signal.throwIfAborted();
+    });
+    startVideoReconciler();
+    try {
+      await started;
+      const stop = stopVideoReconciler();
+      const onStopped = vi.fn();
+      void stop.then(onStopped);
+      expect(cancellations.every((signal) => signal.aborted)).toBe(true);
+      await Promise.resolve();
+      expect(onStopped).not.toHaveBeenCalled();
+      release();
+      await stop;
+      expect(mocks.upstream).toHaveBeenCalledTimes(4);
+      expect(mocks.retire).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await stopVideoReconciler();
+    }
   });
 
   it("settles with the original provider and model after rotation, even during drain", async () => {
