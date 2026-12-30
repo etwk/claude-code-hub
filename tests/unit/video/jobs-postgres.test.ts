@@ -29,7 +29,7 @@ const { trackCost, settleLeaseBudgets, getFixed5hOrdinaryCost } = vi.hoisted(() 
 vi.mock("@/lib/rate-limit", () => ({
   RateLimitService: { trackCost, settleLeaseBudgets, getFixed5hOrdinaryCost },
 }));
-vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: async () => "UTC" }));
+vi.mock("@/lib/utils/timezone", () => ({ resolveSystemTimezone: vi.fn(async () => "UTC") }));
 
 // Linux + an already-local image only. No pulls, configured DSN, published ports or TCP listeners.
 const dockerHost = ["--host", "unix:///var/run/docker.sock"];
@@ -84,6 +84,7 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
   let container: string;
   let sql: postgres.Sql;
   let jobs: typeof Jobs;
+  let capturedQueries: string[] | undefined;
 
   beforeAll(async () => {
     dir = await mkdtemp(join(tmpdir(), "video-pg-"));
@@ -137,7 +138,9 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       max: 8,
       onnotice: () => {},
     });
-    const db = drizzle(sql);
+    const db = drizzle(sql, {
+      logger: { logQuery: (query) => capturedQueries?.push(query) },
+    });
     await migrate(db, { migrationsFolder: "drizzle" });
     await sql`
       INSERT INTO users (id, name) VALUES (1, 'one'), (2, 'two')`;
@@ -941,6 +944,121 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     ).toMatchObject({ id: "next" });
   });
 
+  test("scheduled cost alerts match individual sums across split hours in four database reads", async () => {
+    // Load these readers only after replacing the configured pool with the temporary socket.
+    const { generateCostAlerts } = await import("@/lib/notification/tasks/cost-alert");
+    const { getTimeRangeForPeriod } = await import("@/lib/rate-limit/time-utils");
+    const { resolveSystemTimezone } = await import("@/lib/utils/timezone");
+    const { sumKeyCostInTimeRange, sumProviderCostInTimeRange } = await import(
+      "@/repository/statistics"
+    );
+    const timezone = vi.mocked(resolveSystemTimezone).mockResolvedValue("Asia/Kathmandu");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-07-01T06:12:34.567Z"));
+    try {
+      // Fixed reset and a disabled/deleted key with positive limits are intentionally
+      // included by the existing scheduled (not enforcement) policy.
+      await sql`INSERT INTO keys (id, user_id, key, name, limit_5h_usd, limit_weekly_usd,
+        limit_monthly_usd, limit_5h_reset_mode, is_enabled, deleted_at, cost_reset_at) VALUES
+        (11, 1, 'secret-one', 'one-alert', 10, 15, 16, 'fixed', false, now(), now()),
+        (12, 1, 'secret-two', 'two-alert', 0, NULL, 10, 'rolling', true, NULL, NULL)`;
+      await sql`INSERT INTO providers (id, name, url, key, provider_vendor_id, limit_weekly_usd,
+        limit_monthly_usd) VALUES
+        (11, 'first-provider', 'https://example.invalid', 'test', 1, 10, 20),
+        (12, 'last-provider', 'https://example.invalid', 'test', 1, 15, 16)`;
+      await sql`INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id,
+        endpoint, cost_usd, created_at, blocked_by, is_replay) VALUES
+        (-1, 1, 'secret-one', 11, 12, NULL, 1, '2025-06-29 18:15:00Z', NULL, false),
+        (-2, 1, 'secret-one', 11, 12, NULL, 2, '2025-06-30 18:15:00Z', NULL, false),
+        (-3, 1, 'secret-one', 11, 12, '/v1/videos', 3, '2025-07-01 01:12:34.566Z', NULL, false),
+        (-4, 1, 'secret-one', 11, 12, '/v1/music', 4, '2025-07-01 01:12:34.567Z', NULL, false),
+        (-5, 1, 'secret-one', 11, 12, NULL, 4, '2025-07-01 03:00:00Z', NULL, false),
+        (-6, 1, 'secret-one', 11, 12, NULL, 100, '2025-07-01 06:12:34.567Z', NULL, false),
+        (-7, 1, 'secret-one', 11, 12, NULL, 100, '2025-06-29 18:14:59.999Z', NULL, false),
+        (-8, 1, 'secret-one', 11, 12, NULL, 100, '2025-07-01 06:00:00Z', 'warmup', false),
+        (-9, 1, 'secret-one', 11, 12, NULL, 100, '2025-07-01 02:00:00Z', NULL, true),
+        (-10, 1, 'secret-one', 11, 12, '/v1/RESPONSES/COMPACT/', 100, '2025-07-01 06:00:00Z', NULL, false),
+        (-11, 1, 'secret-two', 11, 11, NULL, 7.99, '2025-07-01 04:00:00Z', NULL, false),
+        (-12, 2, 'third', 11, 11, NULL, 1, '2025-07-01 04:00:00Z', NULL, false)`;
+      const threshold = 0.8;
+      const [fiveHours, week, month] = await Promise.all([
+        getTimeRangeForPeriod("5h"),
+        getTimeRangeForPeriod("weekly"),
+        getTimeRangeForPeriod("monthly"),
+      ]);
+      capturedQueries = [];
+      const legacyCosts = await Promise.all([
+        sumKeyCostInTimeRange(11, fiveHours.startTime, fiveHours.endTime),
+        sumKeyCostInTimeRange(11, week.startTime, week.endTime),
+        sumKeyCostInTimeRange(11, month.startTime, month.endTime),
+        sumKeyCostInTimeRange(12, month.startTime, month.endTime),
+        sumProviderCostInTimeRange(11, week.startTime, week.endTime),
+        sumProviderCostInTimeRange(11, month.startTime, month.endTime),
+        sumProviderCostInTimeRange(12, week.startTime, week.endTime),
+        sumProviderCostInTimeRange(12, month.startTime, month.endTime),
+      ]);
+      expect(legacyCosts).toEqual([8, 14, 13, 7.99, 8.99, 8.99, 14, 13]);
+      expect(capturedQueries.filter((query) => query.includes('"usage_cost_hourly"'))).toHaveLength(
+        8
+      );
+      capturedQueries = [];
+      const alerts = await generateCostAlerts(threshold);
+      expect(alerts).toEqual(
+        [
+          ["user", 11, "one-alert", legacyCosts[0], 10, "5小时"],
+          ["user", 11, "one-alert", legacyCosts[1], 15, "本周"],
+          ["user", 11, "one-alert", legacyCosts[2], 16, "本月"],
+          ["provider", 11, "first-provider", legacyCosts[4], 10, "本周"],
+          ["provider", 12, "last-provider", legacyCosts[6], 15, "本周"],
+          ["provider", 12, "last-provider", legacyCosts[7], 16, "本月"],
+        ].map(([targetType, targetId, targetName, currentCost, quotaLimit, period]) => ({
+          targetType,
+          targetId,
+          targetName,
+          currentCost,
+          quotaLimit,
+          period,
+          threshold,
+        }))
+      );
+      expect(capturedQueries).toHaveLength(4);
+      expect(capturedQueries.filter((query) => query.includes('"usage_cost_hourly"'))).toHaveLength(
+        2
+      );
+    } finally {
+      capturedQueries = undefined;
+      vi.useRealTimers();
+      timezone.mockResolvedValue("UTC");
+      await sql`DELETE FROM keys WHERE id IN (11, 12)`;
+      await sql`DELETE FROM providers WHERE id IN (11, 12)`;
+    }
+  });
+
+  test("scheduled alerts cover owners beyond one bounded ledger batch", async () => {
+    // The test pool is installed by beforeAll; do not hoist the reader import.
+    const { generateCostAlerts } = await import("@/lib/notification/tasks/cost-alert");
+    const ids = await sql<{ id: number }[]>`
+      INSERT INTO keys (id, user_id, key, name, limit_5h_usd)
+      SELECT i, 1, 'batch-' || i, 'batch-' || i, 1
+      FROM generate_series(1001, 1257) i RETURNING id`;
+    try {
+      await sql`INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id,
+        cost_usd, created_at) VALUES (-1, 1, 'batch-1257', 1, 1, 1, now() - interval '1 minute')`;
+      capturedQueries = [];
+      const alerts = await generateCostAlerts(0.8);
+      expect(alerts.map(({ targetId, currentCost }) => [targetId, currentCost])).toEqual([
+        [1257, 1],
+      ]);
+      expect(capturedQueries).toHaveLength(4);
+      expect(capturedQueries.filter((query) => query.includes('"usage_cost_hourly"'))).toHaveLength(
+        2
+      );
+    } finally {
+      capturedQueries = undefined;
+      await sql`DELETE FROM keys WHERE id IN ${sql(ids.map(({ id }) => id))}`;
+    }
+  });
+
   test("HTTP upload, replay, poll and list use one local ID and charge through the real ledger trigger", async () => {
     const received: string[] = [];
     const deletions: string[] = [];
@@ -950,6 +1068,8 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     let loseFirstResponse = true;
     let acceptCancellation = false;
     let cancelled = false;
+    let completedPolls = 0;
+    const simultaneousPolls = Promise.withResolvers<void>();
     const cancelRequests: number[] = [];
     const server = createServer((req, res) => {
       let bodyBytes = 0;
@@ -1033,18 +1153,22 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
         }
         const failed = req.url === "/v1/videos/failed";
         if (!submit && !failed && req.url !== "/v1/videos/upstream") res.statusCode = 404;
-        res.end(
-          JSON.stringify({
-            id: failed ? "failed" : queued.id,
-            object: "video",
-            model: owner.model,
-            size: quote.size,
-            seconds: String(quote.seconds),
-            status: failed ? "failed" : status,
-            progress: failed || status !== "completed" ? 0 : 100,
-            error: failed ? { code: "upstream_failure" } : null,
-          })
-        );
+        const reply = JSON.stringify({
+          id: failed ? "failed" : queued.id,
+          object: "video",
+          model: owner.model,
+          size: quote.size,
+          seconds: String(quote.seconds),
+          status: failed ? "failed" : status,
+          progress: failed || status !== "completed" ? 0 : 100,
+          error: failed ? { code: "upstream_failure" } : null,
+        });
+        if (req.method === "GET" && req.url === "/v1/videos/upstream" && status === "completed") {
+          if (++completedPolls === 2) simultaneousPolls.resolve();
+          void simultaneousPolls.promise.then(() => res.end(reply));
+        } else {
+          res.end(reply);
+        }
       });
     });
     server.listen(0, "127.0.0.1");
@@ -1152,12 +1276,16 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       ).rejects.toMatchObject({ status: 429 });
       status = "completed";
       await sql`UPDATE video_jobs SET last_observed_at = now() - interval '3 days'`;
-      // Same isolated provider resolution as the handler. No client polls before reconciliation.
+      // The upstream withholds both completion replies until the scheduler and
+      // the authorized client have each attempted to settle the same claim.
       const { reconcileVideos } = await import("@/app/v1/_lib/video/reconciler");
-      await reconcileVideos(new AbortController().signal);
+      const [, poll] = await Promise.all([
+        reconcileVideos(new AbortController().signal),
+        app.request(`/v1/videos/${id}`),
+      ]);
+      expect(completedPolls).toBe(2);
       expect(await jobs.findJob(owner, id)).toMatchObject({ status: "completed" });
       expect(trackCost).toHaveBeenCalledOnce();
-      const poll = await app.request(`/v1/videos/${id}`);
       expect(await poll.json()).toMatchObject({ id, status: "completed" });
       const list = await app.request("/v1/videos");
       expect(await list.json()).toMatchObject({
