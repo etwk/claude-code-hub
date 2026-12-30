@@ -5,6 +5,21 @@ import {
   getUsageLogsExportStatus,
   startUsageLogsExport,
 } from "@/actions/usage-logs";
+import { exportResultStore, exportStatusStore, exportTestRedis } from "./usage-logs-export-fixture";
+
+const exportLimits = vi.hoisted(() => ({ csvBytes: undefined as number | undefined }));
+vi.mock(import("@/lib/usage-logs/export/limits"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    EXPORT_FILE_MAX_BYTES: {
+      ...actual.EXPORT_FILE_MAX_BYTES,
+      get csv() {
+        return exportLimits.csvBytes ?? actual.EXPORT_FILE_MAX_BYTES.csv;
+      },
+    },
+  };
+});
 
 const {
   getSessionMock,
@@ -19,8 +34,6 @@ const {
   findUsageLogsBatchMock: vi.fn(),
   findUsageLogsStatsMock: vi.fn(),
 }));
-const exportStatusStore = new Map<string, unknown>();
-const exportCsvStore = new Map<string, string>();
 
 vi.mock("@/lib/auth", () => {
   return {
@@ -32,49 +45,7 @@ vi.mock("@/lib/utils/timezone", () => ({
   resolveSystemTimezone: vi.fn(async () => "UTC"),
 }));
 
-vi.mock("@/lib/redis/redis-kv-store", () => ({
-  RedisKVStore: class MockRedisKVStore<T> {
-    private readonly prefix: string;
-
-    constructor(options: { prefix: string }) {
-      this.prefix = options.prefix;
-    }
-
-    async set(key: string, value: T) {
-      if (this.prefix.includes(":status:")) {
-        exportStatusStore.set(key, value);
-      } else {
-        exportCsvStore.set(key, value as string);
-      }
-      return true;
-    }
-
-    async get(key: string) {
-      if (this.prefix.includes(":status:")) {
-        return (exportStatusStore.get(key) as T | undefined) ?? null;
-      }
-      return ((exportCsvStore.get(key) as T | undefined) ?? null) as T | null;
-    }
-
-    async getAndDelete(key: string) {
-      if (this.prefix.includes(":status:")) {
-        const value = (exportStatusStore.get(key) as T | undefined) ?? null;
-        exportStatusStore.delete(key);
-        return value;
-      }
-      const value = ((exportCsvStore.get(key) as T | undefined) ?? null) as T | null;
-      exportCsvStore.delete(key);
-      return value;
-    }
-
-    async delete(key: string) {
-      if (this.prefix.includes(":status:")) {
-        return exportStatusStore.delete(key);
-      }
-      return exportCsvStore.delete(key);
-    }
-  },
-}));
+vi.mock("@/lib/redis/client", () => ({ getRedisClient: () => exportTestRedis }));
 
 vi.mock("@/repository/usage-logs", () => {
   return {
@@ -160,8 +131,9 @@ describe("Usage logs CSV export retryCount", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useRealTimers();
+    exportLimits.csvBytes = undefined;
     exportStatusStore.clear();
-    exportCsvStore.clear();
+    exportResultStore.clear();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
     countUsageLogsForExportMock.mockResolvedValue(0);
     findUsageLogsBatchMock.mockResolvedValue({ logs: [], nextCursor: null, hasMore: false });
@@ -326,6 +298,29 @@ describe("Usage logs CSV export retryCount", () => {
     expect(row3[endpointIndex]).toBe("' \t@SUM(A1:A2)");
   });
 
+  test("reports a stable file-size code and retains the English compatibility message", async () => {
+    vi.useFakeTimers();
+    exportLimits.csvBytes = 500;
+    findUsageLogsBatchMock.mockResolvedValueOnce({
+      logs: [createLog({ model: "long-model-label".repeat(50) })],
+      nextCursor: null,
+      hasMore: false,
+    });
+    const started = await startUsageLogsExport({ format: "csv" });
+    if (!started.ok) throw new Error(started.error);
+    await vi.runAllTimersAsync();
+    const failure = {
+      errorCode: "USAGE_LOGS_EXPORT_FILE_TOO_LARGE",
+      error: "Export exceeds the maximum file size; narrow the filters and try again.",
+    };
+    expect(await getUsageLogsExportStatus(started.data.jobId)).toMatchObject({
+      ok: true,
+      data: { status: "failed", ...failure },
+    });
+    expect(await downloadUsageLogsExport(started.data.jobId)).toEqual({ ok: false, ...failure });
+    expect(exportResultStore.size).toBe(0);
+  });
+
   test.each([
     { count: 4, firstTotal: 4, firstPercent: 25 },
     { count: 0, firstTotal: 2, firstPercent: 50 },
@@ -415,7 +410,7 @@ describe("Usage logs CSV export retryCount", () => {
       ok: false,
       error: "Export job not found or expired",
     });
-    expect(exportCsvStore.size).toBe(0);
+    expect(exportResultStore.size).toBe(0);
   });
 
   test("startUsageLogsExport: 异步导出任务完成后可轮询并下载", async () => {

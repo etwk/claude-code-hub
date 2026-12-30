@@ -68,6 +68,8 @@
   "GET_USER_QUOTA_FAILED": "獲取使用者額度使用情況失敗",
 
   "KEY_NOT_FOUND": "金鑰不存在",
+  "USAGE_LOGS_EXPORT_FILE_TOO_LARGE": "匯出檔案超出大小上限，請縮小篩選範圍後再試。",
+  "USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT": "匯出的列數超出 Excel 工作表上限，請縮小篩選範圍後再試。",
   "CREATE_KEY_FAILED": "創建金鑰失敗，請稍後重試",
   "UPDATE_KEY_FAILED": "更新金鑰失敗，請稍後重試",
   "DELETE_KEY_FAILED": "刪除金鑰失敗，請稍後重試",

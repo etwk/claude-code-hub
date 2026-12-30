@@ -1,5 +1,6 @@
 "use server";
 
+import { constants as bufferLimits } from "node:buffer";
 import { getSession } from "@/lib/auth";
 import {
   SESSION_ID_SUGGESTION_LIMIT,
@@ -8,14 +9,22 @@ import {
 } from "@/lib/constants/usage-logs.constants";
 import { logger } from "@/lib/logger";
 import { readLiveChainBatch } from "@/lib/redis/live-chain-store";
-import { RedisKVStore } from "@/lib/redis/redis-kv-store";
-import { buildCsvHeaderLine, buildCsvRows, CSV_BOM } from "@/lib/usage-logs/export/csv";
-import { createSummaryAccumulator } from "@/lib/usage-logs/export/summary";
-import { assembleUsageLogsXlsx, buildDetailRowXml } from "@/lib/usage-logs/export/xlsx";
+import {
+  createExportWriter,
+  type ExportJob,
+  ExportJobExpired,
+  exportStatusStore,
+  failExportJob,
+  getOwnedExportJob,
+  openUsageLogsExportDownload,
+  updateExportJob,
+} from "@/lib/usage-logs/export/jobs";
+import { type ExportLimitErrorCode, ExportSizeExceeded } from "@/lib/usage-logs/export/limits";
+import { csvParts, exportBatches, scopeExportFilters } from "@/lib/usage-logs/export/scan";
+import { writeUsageLogsXlsx } from "@/lib/usage-logs/export/xlsx";
 import { isProviderFinalized } from "@/lib/utils/provider-display";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import {
-  countUsageLogsForExport,
   findUsageLogSessionIdSuggestions,
   findUsageLogsBatch,
   findUsageLogsStats,
@@ -58,13 +67,8 @@ const loadModels = cachedOptions(getUsedModels);
 const loadStatusCodes = cachedOptions(getUsedStatusCodes);
 const loadEndpoints = cachedOptions(getUsedEndpoints);
 
-const USAGE_LOGS_EXPORT_BATCH_SIZE = 500;
-const USAGE_LOGS_EXPORT_JOB_TTL_MS = 15 * 60 * 1000;
-const USAGE_LOGS_EXPORT_JOB_TTL_SECONDS = Math.floor(USAGE_LOGS_EXPORT_JOB_TTL_MS / 1000);
 const USAGE_LOGS_EXPORT_PROGRESS_UPDATE_INTERVAL_MS = 800;
 export type UsageLogsExportFormat = "csv" | "xlsx";
-
-type UsageLogsSession = NonNullable<Awaited<ReturnType<typeof getSession>>>;
 
 export interface UsageLogsExportStatus {
   jobId: string;
@@ -74,6 +78,7 @@ export interface UsageLogsExportStatus {
   progressPercent: number;
   format: UsageLogsExportFormat;
   error?: string;
+  errorCode?: ExportLimitErrorCode;
 }
 
 export interface UsageLogsExportDownload {
@@ -84,40 +89,7 @@ export interface UsageLogsExportDownload {
   filename: string;
 }
 
-interface UsageLogsExportJobRecord extends UsageLogsExportStatus {
-  ownerUserId: number;
-}
-
-const usageLogsExportStatusStore = new RedisKVStore<UsageLogsExportJobRecord>({
-  prefix: "cch:usage-logs:export:status:",
-  defaultTtlSeconds: USAGE_LOGS_EXPORT_JOB_TTL_SECONDS,
-});
-
-const usageLogsExportResultStore = new RedisKVStore<string>({
-  prefix: "cch:usage-logs:export:result:",
-  defaultTtlSeconds: USAGE_LOGS_EXPORT_JOB_TTL_SECONDS,
-});
-
-function usageLogsExportResultKey(jobId: string): string {
-  return `${jobId}:result`;
-}
-
-function fileExtensionForFormat(format: UsageLogsExportFormat): string {
-  return format === "xlsx" ? "xlsx" : "csv";
-}
-
-function encodingForFormat(format: UsageLogsExportFormat): "utf8" | "base64" {
-  return format === "xlsx" ? "base64" : "utf8";
-}
-
-function resolveUsageLogFiltersForSession(
-  session: UsageLogsSession,
-  filters: Omit<UsageLogFilters, "userId" | "page" | "pageSize">
-): Omit<UsageLogFilters, "page" | "pageSize"> {
-  return session.user.role === "admin" ? filters : { ...filters, userId: session.user.id };
-}
-
-function toUsageLogsExportStatus(job: UsageLogsExportJobRecord): UsageLogsExportStatus {
+function toUsageLogsExportStatus(job: ExportJob): UsageLogsExportStatus {
   return {
     jobId: job.jobId,
     status: job.status,
@@ -126,195 +98,64 @@ function toUsageLogsExportStatus(job: UsageLogsExportJobRecord): UsageLogsExport
     progressPercent: job.progressPercent,
     format: job.format,
     error: job.error,
+    ...(job.errorCode && { errorCode: job.errorCode }),
   };
-}
-
-function getUsageLogsExportJob(
-  session: UsageLogsSession,
-  job: UsageLogsExportJobRecord | null,
-  _jobId: string
-): UsageLogsExportJobRecord | null {
-  if (!job || job.ownerUserId !== session.user.id) {
-    return null;
-  }
-  return job;
-}
-
-function buildUsageLogsExportProgress(
-  processedRows: number,
-  totalRows: number,
-  hasMore: boolean
-): Pick<UsageLogsExportStatus, "processedRows" | "totalRows" | "progressPercent"> {
-  const effectiveTotalRows = Math.max(totalRows, hasMore ? processedRows + 1 : processedRows);
-  const progressPercent =
-    effectiveTotalRows <= 0
-      ? 100
-      : hasMore
-        ? Math.min(99, Math.floor((processedRows / effectiveTotalRows) * 100))
-        : 100;
-
-  return {
-    processedRows,
-    totalRows: effectiveTotalRows,
-    progressPercent,
-  };
-}
-
-/**
- * Stream every matching usage log (in batches) and assemble the requested
- * export format. Timestamps are rendered in `timezone` and numeric columns are
- * normalized so Excel parses them as numbers (see @/lib/usage-logs/export).
- */
-async function buildUsageLogsExport(
-  filters: Omit<UsageLogFilters, "page" | "pageSize">,
-  format: UsageLogsExportFormat,
-  timezone: string,
-  onProgress?: (
-    progress: Pick<UsageLogsExportStatus, "processedRows" | "totalRows" | "progressPercent">
-  ) => Promise<void> | void
-): Promise<string> {
-  let estimatedTotalRows = 0;
-
-  // Both formats stream batch-by-batch into string buffers (CSV lines / XLSX row
-  // XML + an incremental summary) so the full UsageLogRow[] is never retained.
-  const csvLines = format === "csv" ? [buildCsvHeaderLine(timezone)] : [];
-  const xlsxDetailRows: string[] = [];
-  const xlsxSummary = format === "xlsx" ? createSummaryAccumulator(timezone) : null;
-  let cursor: UsageLogBatchFilters["cursor"] | undefined;
-  let processedRows = 0;
-
-  while (true) {
-    const batch = await findUsageLogsBatch({
-      ...filters,
-      cursor,
-      limit: USAGE_LOGS_EXPORT_BATCH_SIZE,
-      includeSourceSessionIds: false,
-    });
-
-    if (batch.logs.length > 0) {
-      if (format === "xlsx" && xlsxSummary) {
-        for (const log of batch.logs) {
-          xlsxDetailRows.push(buildDetailRowXml(log, xlsxDetailRows.length + 2, timezone));
-          xlsxSummary.add(log);
-        }
-      } else {
-        csvLines.push(...buildCsvRows(batch.logs, timezone));
-      }
-      processedRows += batch.logs.length;
-    }
-
-    if (onProgress) {
-      // Only a multi-page background export needs an estimated denominator.
-      if (!cursor && batch.hasMore) {
-        estimatedTotalRows = await countUsageLogsForExport(filters);
-      }
-      const progress = buildUsageLogsExportProgress(
-        processedRows,
-        estimatedTotalRows,
-        batch.hasMore
-      );
-      estimatedTotalRows = progress.totalRows;
-      await onProgress(progress);
-    }
-
-    if (!batch.hasMore || !batch.nextCursor) {
-      break;
-    }
-
-    cursor = batch.nextCursor;
-  }
-
-  if (format === "xlsx" && xlsxSummary) {
-    const bytes = await assembleUsageLogsXlsx({
-      detailRowsXml: xlsxDetailRows,
-      summary: xlsxSummary.finalize(),
-      timezone,
-    });
-    return Buffer.from(bytes).toString("base64");
-  }
-
-  return `${CSV_BOM}${csvLines.join("\n")}`;
 }
 
 async function runUsageLogsExportJob(
-  jobId: string,
-  filters: Omit<UsageLogFilters, "page" | "pageSize">,
-  format: UsageLogsExportFormat
+  initialJob: ExportJob,
+  filters: Omit<UsageLogFilters, "page" | "pageSize">
 ): Promise<void> {
-  const existingJob = await usageLogsExportStatusStore.get(jobId);
-  if (!existingJob) {
-    return;
-  }
-
-  await usageLogsExportStatusStore.set(jobId, {
-    ...existingJob,
-    status: "running",
-    error: undefined,
-  });
-
+  let job = initialJob;
+  let errorMessage = "Failed to persist export to Redis";
   try {
+    job = { ...job, status: "running" };
+    await updateExportJob(job);
+    errorMessage = "Export failed";
     const timezone = await resolveSystemTimezone();
+    const writer = createExportWriter(job.jobId, job.format);
     let lastProgressUpdateAt = 0;
-    const content = await buildUsageLogsExport(filters, format, timezone, async (progress) => {
+    const batches = exportBatches(filters, async (progress) => {
       const now = Date.now();
       if (
         progress.progressPercent < 100 &&
         now - lastProgressUpdateAt < USAGE_LOGS_EXPORT_PROGRESS_UPDATE_INTERVAL_MS
       ) {
+        // Throttle progress writes without ignoring cancellation between pages.
+        if (!(await exportStatusStore.get(job.jobId))) throw new ExportJobExpired();
         return;
       }
+      job = { ...job, ...progress };
+      await updateExportJob(job);
       lastProgressUpdateAt = now;
-
-      const currentJob = await usageLogsExportStatusStore.get(jobId);
-      if (!currentJob) {
-        return;
-      }
-
-      await usageLogsExportStatusStore.set(jobId, {
-        ...currentJob,
-        status: "running",
-        ...progress,
-      });
     });
-
-    const currentJob = await usageLogsExportStatusStore.get(jobId);
-    if (!currentJob) {
-      return;
+    if (job.format === "xlsx") {
+      await writeUsageLogsXlsx(batches, timezone, writer.write);
+    } else {
+      for await (const part of csvParts(batches, timezone)) await writer.write(Buffer.from(part));
     }
-
-    const resultStored = await usageLogsExportResultStore.set(
-      usageLogsExportResultKey(jobId),
-      content
-    );
-    if (!resultStored) {
-      await usageLogsExportStatusStore.set(jobId, {
-        ...currentJob,
+    errorMessage = "Failed to persist export to Redis";
+    const artifact = await writer.finish();
+    await updateExportJob({ ...job, artifact, status: "completed", progressPercent: 100 });
+  } catch (error) {
+    if (!(error instanceof ExportJobExpired)) {
+      // Do not put database/Redis exceptions (which can include query params or
+      // command arguments) in persisted jobs or logs.
+      logger.error("Failed to run usage logs export job", { jobId: job.jobId });
+    }
+    try {
+      await failExportJob({
+        ...job,
         status: "failed",
         progressPercent: 0,
-        error: "Failed to persist export to Redis",
+        error: error instanceof ExportSizeExceeded ? error.message : errorMessage,
+        ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
       });
-      return;
+    } catch {
+      logger.warn("Could not clean up usage logs export job; Redis TTL will expire it", {
+        jobId: job.jobId,
+      });
     }
-
-    await usageLogsExportStatusStore.set(jobId, {
-      ...currentJob,
-      status: "completed",
-      progressPercent: 100,
-      error: undefined,
-    });
-  } catch (error) {
-    logger.error("Failed to run usage logs export job:", error);
-    const currentJob = await usageLogsExportStatusStore.get(jobId);
-    if (!currentJob) {
-      return;
-    }
-
-    await usageLogsExportStatusStore.set(jobId, {
-      ...currentJob,
-      status: "failed",
-      progressPercent: 0,
-      error: error instanceof Error ? error.message : "Export failed",
-    });
   }
 }
 
@@ -360,22 +201,33 @@ export async function exportUsageLogs(input: UsageLogsExportInput): Promise<Acti
 
     const { format = "csv", ...filters } = input;
     if (format !== "csv") {
-      // XLSX is assembled from every matching row in memory, so it is only
-      // offered via the async job flow.
+      // Preserve the legacy synchronous CSV string contract.
       return {
         ok: false,
         error: "Synchronous export only supports CSV; use the async job for XLSX.",
       };
     }
-    const finalFilters = resolveUsageLogFiltersForSession(session, filters);
+    const finalFilters = scopeExportFilters(session, filters);
     const timezone = await resolveSystemTimezone();
-    const content = await buildUsageLogsExport(finalFilters, "csv", timezone);
+    // The legacy server action must return one complete string. The REST
+    // handler streams the JSON envelope without using this adapter.
+    const parts: string[] = [];
+    let length = 0;
+    for await (const part of csvParts(exportBatches(finalFilters), timezone)) {
+      length += part.length;
+      if (length > bufferLimits.MAX_STRING_LENGTH) throw new ExportSizeExceeded();
+      parts.push(part);
+    }
+    const content = parts.join("");
 
     return { ok: true, data: content };
   } catch (error) {
-    logger.error("导出使用日志失败:", error);
-    const message = error instanceof Error ? error.message : "导出使用日志失败";
-    return { ok: false, error: message };
+    logger.error("导出使用日志失败");
+    return {
+      ok: false,
+      error: error instanceof ExportSizeExceeded ? error.message : "导出使用日志失败",
+      ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
+    };
   }
 }
 
@@ -390,9 +242,9 @@ export async function startUsageLogsExport(
 
     const { format = "csv", ...filters } = input;
     const jobId = crypto.randomUUID();
-    const finalFilters = resolveUsageLogFiltersForSession(session, filters);
+    const finalFilters = scopeExportFilters(session, filters);
 
-    const stored = await usageLogsExportStatusStore.set(jobId, {
+    const job: ExportJob = {
       jobId,
       ownerUserId: session.user.id,
       status: "queued",
@@ -400,16 +252,16 @@ export async function startUsageLogsExport(
       totalRows: 0,
       progressPercent: 0,
       format,
-    });
+    };
 
-    if (!stored) {
+    if (!(await exportStatusStore.set(jobId, job))) {
       return { ok: false, error: "Export job initialization failed" };
     }
 
     // Defer to next tick so the action returns the jobId immediately.
     // Safe for self-hosted Bun server (long-lived process); NOT suitable for serverless.
     setTimeout(() => {
-      void runUsageLogsExportJob(jobId, finalFilters, format);
+      void runUsageLogsExportJob(job, finalFilters);
     }, 0);
 
     return { ok: true, data: { jobId } };
@@ -424,17 +276,8 @@ export async function getUsageLogsExportStatus(
   jobId: string
 ): Promise<ActionResult<UsageLogsExportStatus>> {
   try {
-    const session = await getSession();
-    if (!session) {
-      return { ok: false, error: "未登录" };
-    }
-
-    const job = getUsageLogsExportJob(session, await usageLogsExportStatusStore.get(jobId), jobId);
-    if (!job) {
-      return { ok: false, error: "Export job not found or expired" };
-    }
-
-    return { ok: true, data: toUsageLogsExportStatus(job) };
+    const owned = await getOwnedExportJob(jobId);
+    return owned.ok ? { ok: true, data: toUsageLogsExportStatus(owned.data) } : owned;
   } catch (error) {
     logger.error("Failed to get usage logs export status:", error);
     const message = error instanceof Error ? error.message : "Failed to get export status";
@@ -445,43 +288,55 @@ export async function getUsageLogsExportStatus(
 export async function downloadUsageLogsExport(
   jobId: string
 ): Promise<ActionResult<UsageLogsExportDownload>> {
+  // Compatibility for callers of the legacy server action. The REST download
+  // does not use this string/base64 bridge and streams the artifact directly.
   try {
-    const session = await getSession();
-    if (!session) {
-      return { ok: false, error: "未登录" };
+    const opened = await openUsageLogsExportDownload(jobId);
+    if (!opened.ok) return opened;
+    const { body, bytes, format, filename } = opened.data;
+    const encoding = format === "xlsx" ? "base64" : "utf8";
+    const reader = body.getReader();
+    try {
+      const segments: string[] = [];
+      if (format === "xlsx") {
+        // Base64 groups span chunk boundaries. Keep at most two pending bytes.
+        if (Math.ceil(bytes / 3) * 4 > bufferLimits.MAX_STRING_LENGTH)
+          throw new ExportSizeExceeded();
+        let pending = Buffer.alloc(0);
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const chunk = pending.length ? Buffer.concat([pending, value]) : value;
+          const fullGroups = chunk.length - (chunk.length % 3);
+          segments.push(Buffer.from(chunk.buffer, chunk.byteOffset, fullGroups).toString("base64"));
+          pending = Buffer.from(chunk.subarray(fullGroups));
+        }
+        if (pending.length) segments.push(pending.toString("base64"));
+      } else {
+        // ignoreBOM=true preserves the CSV's leading U+FEFF.
+        const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+        let length = 0;
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const segment = decoder.decode(value, { stream: true });
+          length += segment.length;
+          if (length > bufferLimits.MAX_STRING_LENGTH) throw new ExportSizeExceeded();
+          segments.push(segment);
+        }
+        segments.push(decoder.decode());
+      }
+      return { ok: true, data: { content: segments.join(""), encoding, format, filename } };
+    } finally {
+      await reader.cancel().catch(() => undefined);
+      reader.releaseLock();
     }
-
-    const job = getUsageLogsExportJob(session, await usageLogsExportStatusStore.get(jobId), jobId);
-    if (!job) {
-      return { ok: false, error: "Export job not found or expired" };
-    }
-
-    if (job.status === "failed") {
-      return { ok: false, error: job.error || "Export failed" };
-    }
-
-    if (job.status !== "completed") {
-      return { ok: false, error: "Export not yet completed" };
-    }
-
-    const content = await usageLogsExportResultStore.get(usageLogsExportResultKey(jobId));
-    if (content === null) {
-      return { ok: false, error: "Export file not found or expired" };
-    }
-
-    return {
-      ok: true,
-      data: {
-        content,
-        encoding: encodingForFormat(job.format),
-        format: job.format,
-        filename: `usage-logs-${jobId}.${fileExtensionForFormat(job.format)}`,
-      },
-    };
   } catch (error) {
-    logger.error("Failed to download usage logs export:", error);
-    const message = error instanceof Error ? error.message : "Failed to download export";
-    return { ok: false, error: message };
+    return {
+      ok: false,
+      error: error instanceof ExportSizeExceeded ? error.message : "Failed to download export",
+      ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
+    };
   }
 }
 

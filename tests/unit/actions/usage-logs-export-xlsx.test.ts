@@ -1,13 +1,12 @@
 import { strFromU8, unzipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { exportResultStore, exportStatusStore, exportTestRedis } from "./usage-logs-export-fixture";
 
 const getSessionMock = vi.fn();
 const countUsageLogsForExportMock = vi.fn();
 const findUsageLogsWithDetailsMock = vi.fn();
 const findUsageLogsBatchMock = vi.fn();
 const findUsageLogsStatsMock = vi.fn();
-const exportStatusStore = new Map<string, unknown>();
-const exportResultStore = new Map<string, string>();
 
 vi.mock("@/lib/auth", () => ({ getSession: getSessionMock }));
 
@@ -15,34 +14,7 @@ vi.mock("@/lib/utils/timezone", () => ({
   resolveSystemTimezone: vi.fn(async () => "Asia/Shanghai"),
 }));
 
-vi.mock("@/lib/redis/redis-kv-store", () => ({
-  RedisKVStore: class MockRedisKVStore<T> {
-    private readonly prefix: string;
-    constructor(options: { prefix: string }) {
-      this.prefix = options.prefix;
-    }
-    async set(key: string, value: T) {
-      if (this.prefix.includes(":status:")) {
-        exportStatusStore.set(key, value);
-      } else {
-        exportResultStore.set(key, value as string);
-      }
-      return true;
-    }
-    async get(key: string) {
-      if (this.prefix.includes(":status:")) {
-        return (exportStatusStore.get(key) as T | undefined) ?? null;
-      }
-      return ((exportResultStore.get(key) as T | undefined) ?? null) as T | null;
-    }
-    async delete(key: string) {
-      if (this.prefix.includes(":status:")) {
-        return exportStatusStore.delete(key);
-      }
-      return exportResultStore.delete(key);
-    }
-  },
-}));
+vi.mock("@/lib/redis/client", () => ({ getRedisClient: () => exportTestRedis }));
 
 vi.mock("@/repository/usage-logs", () => ({
   countUsageLogsForExport: countUsageLogsForExportMock,
@@ -96,7 +68,6 @@ describe("Usage logs XLSX export", () => {
   });
 
   test("async xlsx job completes and downloads a base64 workbook with two sheets", async () => {
-    vi.useFakeTimers();
     findUsageLogsBatchMock
       .mockResolvedValueOnce({
         logs: [log({ sessionId: "job-session" })],
@@ -122,12 +93,11 @@ describe("Usage logs XLSX export", () => {
     if (!queued.ok) throw new Error("status failed");
     expect(queued.data.format).toBe("xlsx");
 
-    await vi.runAllTimersAsync();
-
-    const completed = await getUsageLogsExportStatus(jobId);
-    expect(completed).toMatchObject({
-      ok: true,
-      data: { status: "completed", processedRows: 2, totalRows: 2, progressPercent: 100 },
+    await vi.waitFor(async () => {
+      expect(await getUsageLogsExportStatus(jobId)).toMatchObject({
+        ok: true,
+        data: { status: "completed", processedRows: 2, totalRows: 2, progressPercent: 100 },
+      });
     });
     expect(countUsageLogsForExportMock).toHaveBeenCalledExactlyOnceWith({});
     expect(findUsageLogsWithDetailsMock).not.toHaveBeenCalled();
@@ -157,6 +127,29 @@ describe("Usage logs XLSX export", () => {
     expect(sheet1).toContain("second-page");
   });
 
+  test("fails instead of publishing a sheet above Excel's row limit", async () => {
+    // Sparse mock to exercise the format boundary without generating a
+    // million detail rows. The sheet also needs one row for its header.
+    findUsageLogsBatchMock.mockResolvedValueOnce({
+      logs: Array(1_048_576),
+      nextCursor: null,
+      hasMore: false,
+    });
+    const { getUsageLogsExportStatus, startUsageLogsExport } = await import("@/actions/usage-logs");
+    const result = await startUsageLogsExport({ format: "xlsx" });
+    if (!result.ok) throw new Error(result.error);
+    await vi.waitFor(async () => {
+      expect(await getUsageLogsExportStatus(result.data.jobId)).toMatchObject({
+        ok: true,
+        data: {
+          status: "failed",
+          errorCode: "USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT",
+          error: "Export exceeds the Excel worksheet row limit; narrow the filters and try again.",
+        },
+      });
+    });
+    expect(exportResultStore.size).toBe(0);
+  });
   test("sync export rejects xlsx (async job only)", async () => {
     const { exportUsageLogs } = await import("@/actions/usage-logs");
     const result = await exportUsageLogs({ format: "xlsx" });

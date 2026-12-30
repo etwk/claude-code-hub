@@ -12,7 +12,8 @@
  *   Sheet 2 "Daily/Hourly Summary" - aggregates (see ./summary)
  */
 
-import { strToU8, zip } from "fflate";
+import { strToU8, Zip, ZipDeflate, zip } from "fflate";
+import { ERROR_CODES } from "@/lib/utils/error-messages";
 import type { UsageLogRow } from "@/repository/usage-logs";
 import {
   buildDetailHeaders,
@@ -22,13 +23,21 @@ import {
   isBlankValue,
 } from "./columns";
 import { isValidDate, toExcelZonedDate } from "./format";
+import { ExportSizeExceeded } from "./limits";
 import { normalizeDecimalForSpreadsheet } from "./numeric";
+import { openExportSpool, writeSpool } from "./spool";
 import {
   createSummaryAccumulator,
   SUMMARY_HEADERS,
   type SummaryRow,
   type UsageLogsSummary,
 } from "./summary";
+
+const WORKSHEET_END = "</sheetData></worksheet>";
+const ZIP_FEED_BYTES = 64 * 1024;
+const EXCEL_MAX_ROWS = 1_048_576;
+// Leave room for the XML worksheet prefix, header, and trailer in ZIP32.
+const MAX_DETAIL_XML_BYTES = 0xffffffff - ZIP_FEED_BYTES;
 
 // Cell style indices, matched 1:1 to the <cellXfs> entries in STYLES_XML below.
 const STYLE = { text: 0, header: 1, datetime: 2, integer: 3, cost: 4 } as const;
@@ -156,11 +165,14 @@ function headerRowXml(headers: string[], rowNumber: number, refs: string[]): str
   return rowXml(rowNumber, cells);
 }
 
-function worksheetXml(rows: string[], columnCount: number): string {
+function worksheetStart(rowCount: number, columnCount: number): string {
   const lastCol = columnRef(columnCount - 1);
-  const lastRow = Math.max(rows.length, 1);
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastCol}${lastRow}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData>${rows.join("")}</sheetData></worksheet>`;
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${lastCol}${rowCount}"/><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetData>`;
+}
+
+function worksheetXml(rows: string[], columnCount: number): string {
+  return `${worksheetStart(rows.length, columnCount)}${rows.join("")}${WORKSHEET_END}`;
 }
 
 /**
@@ -209,14 +221,15 @@ function summaryRowCells(row: SummaryRow, rowNumber: number, periodStyle: number
   return cells;
 }
 
-function buildSummarySheet(summary: UsageLogsSummary): string {
-  const rows = [headerRowXml([...SUMMARY_HEADERS], 1, SUMMARY_COLUMN_REFS)];
-  summary.rows.forEach((row, index) => {
-    rows.push(rowXml(index + 2, summaryRowCells(row, index + 2, STYLE.text)));
-  });
+function* summarySheetParts(summary: UsageLogsSummary): Generator<string> {
+  yield worksheetStart(summary.rows.length + 2, SUMMARY_HEADERS.length);
+  yield headerRowXml([...SUMMARY_HEADERS], 1, SUMMARY_COLUMN_REFS);
+  for (const [index, row] of summary.rows.entries()) {
+    yield rowXml(index + 2, summaryRowCells(row, index + 2, STYLE.text));
+  }
   const totalRowNumber = summary.rows.length + 2;
-  rows.push(rowXml(totalRowNumber, summaryRowCells(summary.total, totalRowNumber, STYLE.header)));
-  return worksheetXml(rows, SUMMARY_HEADERS.length);
+  yield rowXml(totalRowNumber, summaryRowCells(summary.total, totalRowNumber, STYLE.header));
+  yield WORKSHEET_END;
 }
 
 function summarySheetName(summary: UsageLogsSummary): string {
@@ -240,6 +253,108 @@ function workbookXml(summaryName: string): string {
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Usage Logs" sheetId="1" r:id="rId1"/><sheet name="${escapeXml(summaryName)}" sheetId="2" r:id="rId2"/></sheets></workbook>`;
 }
 
+function workbookParts(summary: UsageLogsSummary) {
+  return {
+    "[Content_Types].xml": CONTENT_TYPES_XML,
+    "_rels/.rels": ROOT_RELS_XML,
+    "xl/workbook.xml": workbookXml(summarySheetName(summary)),
+    "xl/_rels/workbook.xml.rels": WORKBOOK_RELS_XML,
+    "xl/styles.xml": STYLES_XML,
+  };
+}
+
+/** Render the same workbook parts as the buffered writer, feeding ZIP in order. */
+export async function writeUsageLogsXlsx(
+  batches: AsyncIterable<UsageLogRow[]>,
+  timezone: string,
+  write: (data: Uint8Array) => Promise<void>
+): Promise<void> {
+  const summary = createSummaryAccumulator(timezone);
+  // The exact sheet dimension is known only after scanning all rows. Keep
+  // rendered detail XML (only the export columns) in an anonymous spool.
+  const spool = await openExportSpool();
+  const output: Uint8Array[] = [];
+  const archive = new Zip((error, chunk) => {
+    if (error) throw error;
+    output.push(chunk);
+  });
+  const drain = async () => {
+    for (const chunk of output) await write(chunk);
+    output.length = 0;
+  };
+  const start = (name: string) => {
+    const entry = new ZipDeflate(name, { level: 6 });
+    archive.add(entry);
+    return entry;
+  };
+  const entryEnd = async (entry: ZipDeflate) => {
+    entry.push(new Uint8Array(0), true);
+    await drain();
+  };
+  const push = async (entry: ZipDeflate, data: Uint8Array) => {
+    entry.push(data);
+    await drain();
+  };
+  try {
+    let rows = 0;
+    let detailBytes = 0;
+    for await (const logs of batches) {
+      if (rows + logs.length >= EXCEL_MAX_ROWS) {
+        throw new ExportSizeExceeded(ERROR_CODES.USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT);
+      }
+      const page = Buffer.from(
+        logs
+          .map((log) => {
+            summary.add(log);
+            return buildDetailRowXml(log, rows++ + 2, timezone);
+          })
+          .join("")
+      );
+      detailBytes += page.length;
+      if (detailBytes > MAX_DETAIL_XML_BYTES) throw new ExportSizeExceeded();
+      await writeSpool(spool, page);
+    }
+
+    const result = summary.finalize();
+    for (const [name, xml] of Object.entries(workbookParts(result))) {
+      const entry = start(name);
+      await push(entry, strToU8(xml));
+      await entryEnd(entry);
+    }
+    const detail = start("xl/worksheets/sheet1.xml");
+    await push(
+      detail,
+      strToU8(
+        worksheetStart(rows + 1, DETAIL_COLUMNS.length) +
+          headerRowXml(buildDetailHeaders(timezone), 1, DETAIL_COLUMN_REFS)
+      )
+    );
+    const buffer = Buffer.allocUnsafe(ZIP_FEED_BYTES);
+    for (let position = 0; position < detailBytes; ) {
+      const { bytesRead } = await spool.read(buffer, 0, buffer.length, position);
+      if (!bytesRead) throw new Error("Could not read export worksheet");
+      await push(detail, buffer.subarray(0, bytesRead));
+      position += bytesRead;
+    }
+    await push(detail, strToU8(WORKSHEET_END));
+    await entryEnd(detail);
+
+    const sheet = start("xl/worksheets/sheet2.xml");
+    if (result.rows.length + 2 > EXCEL_MAX_ROWS) {
+      throw new ExportSizeExceeded(ERROR_CODES.USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT);
+    }
+    for (const part of summarySheetParts(result)) await push(sheet, strToU8(part));
+    await entryEnd(sheet);
+    archive.end();
+    await drain();
+  } finally {
+    // ZipDeflate is synchronous (no workers waiting for cleanup), but abort the
+    // archive on failed writes instead of running any remaining compression.
+    archive.terminate();
+    await spool.close();
+  }
+}
+
 export interface XlsxParts {
   /** Pre-rendered detail row XML (one entry per data row, row numbers from 2). */
   detailRowsXml: string[];
@@ -254,13 +369,11 @@ export interface XlsxParts {
  */
 export function assembleUsageLogsXlsx(parts: XlsxParts): Promise<Uint8Array> {
   const files: Record<string, Uint8Array> = {
-    "[Content_Types].xml": strToU8(CONTENT_TYPES_XML),
-    "_rels/.rels": strToU8(ROOT_RELS_XML),
-    "xl/workbook.xml": strToU8(workbookXml(summarySheetName(parts.summary))),
-    "xl/_rels/workbook.xml.rels": strToU8(WORKBOOK_RELS_XML),
-    "xl/styles.xml": strToU8(STYLES_XML),
+    ...Object.fromEntries(
+      Object.entries(workbookParts(parts.summary)).map(([name, xml]) => [name, strToU8(xml)])
+    ),
     "xl/worksheets/sheet1.xml": strToU8(detailSheetXml(parts.detailRowsXml, parts.timezone)),
-    "xl/worksheets/sheet2.xml": strToU8(buildSummarySheet(parts.summary)),
+    "xl/worksheets/sheet2.xml": strToU8([...summarySheetParts(parts.summary)].join("")),
   };
   return new Promise((resolve, reject) => {
     zip(files, { level: 6 }, (error, data) => (error ? reject(error) : resolve(data)));
@@ -269,8 +382,7 @@ export function assembleUsageLogsXlsx(parts: XlsxParts): Promise<Uint8Array> {
 
 /**
  * Build an XLSX workbook for the given logs (convenience wrapper that holds all
- * rows in memory; the streaming export path uses buildDetailRowXml +
- * createSummaryAccumulator + assembleUsageLogsXlsx instead).
+ * rows in memory; the export job uses writeUsageLogsXlsx instead).
  */
 export function buildUsageLogsXlsx(logs: UsageLogRow[], timezone: string): Promise<Uint8Array> {
   const accumulator = createSummaryAccumulator(timezone);
