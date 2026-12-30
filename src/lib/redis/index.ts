@@ -1,6 +1,7 @@
 import "server-only";
 
 export { closeRedis, getRedisClient } from "./client";
+export { getDashboardRankings } from "./dashboard-rankings";
 export {
   getLeaderboardWithCache,
   invalidateAllLeaderboardCaches,

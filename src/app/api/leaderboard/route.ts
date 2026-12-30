@@ -1,7 +1,7 @@
 import { type NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
 import { logger } from "@/lib/logger";
-import { getLeaderboardWithCache } from "@/lib/redis";
+import { getDashboardRankings, getLeaderboardWithCache } from "@/lib/redis";
 import type {
   DateRangeParams,
   LeaderboardPeriod,
@@ -73,7 +73,21 @@ export async function GET(request: NextRequest) {
     // 验证参数
     const searchParams = request.nextUrl.searchParams;
     const period = (searchParams.get("period") || "daily") as LeaderboardPeriod;
-    const scope = (searchParams.get("scope") as LeaderboardScope) || "user"; // 向后兼容：默认 user
+    const requestedScope = searchParams.get("scope");
+    if (requestedScope === "dashboard") {
+      if (
+        period !== "daily" ||
+        [...searchParams.keys()].some((key) => key !== "period" && key !== "scope")
+      ) {
+        return NextResponse.json(
+          { error: "Dashboard rankings require an unfiltered daily view" },
+          { status: 400 }
+        );
+      }
+      const rankings = await getDashboardRankings(systemSettings.billingModelSource);
+      return NextResponse.json(rankings, { headers: { "Cache-Control": "private, no-store" } });
+    }
+    const scope = (requestedScope as LeaderboardScope) || "user"; // 向后兼容：默认 user
     const startDate = searchParams.get("startDate");
     const endDate = searchParams.get("endDate");
     const providerTypeParam = searchParams.get("providerType");
@@ -99,7 +113,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(
         {
           error:
-            "参数 scope 必须是 'user'、'userCacheHitRate'、'provider'、'providerCacheHitRate' 或 'model'",
+            "参数 scope 必须是 'user'、'userCacheHitRate'、'provider'、'providerCacheHitRate'、'model' 或 'dashboard'",
         },
         { status: 400 }
       );

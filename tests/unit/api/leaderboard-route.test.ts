@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   getSession: vi.fn(),
   getLeaderboardWithCache: vi.fn(),
+  getDashboardRankings: vi.fn(),
   getSystemSettings: vi.fn(),
   formatCurrency: vi.fn(),
 }));
@@ -21,6 +22,7 @@ vi.mock("@/lib/utils", () => ({
 
 vi.mock("@/lib/redis", () => ({
   getLeaderboardWithCache: mocks.getLeaderboardWithCache,
+  getDashboardRankings: mocks.getDashboardRankings,
 }));
 
 describe("GET /api/leaderboard", () => {
@@ -43,6 +45,34 @@ describe("GET /api/leaderboard", () => {
 
     expect(response.status).toBe(401);
   });
+
+  it("serves daily cards only to authorized viewers and never caches them publicly", async () => {
+    const { GET } = await import("@/app/api/leaderboard/route");
+    const request = {
+      nextUrl: new URL("http://localhost/api/leaderboard?scope=dashboard"),
+    } as unknown as Parameters<typeof GET>[0];
+    mocks.getSession.mockResolvedValue({ user: { id: 2, role: "user" } });
+    mocks.getSystemSettings.mockResolvedValueOnce({ allowGlobalUsageView: false });
+    expect((await GET(request)).status).toBe(403);
+    expect(mocks.getDashboardRankings).not.toHaveBeenCalled();
+    const cards = { model: [], user: [], provider: [] };
+    mocks.getDashboardRankings.mockResolvedValue(cards);
+    const shared = await GET(request);
+    expect(await shared.json()).toEqual(cards);
+    expect(shared.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(mocks.getLeaderboardWithCache).not.toHaveBeenCalled();
+  });
+
+  it.each(["period=monthly", "userTags=tag", "providerType=gemini"])(
+    "does not silently drop dashboard filters: %s",
+    async (query) => {
+      const { GET } = await import("@/app/api/leaderboard/route");
+      mocks.getSession.mockResolvedValue({ user: { id: 1, role: "admin" } });
+      const nextUrl = new URL(`http://localhost/api/leaderboard?scope=dashboard&${query}`);
+      expect((await GET({ nextUrl } as unknown as Parameters<typeof GET>[0])).status).toBe(400);
+      expect(mocks.getDashboardRankings).not.toHaveBeenCalled();
+    }
+  );
 
   it("parses and trims userTags/userGroups and caps at 20 items", async () => {
     mocks.getSession.mockResolvedValue({ user: { id: 1, name: "u", role: "admin" } });

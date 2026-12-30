@@ -14,7 +14,6 @@ describe("statistics timezone buckets", () => {
 
   it("serializes local SQL buckets as instants in the configured timezone", async () => {
     vi.mocked(db.execute)
-      .mockResolvedValueOnce([{ id: 1, name: "alice" }])
       .mockResolvedValueOnce([{ bucket: "2026-05-30 00:00:00" }])
       .mockResolvedValueOnce([
         {
@@ -36,9 +35,44 @@ describe("statistics timezone buckets", () => {
     expect(rows[0].total_cost).toBe("1.25");
   });
 
+  it("keeps users with no ledger activity and fills every missing hour", async () => {
+    const bucket = "2026-05-01 01:00:00";
+    vi.mocked(db.execute)
+      .mockResolvedValueOnce([{ bucket: "2026-05-01 00:00:00" }, { bucket }])
+      .mockResolvedValueOnce([
+        { user_id: 1, user_name: "Bob", bucket, api_calls: "2", total_cost: "3.90" },
+        { user_id: 2, user_name: "Alice", bucket: null, api_calls: "0", total_cost: "0" },
+      ]);
+    const { getUserStatisticsFromDB } = await import("@/repository/statistics");
+    const rows = await getUserStatisticsFromDB("today", "UTC");
+    expect(rows.map((row) => [row.user_name, row.api_calls, row.total_cost])).toEqual([
+      ["Alice", 0, 0],
+      ["Bob", 0, 0],
+      ["Alice", 0, 0],
+      ["Bob", 2, "3.90"],
+    ]);
+  });
+
+  it.each(["keys", "mixed"])("keeps zero-usage keys isolated in %s mode", async (mode) => {
+    const bucket = "2026-05-01 00:00:00";
+    vi.mocked(db.execute)
+      .mockResolvedValueOnce([{ bucket }])
+      .mockResolvedValueOnce([{ key_id: 4, key_name: "unused", bucket: null }]);
+    const { getKeyStatisticsFromDB, getMixedStatisticsFromDB } = await import(
+      "@/repository/statistics"
+    );
+    if (mode === "mixed") {
+      vi.mocked(db.execute).mockResolvedValueOnce([{ bucket, api_calls: "7", total_cost: "2.10" }]);
+    }
+    const ownKeys =
+      mode === "mixed"
+        ? (await getMixedStatisticsFromDB(2, "today", "UTC")).ownKeys
+        : await getKeyStatisticsFromDB(2, "today", "UTC");
+    expect(ownKeys).toMatchObject([{ key_id: 4, key_name: "unused", api_calls: 0, total_cost: 0 }]);
+  });
+
   it("keeps thisMonth buckets when postgres returns a short timezone offset", async () => {
     vi.mocked(db.execute)
-      .mockResolvedValueOnce([{ id: 1, name: "alice" }])
       .mockResolvedValueOnce([{ bucket: "2026-05-01 00:00:00-04" }])
       .mockResolvedValueOnce([
         {

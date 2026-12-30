@@ -181,6 +181,70 @@ export interface ModelLeaderboardEntry {
   successRateUnavailableReason?: "no_countable_outcomes";
 }
 
+interface DashboardRanking {
+  id: string;
+  name: string;
+  totalRequests: number;
+  totalCost: number;
+  totalTokens: number;
+}
+
+export type DashboardRankingsData = Record<"user" | "provider" | "model", DashboardRanking[]>;
+
+/** One billable day, three independent top-three lists. Join names after grouping:
+ * a deleted provider must not remove usage from the model or user board. */
+export async function findDashboardRankings(
+  timezone: string,
+  billingModelSource: BillingModelSource
+): Promise<DashboardRankingsData> {
+  const model = leaderboardModel(billingModelSource);
+  const rows = await db.execute<{
+    scope: keyof DashboardRankingsData;
+    id: string;
+    name: string;
+    calls: number;
+    cost: string;
+    tokens: number;
+  }>(sql`
+    WITH totals AS (
+      SELECT ${usageLedger.userId} AS uid, ${usageLedger.finalProviderId} AS pid,
+             ${model} AS model_name, count(*)::double precision AS calls,
+             COALESCE(sum(${usageLedger.costUsd}), 0) AS cost,
+             COALESCE(sum(${usageLedger.inputTokens} + ${usageLedger.outputTokens}
+               + COALESCE(${usageLedger.cacheCreationInputTokens}, 0)
+               + COALESCE(${usageLedger.cacheReadInputTokens}, 0)), 0)::double precision AS tokens
+      FROM ${usageLedger}
+      WHERE ${LEDGER_BILLING_CONDITION} AND ${buildDateCondition("daily", timezone)}
+      GROUP BY GROUPING SETS ((${usageLedger.userId}), (${usageLedger.finalProviderId}), (${model}))
+    ), cards AS (
+      (SELECT 'user' AS scope, uid::text AS id, u.name, calls, cost, tokens
+       FROM totals JOIN users u ON u.id = uid AND u.deleted_at IS NULL
+       ORDER BY cost DESC, uid::text LIMIT 3)
+      UNION ALL
+      (SELECT 'provider', pid::text, p.name, calls, cost, tokens
+       FROM totals JOIN providers p ON p.id = pid AND p.deleted_at IS NULL
+       ORDER BY cost DESC, pid::text LIMIT 3)
+      UNION ALL
+      (SELECT 'model', model_name, model_name, calls, cost, tokens
+       FROM totals WHERE model_name <> ''
+       ORDER BY cost DESC, calls DESC, model_name LIMIT 3)
+    )
+    SELECT * FROM cards ORDER BY scope, cost DESC, CASE WHEN scope = 'model' THEN calls END DESC, id
+  `);
+
+  const rankings: DashboardRankingsData = { user: [], provider: [], model: [] };
+  for (const row of rows) {
+    rankings[row.scope].push({
+      id: `${row.scope}-${row.id}`,
+      name: row.name,
+      totalRequests: row.calls,
+      totalCost: Number(row.cost),
+      totalTokens: row.tokens,
+    });
+  }
+  return rankings;
+}
+
 /**
  * 查询今日消耗排行榜（不限制数量）
  * 使用 SQL AT TIME ZONE 进行时区转换，确保"今日"基于系统时区
@@ -1176,6 +1240,12 @@ export async function findAllTimeModelLeaderboard(): Promise<ModelLeaderboardEnt
  * 通用模型排行榜查询函数（使用 SQL AT TIME ZONE 确保时区正确）
  * 根据系统配置的 billingModelSource 决定使用哪个模型字段进行统计
  */
+function leaderboardModel(source: BillingModelSource) {
+  return source === "original"
+    ? sql<string>`COALESCE(${usageLedger.originalModel}, ${usageLedger.model})`
+    : sql<string>`COALESCE(${usageLedger.model}, ${usageLedger.originalModel})`;
+}
+
 async function findModelLeaderboardWithTimezone(
   period: LeaderboardPeriod,
   timezone: string,
@@ -1188,10 +1258,7 @@ async function findModelLeaderboardWithTimezone(
   // 根据配置决定模型字段的优先级
   // original: 优先使用 originalModel（用户请求的模型），回退到 model
   // redirected: 优先使用 model（重定向后的实际模型），回退到 originalModel
-  const modelField =
-    billingModelSource === "original"
-      ? sql<string>`COALESCE(${usageLedger.originalModel}, ${usageLedger.model})`
-      : sql<string>`COALESCE(${usageLedger.model}, ${usageLedger.originalModel})`;
+  const modelField = leaderboardModel(billingModelSource);
 
   const rankings = await db
     .select({

@@ -192,12 +192,15 @@ async function getTimeBuckets(timeRange: TimeRange, timezone: string): Promise<D
 
 function zeroFillUserStats(
   dbRows: UserBucketStatsRow[],
-  allUsers: Array<{ id: number; name: string }>,
   buckets: Date[],
   timezone: string
 ): RuntimeDatabaseStatRow[] {
+  // The left join also returns a null bucket for each inactive entity. Collect
+  // names before skipping it so the chart retains complete zero-valued series.
+  const users = new Map<number, string>();
   const rowMap = new Map<string, { api_calls: number; total_cost: string | number }>();
   for (const row of dbRows) {
+    users.set(row.user_id, row.user_name);
     const bucket = normalizeBucketInstant(row.bucket, timezone);
     if (!bucket) continue;
 
@@ -207,16 +210,16 @@ function zeroFillUserStats(
     });
   }
 
-  const sortedUsers = [...allUsers].sort((a, b) => a.name.localeCompare(b.name));
+  const sortedUsers = [...users].sort((a, b) => a[1].localeCompare(b[1]));
   const filledRows: RuntimeDatabaseStatRow[] = [];
 
   for (const bucket of buckets) {
     const bucketTime = bucket.getTime();
-    for (const user of sortedUsers) {
-      const row = rowMap.get(`${user.id}:${bucketTime}`);
+    for (const [id, name] of sortedUsers) {
+      const row = rowMap.get(`${id}:${bucketTime}`);
       filledRows.push({
-        user_id: user.id,
-        user_name: user.name,
+        user_id: id,
+        user_name: name,
         date: new Date(bucketTime),
         api_calls: row?.api_calls ?? 0,
         total_cost: row?.total_cost ?? 0,
@@ -229,12 +232,13 @@ function zeroFillUserStats(
 
 function zeroFillKeyStats(
   dbRows: KeyBucketStatsRow[],
-  allKeys: Array<{ id: number; name: string }>,
   buckets: Date[],
   timezone: string
 ): RuntimeDatabaseKeyStatRow[] {
+  const keyNames = new Map<number, string>();
   const rowMap = new Map<string, { api_calls: number; total_cost: string | number }>();
   for (const row of dbRows) {
+    keyNames.set(row.key_id, row.key_name);
     const bucket = normalizeBucketInstant(row.bucket, timezone);
     if (!bucket) continue;
 
@@ -244,16 +248,16 @@ function zeroFillKeyStats(
     });
   }
 
-  const sortedKeys = [...allKeys].sort((a, b) => a.name.localeCompare(b.name));
+  const sortedKeys = [...keyNames].sort((a, b) => a[1].localeCompare(b[1]));
   const filledRows: RuntimeDatabaseKeyStatRow[] = [];
 
   for (const bucket of buckets) {
     const bucketTime = bucket.getTime();
-    for (const key of sortedKeys) {
-      const row = rowMap.get(`${key.id}:${bucketTime}`);
+    for (const [id, name] of sortedKeys) {
+      const row = rowMap.get(`${id}:${bucketTime}`);
       filledRows.push({
-        key_id: key.id,
-        key_name: key.name,
+        key_id: id,
+        key_name: name,
         date: new Date(bucketTime),
         api_calls: row?.api_calls ?? 0,
         total_cost: row?.total_cost ?? 0,
@@ -319,14 +323,13 @@ export async function getUserStatisticsFromDB(
     ORDER BY bucket ASC, u.name ASC
   `;
 
-  const [users, buckets, statsResult] = await Promise.all([
-    getActiveUsersFromDB(),
+  const [buckets, statsResult] = await Promise.all([
     getTimeBuckets(timeRange, timezone),
     db.execute(statsQuery),
   ]);
 
   const rows = Array.from(statsResult) as UserBucketStatsRow[];
-  return zeroFillUserStats(rows, users, buckets, timezone) as unknown as DatabaseStatRow[];
+  return zeroFillUserStats(rows, buckets, timezone) as unknown as DatabaseStatRow[];
 }
 
 /**
@@ -374,14 +377,13 @@ export async function getKeyStatisticsFromDB(
     ORDER BY bucket ASC, k.name ASC
   `;
 
-  const [activeKeys, buckets, statsResult] = await Promise.all([
-    getActiveKeysForUserFromDB(userId),
+  const [buckets, statsResult] = await Promise.all([
     getTimeBuckets(timeRange, timezone),
     db.execute(statsQuery),
   ]);
 
   const rows = Array.from(statsResult) as KeyBucketStatsRow[];
-  return zeroFillKeyStats(rows, activeKeys, buckets, timezone) as unknown as DatabaseKeyStatRow[];
+  return zeroFillKeyStats(rows, buckets, timezone) as unknown as DatabaseKeyStatRow[];
 }
 
 /**
@@ -448,8 +450,7 @@ export async function getMixedStatisticsFromDB(
     ORDER BY bucket ASC
   `;
 
-  const [activeKeys, buckets, ownKeysResult, othersResult] = await Promise.all([
-    getActiveKeysForUserFromDB(userId),
+  const [buckets, ownKeysResult, othersResult] = await Promise.all([
     getTimeBuckets(timeRange, timezone),
     db.execute(ownKeysQuery),
     db.execute(othersQuery),
@@ -458,7 +459,6 @@ export async function getMixedStatisticsFromDB(
   return {
     ownKeys: zeroFillKeyStats(
       Array.from(ownKeysResult) as KeyBucketStatsRow[],
-      activeKeys,
       buckets,
       timezone
     ) as unknown as DatabaseKeyStatRow[],
