@@ -253,7 +253,7 @@ async function speechSession(stream: boolean) {
   const session = await ProxySession.fromContext(new Context(request));
   session.setProvider(createProvider("openai-compatible"));
   session.setMessageContext(MESSAGE);
-  session.speechAttempt = {
+  session.binaryResponseAttempt = {
     endpointId: 17,
     endpointUrl: "https://provider.test",
     attemptNumber: 1,
@@ -347,7 +347,7 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
     vi.spyOn(SessionManager, "updateSessionUsage").mockResolvedValue(undefined);
     session.sessionId = "speech-failover";
     session.setSessionBindingAllowed(true);
-    session.speechAttempt = {
+    session.binaryResponseAttempt = {
       endpointId: 17,
       endpointUrl: "https://provider.test",
       attemptNumber: 1,

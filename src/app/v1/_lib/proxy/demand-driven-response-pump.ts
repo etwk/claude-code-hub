@@ -32,6 +32,8 @@ export interface DemandDrivenResponsePump {
   /** 返回本次取消是否赢得唯一终态。 */
   cancelSource: (reason?: unknown) => boolean;
   errorClient: (error: Error) => void;
+  /** Error the client and cancel upstream immediately, without entering detached drain. */
+  abort: (error: unknown) => void;
   getState: () => DemandDrivenResponsePumpState;
   wasClientAborted: () => boolean;
 }
@@ -157,13 +159,13 @@ export function createDemandDrivenResponsePump(
 
   let scheduleDrain = () => {};
 
-  const startDrain = (_reason?: unknown, markClientAborted = true) => {
+  const startDrain = (_reason?: unknown) => {
     if (settled || state === "finalizing" || state === "closed") return;
     if (state === "draining") {
       scheduleDrain();
       return;
     }
-    if (markClientAborted) clientAborted = true;
+    clientAborted = true;
     state = "draining";
     try {
       clientController?.error(
@@ -196,8 +198,10 @@ export function createDemandDrivenResponsePump(
         `Client response body was not consumed within ${PENDING_CHUNK_DEADLINE_MS}ms`,
         "AbortError"
       );
-      startDrain(error, false);
-      if (cancelSource(error)) options.onDeliveryTimeout?.();
+      if (!settled) {
+        finishWithError(error);
+        options.onDeliveryTimeout?.();
+      }
     }, PENDING_CHUNK_DEADLINE_MS);
   };
 
@@ -314,6 +318,7 @@ export function createDemandDrivenResponsePump(
     startDrain,
     finishDrain,
     cancelSource,
+    abort: finishWithError,
     errorClient(error) {
       if (settled || state !== "client-active") return;
       state = "draining";

@@ -4,6 +4,8 @@ import {
   buildOpenAIImageLogicalBody,
   parseOpenAIImageMultipartMetadata,
   sanitizeGenerationsRequestForProvider,
+  cloneOpenAIImageRequestMetadata,
+  rememberOriginalOpenAIImageMultipart,
   serializeOpenAIImageMultipartRequest,
   setOpenAIImageMultipartModel,
   syncOpenAIImageMultipartFromLogicalBody,
@@ -646,8 +648,8 @@ describe("openai-image-compat - multipart helpers", () => {
     });
 
     setOpenAIImageMultipartModel(metadata, "redirected-model");
-    const serialized = await serializeOpenAIImageMultipartRequest(metadata);
-    const bodyText = new TextDecoder().decode(serialized.body);
+    const serialized = serializeOpenAIImageMultipartRequest(metadata);
+    const bodyText = await new Response(serialized.body).text();
 
     expect(serialized.contentType).toContain("multipart/form-data");
     expect(bodyText).toContain('name="model"');
@@ -688,6 +690,58 @@ describe("openai-image-compat - provider sanitizer", () => {
 });
 
 describe("openai-image-compat - multipart round-trip", () => {
+  it("invalidates a cached wire variant when changed text, files, or deletions are forwarded", async () => {
+    const originalForm = new FormData();
+    originalForm.append("model", "gpt-image-1");
+    originalForm.append(
+      "image[]",
+      new File([new Uint8Array([0x00, 0xff])], "first.png", { type: "image/png" })
+    );
+    originalForm.append("prompt", "initial");
+    originalForm.append(
+      "mask",
+      new File([new Uint8Array([0x01])], "mask.png", { type: "image/png" })
+    );
+    const source = new Request("https://proxy.test/v1/images/edits", {
+      method: "POST",
+      body: originalForm,
+    });
+    const raw = await source.clone().arrayBuffer();
+    const original = (await parseOpenAIImageMultipartMetadata(
+      source,
+      "/v1/images/edits",
+      source.headers.get("content-type"),
+      true
+    ))!;
+    rememberOriginalOpenAIImageMultipart(original, raw);
+    const first = cloneOpenAIImageRequestMetadata(original)!;
+    syncOpenAIImageMultipartFromLogicalBody(first, {
+      ...buildOpenAIImageLogicalBody(first),
+      prompt: "edited",
+    });
+    const firstWire = serializeOpenAIImageMultipartRequest(first, raw);
+    expect(firstWire.body).not.toBe(raw);
+
+    const next = cloneOpenAIImageRequestMetadata(original)!;
+    const file = next.parts.find((part) => part.kind === "file" && part.name === "image[]");
+    if (file?.kind !== "file") throw new Error("Missing image part");
+    file.value = new File([new Uint8Array([0xff, 0x7f])], "first.png", { type: "image/png" });
+    const logical = buildOpenAIImageLogicalBody(next);
+    delete logical.mask;
+    logical.prompt = "edited";
+    syncOpenAIImageMultipartFromLogicalBody(next, logical);
+    const nextWire = serializeOpenAIImageMultipartRequest(next, raw);
+    const nextForm = await new Response(nextWire.body, {
+      headers: { "content-type": nextWire.contentType },
+    }).formData();
+    expect(nextForm.get("mask")).toBeNull();
+    expect(nextForm.get("prompt")).toBe("edited");
+    const effectiveFile = nextForm.get("image[]");
+    if (!effectiveFile || typeof effectiveFile === "string")
+      throw new Error("Missing rewritten image part");
+    expect(new Uint8Array(await effectiveFile.arrayBuffer())).toEqual(new Uint8Array([0xff, 0x7f]));
+    expect(serializeOpenAIImageMultipartRequest(original, raw).body).toBe(raw);
+  });
   it("does not duplicate mask field when round-tripping through logical body", async () => {
     const metadata = await createMultipartMetadata({
       pathname: "/v1/images/edits",
@@ -710,7 +764,7 @@ describe("openai-image-compat - multipart round-trip", () => {
     expect(maskParts).toHaveLength(1);
     expect(maskParts[0].kind).toBe("file");
 
-    const serialized = await serializeOpenAIImageMultipartRequest(metadata);
+    const serialized = serializeOpenAIImageMultipartRequest(metadata);
     const reparsed = await parseOpenAIImageMultipartMetadata(
       new Request("https://proxy.example.com/v1/images/edits", {
         method: "POST",
