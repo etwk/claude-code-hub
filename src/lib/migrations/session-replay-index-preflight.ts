@@ -2,6 +2,7 @@ export const SESSION_REPLAY_MIGRATION_CREATED_AT = 1785563419224;
 export const SESSION_IDENTITY_INDEX_MIGRATION_CREATED_AT = 1785635169798;
 export const DATABASE_TIMEOUT_INDEX_MIGRATION_CREATED_AT = 1785688550789;
 export const SESSION_IDENTITY_PREFIX_INDEX_MIGRATION_CREATED_AT = 1788950528054;
+const SESSION_SOURCES_INDEX_MIGRATION_CREATED_AT = 1798605233664;
 export const SESSION_IDENTITY_PREFIX_INDEX_MARKER =
   "cch:migration:0121:session-identity-prefix-index:v1";
 export const SESSION_REPLAY_INDEX_MARKER = "cch:migration:0116:session-replay-index:v1";
@@ -54,6 +55,13 @@ export const SESSION_REPLAY_INDEX_SPECS: readonly SessionReplayIndexSpec[] = [
     marker: SESSION_IDENTITY_PREFIX_INDEX_MARKER,
     definition:
       'ON "public"."usage_ledger" USING btree ("session_id" varchar_pattern_ops,"created_at" DESC NULLS LAST,"id" DESC NULLS LAST) WHERE "usage_ledger"."blocked_by" IS NULL',
+  },
+  {
+    canonicalName: "idx_message_request_session_sources",
+    temporaryName: "cch_0129_tmp_01",
+    marker: "cch:migration:0129:session-sources:v1",
+    definition:
+      'ON "public"."message_request" USING btree ("session_identity","session_id","user_id","key") WHERE "message_request"."deleted_at" IS NULL AND "message_request"."session_id" IS NOT NULL',
   },
   {
     canonicalName: "idx_message_request_session_identity_created_at",
@@ -279,7 +287,7 @@ export async function runSessionReplayMigrationPlan(input: {
   // 避免在大表上执行阻塞写入的 CREATE INDEX。
   if (
     baseTablesReady &&
-    (!latestKnown || latestMigrationCreatedAt < SESSION_IDENTITY_PREFIX_INDEX_MIGRATION_CREATED_AT)
+    (!latestKnown || latestMigrationCreatedAt < SESSION_SOURCES_INDEX_MIGRATION_CREATED_AT)
   ) {
     await runIndexPreflight({
       ensureColumns:

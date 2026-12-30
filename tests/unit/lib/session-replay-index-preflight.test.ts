@@ -446,17 +446,32 @@ describe("database index migration orchestration", () => {
     expect(calls).toEqual(["indexes:true", "migrate", "indexes:false"]);
   });
 
-  test("runs only postflight after migration 0122 is already recorded", async () => {
+  test("prebuilds session sources before 0129 but only verifies them on subsequent starts", async () => {
+    const journal = JSON.parse(
+      readFileSync(path.join(process.cwd(), "drizzle/meta/_journal.json"), "utf8")
+    ) as { entries: Array<{ tag: string; when: number }> };
+    const migration = journal.entries.find((entry) => entry.tag === "0129_message_session_sources");
+    if (!migration) throw new Error("Missing session sources migration");
     const calls: string[] = [];
-
-    await runSessionReplayMigrationPlan({
-      baseTablesReady: true,
-      latestMigrationCreatedAt: SESSION_IDENTITY_PREFIX_INDEX_MIGRATION_CREATED_AT,
-      migrate: async () => calls.push("migrate"),
-      runIndexPreflight: async () => calls.push("indexes"),
-    });
-
-    expect(calls).toEqual(["migrate", "indexes"]);
+    for (const latestMigrationCreatedAt of [migration.when - 1, migration.when]) {
+      await runSessionReplayMigrationPlan({
+        baseTablesReady: true,
+        latestMigrationCreatedAt,
+        migrate: async () => {
+          calls.push("migrate");
+        },
+        runIndexPreflight: async ({ ensureColumns }) => {
+          calls.push(`indexes:${ensureColumns}`);
+        },
+      });
+    }
+    expect(calls).toEqual([
+      "indexes:false",
+      "migrate",
+      "indexes:false",
+      "migrate",
+      "indexes:false",
+    ]);
   });
 
   test("migration 0122 creates the prefix indexes with the preflight definitions and marker", () => {

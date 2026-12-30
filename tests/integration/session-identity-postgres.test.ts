@@ -140,6 +140,35 @@ describe.skipIf(!dsn)("Session identity PostgreSQL integration", () => {
     expect(single.sourceSessionIdsByIdentity).toEqual({ "pfx:group": ["new", "old", "other-key"] });
   });
 
+  test("merges legacy and explicit identities without leaking a reassigned or invisible source", async () => {
+    isLedgerOnlyModeMock.mockResolvedValue(false);
+    await client`TRUNCATE pg_temp.message_request, pg_temp.keys, pg_temp.users`;
+    await client`INSERT INTO pg_temp.users VALUES (1, 'user'), (2, 'other')`;
+    await client`INSERT INTO pg_temp.keys VALUES (11, 'first', 'key'), (12, 'second', 'other')`;
+    await client`
+      INSERT INTO pg_temp.message_request (user_id, key, session_identity, session_id, deleted_at)
+      VALUES (1, 'first', NULL, 'legacy', NULL),
+             (1, 'first', 'legacy', 'legacy', NULL),
+             (1, 'first', 'legacy', 'another', NULL),
+             (1, 'first', 'different', 'reassigned', NULL),
+             (1, 'first', NULL, 'deleted', now()),
+             (2, 'first', NULL, 'private', NULL),
+             (1, 'second', NULL, 'sibling', NULL),
+             (1, 'first', 'legacy', 'another', NULL),
+             (1, 'first', 'reassigned', 'right', NULL),
+             (1, 'first', 'deleted', NULL, NULL),
+             (1, 'first', 'private', 'allowed', NULL),
+             (1, 'first', 'sibling', 'visible', NULL)
+    `;
+    const page = await logs.findUsageLogsBatch({ userId: 1, keyId: 11, limit: 5 });
+    expect(page.sourceSessionIdsByIdentity).toEqual({
+      legacy: ["another", "legacy"],
+      reassigned: ["right"],
+      private: ["allowed"],
+      sibling: ["visible"],
+    });
+  });
+
   test("filter menus skip duplicates, nulls and deleted rows but keep zero status and empty endpoints", async () => {
     await client`TRUNCATE pg_temp.message_request`;
     expect(await logs.getUsedModels()).toEqual([]);
