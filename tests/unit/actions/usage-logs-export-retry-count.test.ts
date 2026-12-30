@@ -7,6 +7,20 @@ import {
 } from "@/actions/usage-logs";
 import { exportResultStore, exportStatusStore, exportTestRedis } from "./usage-logs-export-fixture";
 
+const exportLimits = vi.hoisted(() => ({ csvBytes: undefined as number | undefined }));
+vi.mock(import("@/lib/usage-logs/export/limits"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    EXPORT_FILE_MAX_BYTES: {
+      ...actual.EXPORT_FILE_MAX_BYTES,
+      get csv() {
+        return exportLimits.csvBytes ?? actual.EXPORT_FILE_MAX_BYTES.csv;
+      },
+    },
+  };
+});
+
 const {
   getSessionMock,
   countUsageLogsForExportMock,
@@ -117,6 +131,7 @@ describe("Usage logs CSV export retryCount", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useRealTimers();
+    exportLimits.csvBytes = undefined;
     exportStatusStore.clear();
     exportResultStore.clear();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
@@ -281,6 +296,29 @@ describe("Usage logs CSV export retryCount", () => {
     expect(row1[modelIndex]).toBe("' =1+1");
     expect(row2[modelIndex]).toBe("'+2+2");
     expect(row3[endpointIndex]).toBe("' \t@SUM(A1:A2)");
+  });
+
+  test("reports a stable file-size code and retains the English compatibility message", async () => {
+    vi.useFakeTimers();
+    exportLimits.csvBytes = 500;
+    findUsageLogsBatchMock.mockResolvedValueOnce({
+      logs: [createLog({ model: "long-model-label".repeat(50) })],
+      nextCursor: null,
+      hasMore: false,
+    });
+    const started = await startUsageLogsExport({ format: "csv" });
+    if (!started.ok) throw new Error(started.error);
+    await vi.runAllTimersAsync();
+    const failure = {
+      errorCode: "USAGE_LOGS_EXPORT_FILE_TOO_LARGE",
+      error: "Export exceeds the maximum file size; narrow the filters and try again.",
+    };
+    expect(await getUsageLogsExportStatus(started.data.jobId)).toMatchObject({
+      ok: true,
+      data: { status: "failed", ...failure },
+    });
+    expect(await downloadUsageLogsExport(started.data.jobId)).toEqual({ ok: false, ...failure });
+    expect(exportResultStore.size).toBe(0);
   });
 
   test.each([

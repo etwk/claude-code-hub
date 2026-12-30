@@ -5,11 +5,11 @@ import type { UsageLogsExportFormat, UsageLogsExportStatus } from "@/actions/usa
 import { getSession } from "@/lib/auth";
 import { getRedisClient } from "@/lib/redis/client";
 import { RedisKVStore } from "@/lib/redis/redis-kv-store";
+import { EXPORT_FILE_MAX_BYTES, ExportSizeExceeded } from "./limits";
 
 export const EXPORT_CHUNK_BYTES = 256 * 1024;
 const JOB_TTL_SECONDS = 15 * 60;
 const STATUS_PREFIX = "cch:usage-logs:export:status:";
-const REDIS_STRING_LIMIT = 512 * 1024 * 1024;
 
 interface Artifact {
   bytes: number;
@@ -73,12 +73,6 @@ function redisForExport() {
 
 export class ExportJobExpired extends Error {}
 
-export class ExportSizeExceeded extends Error {
-  constructor(message = "Export exceeds the maximum file size; narrow the filters and try again.") {
-    super(message);
-  }
-}
-
 export async function updateExportJob(job: ExportJob): Promise<void> {
   const updated = await redisForExport().eval(
     UPDATE_JOB,
@@ -103,10 +97,7 @@ export async function failExportJob(job: ExportJob): Promise<void> {
 }
 
 export function createExportWriter(jobId: string, format: UsageLogsExportFormat) {
-  // Keep the previous Redis single-value ceiling. XLSX previously needed
-  // another 4/3 for base64 plus JSON quotes.
-  const maxBytes =
-    format === "xlsx" ? Math.floor((REDIS_STRING_LIMIT - 2) / 4) * 3 : REDIS_STRING_LIMIT;
+  const maxBytes = EXPORT_FILE_MAX_BYTES[format];
   const keys = artifactKeys(jobId);
   const buffer = Buffer.allocUnsafe(EXPORT_CHUNK_BYTES);
   let pending = 0;
@@ -171,7 +162,13 @@ export async function openUsageLogsExportDownload(
   const owned = await getOwnedExportJob(jobId);
   if (!owned.ok) return owned;
   const job = owned.data;
-  if (job.status === "failed") return { ok: false, error: job.error || "Export failed" };
+  if (job.status === "failed") {
+    return {
+      ok: false,
+      error: job.error || "Export failed",
+      ...(job.errorCode && { errorCode: job.errorCode }),
+    };
+  }
   if (job.status !== "completed") return { ok: false, error: "Export not yet completed" };
 
   const fileMissing = "Export file not found or expired";

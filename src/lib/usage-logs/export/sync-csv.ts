@@ -6,7 +6,7 @@ import type { ActionResult } from "@/actions/types";
 import type { UsageLogsExportInput } from "@/actions/usage-logs";
 import { getSession } from "@/lib/auth";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
-import { ExportSizeExceeded } from "./jobs";
+import { ExportSizeExceeded } from "./limits";
 import { csvParts, exportBatches, scopeExportFilters } from "./scan";
 import { openExportSpool, writeSpool } from "./spool";
 
@@ -63,6 +63,7 @@ export async function openUsageLogsSyncCsv(
     return {
       ok: false,
       error: error instanceof ExportSizeExceeded ? error.message : "Export failed",
+      ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
     };
   }
 }

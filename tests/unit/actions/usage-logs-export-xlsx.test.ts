@@ -141,7 +141,11 @@ describe("Usage logs XLSX export", () => {
     await vi.waitFor(async () => {
       expect(await getUsageLogsExportStatus(result.data.jobId)).toMatchObject({
         ok: true,
-        data: { status: "failed", error: expect.stringContaining("Excel worksheet row limit") },
+        data: {
+          status: "failed",
+          errorCode: "USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT",
+          error: "Export exceeds the Excel worksheet row limit; narrow the filters and try again.",
+        },
       });
     });
     expect(exportResultStore.size).toBe(0);

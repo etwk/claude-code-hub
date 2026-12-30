@@ -73,6 +73,8 @@
   "CANNOT_DISABLE_SELF": "Cannot disable your own account",
 
   "KEY_NOT_FOUND": "Key not found",
+  "USAGE_LOGS_EXPORT_FILE_TOO_LARGE": "Export exceeds the maximum file size; narrow the filters and try again.",
+  "USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT": "Export exceeds the Excel worksheet row limit; narrow the filters and try again.",
   "CREATE_KEY_FAILED": "Failed to create key, please try again later",
   "UPDATE_KEY_FAILED": "Failed to update key, please try again later",
   "DELETE_KEY_FAILED": "Failed to delete key, please try again later",

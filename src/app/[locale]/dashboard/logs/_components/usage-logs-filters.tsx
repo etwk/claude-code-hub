@@ -273,7 +273,11 @@ export function UsageLogsFilters({
         setExportStatus(statusResult.data);
 
         if (statusResult.data.status === "failed") {
-          toast.error(statusResult.data.error || t("logs.filters.exportError"));
+          toast.error(
+            statusResult.data.errorCode
+              ? getErrorMessage(tErrors, statusResult.data.errorCode)
+              : t("logs.filters.exportError")
+          );
           return;
         }
 

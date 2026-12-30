@@ -9,6 +9,19 @@ import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { UsageLogsFilters } from "@/app/[locale]/dashboard/logs/_components/usage-logs-filters";
 import dashboardMessages from "../../messages/en/dashboard.json";
+import enErrors from "../../messages/en/errors.json";
+import jaErrors from "../../messages/ja/errors.json";
+import ruErrors from "../../messages/ru/errors.json";
+import zhCnErrors from "../../messages/zh-CN/errors.json";
+import zhTwErrors from "../../messages/zh-TW/errors.json";
+
+const errorsByLocale = {
+  en: enErrors,
+  ja: jaErrors,
+  ru: ruErrors,
+  "zh-CN": zhCnErrors,
+  "zh-TW": zhTwErrors,
+};
 
 const originalCreateObjectURL = globalThis.URL.createObjectURL;
 const originalRevokeObjectURL = globalThis.URL.revokeObjectURL;
@@ -114,7 +127,7 @@ vi.mock("@/app/[locale]/dashboard/logs/_components/filters/time-filters", () => 
   TimeFilters: () => <div data-testid="time-filters" />,
 }));
 
-function renderWithIntl(node: ReactNode) {
+function renderWithIntl(node: ReactNode, locale: keyof typeof errorsByLocale = "en") {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -122,8 +135,8 @@ function renderWithIntl(node: ReactNode) {
   act(() => {
     root.render(
       <NextIntlClientProvider
-        locale="en"
-        messages={{ dashboard: dashboardMessages }}
+        locale={locale}
+        messages={{ dashboard: dashboardMessages, errors: errorsByLocale[locale] }}
         timeZone="UTC"
       >
         {node}
@@ -226,6 +239,55 @@ describe("UsageLogsFilters export progress UI", () => {
 
     unmount();
   });
+
+  test.each([
+    ["en", enErrors],
+    ["ja", jaErrors],
+    ["ru", ruErrors],
+    ["zh-CN", zhCnErrors],
+    ["zh-TW", zhTwErrors],
+  ] as const)(
+    "shows both export-limit errors in %s without downloading",
+    async (locale, messages) => {
+      startUsageLogsExportMock.mockResolvedValue({ ok: true, data: { jobId: "limited-job" } });
+      const { container, unmount } = renderWithIntl(
+        <UsageLogsFilters
+          isAdmin={true}
+          providers={[]}
+          initialKeys={[]}
+          filters={{}}
+          onChange={() => {}}
+          onReset={() => {}}
+        />,
+        locale
+      );
+      const cases = [
+        ["Export as XLSX (with summary)", "xlsx", "USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT"],
+        ["Export as CSV", "csv", "USAGE_LOGS_EXPORT_FILE_TOO_LARGE"],
+      ] as const;
+      for (const [option, format, errorCode] of cases) {
+        getUsageLogsExportStatusMock.mockResolvedValueOnce({
+          ok: true,
+          data: {
+            jobId: "limited-job",
+            status: "failed",
+            processedRows: 100,
+            totalRows: 200,
+            progressPercent: 0,
+            format,
+            errorCode,
+            error: enErrors[errorCode],
+          },
+        });
+        await actClick(findButtonByText(container, option) ?? null);
+        await flushPromises();
+        expect(toastErrorMock).toHaveBeenLastCalledWith(messages[errorCode]);
+      }
+      expect(downloadUsageLogsExportMock).not.toHaveBeenCalled();
+      expect(toastSuccessMock).not.toHaveBeenCalled();
+      unmount();
+    }
+  );
 
   test("exports the applied filters instead of unapplied local draft filters", async () => {
     startUsageLogsExportMock.mockResolvedValue({ ok: true, data: { jobId: "job-2" } });

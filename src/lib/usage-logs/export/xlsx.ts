@@ -13,6 +13,7 @@
  */
 
 import { strToU8, Zip, ZipDeflate, zip } from "fflate";
+import { ERROR_CODES } from "@/lib/utils/error-messages";
 import type { UsageLogRow } from "@/repository/usage-logs";
 import {
   buildDetailHeaders,
@@ -22,6 +23,7 @@ import {
   isBlankValue,
 } from "./columns";
 import { isValidDate, toExcelZonedDate } from "./format";
+import { ExportSizeExceeded } from "./limits";
 import { normalizeDecimalForSpreadsheet } from "./numeric";
 import { openExportSpool, writeSpool } from "./spool";
 import {
@@ -265,8 +267,7 @@ function workbookParts(summary: UsageLogsSummary) {
 export async function writeUsageLogsXlsx(
   batches: AsyncIterable<UsageLogRow[]>,
   timezone: string,
-  write: (data: Uint8Array) => Promise<void>,
-  limitExceeded: (message?: string) => Error
+  write: (data: Uint8Array) => Promise<void>
 ): Promise<void> {
   const summary = createSummaryAccumulator(timezone);
   // The exact sheet dimension is known only after scanning all rows. Keep
@@ -299,9 +300,7 @@ export async function writeUsageLogsXlsx(
     let detailBytes = 0;
     for await (const logs of batches) {
       if (rows + logs.length >= EXCEL_MAX_ROWS) {
-        throw limitExceeded(
-          "Export exceeds the Excel worksheet row limit; narrow the filters and try again."
-        );
+        throw new ExportSizeExceeded(ERROR_CODES.USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT);
       }
       const page = Buffer.from(
         logs
@@ -312,7 +311,7 @@ export async function writeUsageLogsXlsx(
           .join("")
       );
       detailBytes += page.length;
-      if (detailBytes > MAX_DETAIL_XML_BYTES) throw limitExceeded();
+      if (detailBytes > MAX_DETAIL_XML_BYTES) throw new ExportSizeExceeded();
       await writeSpool(spool, page);
     }
 
@@ -341,7 +340,9 @@ export async function writeUsageLogsXlsx(
     await entryEnd(detail);
 
     const sheet = start("xl/worksheets/sheet2.xml");
-    if (result.rows.length + 2 > EXCEL_MAX_ROWS) throw limitExceeded();
+    if (result.rows.length + 2 > EXCEL_MAX_ROWS) {
+      throw new ExportSizeExceeded(ERROR_CODES.USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT);
+    }
     for (const part of summarySheetParts(result)) await push(sheet, strToU8(part));
     await entryEnd(sheet);
     archive.end();

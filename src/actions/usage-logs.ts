@@ -13,13 +13,13 @@ import {
   createExportWriter,
   type ExportJob,
   ExportJobExpired,
-  ExportSizeExceeded,
   exportStatusStore,
   failExportJob,
   getOwnedExportJob,
   openUsageLogsExportDownload,
   updateExportJob,
 } from "@/lib/usage-logs/export/jobs";
+import { type ExportLimitErrorCode, ExportSizeExceeded } from "@/lib/usage-logs/export/limits";
 import { csvParts, exportBatches, scopeExportFilters } from "@/lib/usage-logs/export/scan";
 import { writeUsageLogsXlsx } from "@/lib/usage-logs/export/xlsx";
 import { isProviderFinalized } from "@/lib/utils/provider-display";
@@ -78,6 +78,7 @@ export interface UsageLogsExportStatus {
   progressPercent: number;
   format: UsageLogsExportFormat;
   error?: string;
+  errorCode?: ExportLimitErrorCode;
 }
 
 export interface UsageLogsExportDownload {
@@ -97,6 +98,7 @@ function toUsageLogsExportStatus(job: ExportJob): UsageLogsExportStatus {
     progressPercent: job.progressPercent,
     format: job.format,
     error: job.error,
+    ...(job.errorCode && { errorCode: job.errorCode }),
   };
 }
 
@@ -128,12 +130,7 @@ async function runUsageLogsExportJob(
       lastProgressUpdateAt = now;
     });
     if (job.format === "xlsx") {
-      await writeUsageLogsXlsx(
-        batches,
-        timezone,
-        writer.write,
-        (message) => new ExportSizeExceeded(message)
-      );
+      await writeUsageLogsXlsx(batches, timezone, writer.write);
     } else {
       for await (const part of csvParts(batches, timezone)) await writer.write(Buffer.from(part));
     }
@@ -152,6 +149,7 @@ async function runUsageLogsExportJob(
         status: "failed",
         progressPercent: 0,
         error: error instanceof ExportSizeExceeded ? error.message : errorMessage,
+        ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
       });
     } catch {
       logger.warn("Could not clean up usage logs export job; Redis TTL will expire it", {
@@ -228,6 +226,7 @@ export async function exportUsageLogs(input: UsageLogsExportInput): Promise<Acti
     return {
       ok: false,
       error: error instanceof ExportSizeExceeded ? error.message : "导出使用日志失败",
+      ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
     };
   }
 }
@@ -336,6 +335,7 @@ export async function downloadUsageLogsExport(
     return {
       ok: false,
       error: error instanceof ExportSizeExceeded ? error.message : "Failed to download export",
+      ...(error instanceof ExportSizeExceeded && { errorCode: error.code }),
     };
   }
 }

@@ -68,6 +68,8 @@
   "GET_USER_QUOTA_FAILED": "ユーザークォータ情報の取得に失敗しました",
 
   "KEY_NOT_FOUND": "キーが見つかりません",
+  "USAGE_LOGS_EXPORT_FILE_TOO_LARGE": "エクスポートファイルが最大サイズを超えています。絞り込み条件を追加して、もう一度お試しください。",
+  "USAGE_LOGS_EXPORT_EXCEL_ROW_LIMIT": "エクスポートする行数が Excel ワークシートの上限を超えています。絞り込み条件を追加して、もう一度お試しください。",
   "CREATE_KEY_FAILED": "キーの作成に失敗しました。後でもう一度お試しください",
   "UPDATE_KEY_FAILED": "キーの更新に失敗しました。後でもう一度お試しください",
   "DELETE_KEY_FAILED": "キーの削除に失敗しました。後でもう一度お試しください",

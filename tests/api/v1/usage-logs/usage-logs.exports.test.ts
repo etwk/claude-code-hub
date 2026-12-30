@@ -69,7 +69,7 @@ function log(i: number): UsageLogRow {
     userName: "名字",
     keyName: "display key name",
     providerName: "Provider",
-    model: ` =Ω🙂,"\n${label}`,
+    model: ` =Ω\u{20000},"\n${label}`,
     originalModel: "model",
     endpoint: "/v1/messages",
     statusCode: i % 2 ? 200 : 429,
