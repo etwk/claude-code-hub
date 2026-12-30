@@ -16,6 +16,13 @@ import {
   mergeSpecialSettingSnapshots,
 } from "@/lib/utils/special-settings";
 import {
+  aggregateMultipleSessionStats,
+  type CanonicalSessionMetadata,
+  type CanonicalSessionStats,
+  resolveMultipleSessionMetadata,
+  resolveSessionIdentity,
+} from "@/repository/message";
+import {
   type ActiveSessionInfo,
   DEFAULT_SESSION_DETAIL_VIEW_MODE,
   type SessionDetailRequestMeta,
@@ -30,17 +37,20 @@ type ResolvedSessionIdentity = NonNullable<
   Awaited<ReturnType<typeof import("@/repository/message").resolveSessionIdentity>>
 >;
 
-type CanonicalSessionStats = Awaited<
-  ReturnType<typeof import("@/repository/message").aggregateMultipleSessionStats>
->[number];
-
 async function loadCanonicalSessionStats(
   sessionId: string,
   ownerUserId?: number
 ): Promise<CanonicalSessionStats | null> {
-  const { aggregateMultipleSessionStats } = await import("@/repository/message");
   const [sessionStats] = await aggregateMultipleSessionStats([sessionId], ownerUserId);
   return sessionStats ?? null;
+}
+
+async function loadCanonicalSessionMetadata(
+  sessionId: string,
+  ownerUserId?: number
+): Promise<CanonicalSessionMetadata | null> {
+  const [metadata] = await resolveMultipleSessionMetadata([sessionId], ownerUserId);
+  return metadata ?? null;
 }
 
 type SessionTerminationDependencies = {
@@ -339,7 +349,6 @@ export async function getActiveSessions(): Promise<ActionResult<ActiveSessionInf
     }
 
     // 3. 使用批量聚合查询（性能优化）
-    const { aggregateMultipleSessionStats } = await import("@/repository/message");
     const sessionsData = await aggregateMultipleSessionStats(sessionIds);
 
     // 3.1 批量获取并发计数（用于实时状态计算）
@@ -556,7 +565,6 @@ export async function getAllSessions(
     }
 
     // 3. 使用批量聚合查询（性能优化）
-    const { aggregateMultipleSessionStats } = await import("@/repository/message");
     const sessionsData = await aggregateMultipleSessionStats(allSessionIds);
 
     const concurrentCounts = await SessionTracker.getObservedConcurrentCountBatch(
@@ -677,8 +685,8 @@ export async function getSessionMessages(
     const isAdmin = authSession.user.role === "admin";
     const currentUserId = authSession.user.id;
 
-    // 1. 获取 session 统计数据以验证所有权
-    const sessionStats = await loadCanonicalSessionStats(
+    // 1. 验证 Session 所有权，无需读取用量统计。
+    const sessionStats = await loadCanonicalSessionMetadata(
       sessionId,
       isAdmin ? undefined : currentUserId
     );
@@ -773,7 +781,7 @@ export async function hasSessionMessages(
     const currentUserId = authSession.user.id;
 
     let locatorResult: Awaited<ReturnType<typeof resolveSessionRequestLocator>> | null = null;
-    let sessionStats: CanonicalSessionStats | null;
+    let sessionStats: CanonicalSessionMetadata | null;
 
     if (requestId !== undefined) {
       locatorResult = await resolveSessionRequestLocator(
@@ -784,13 +792,13 @@ export async function hasSessionMessages(
         isAdmin ? undefined : currentUserId
       );
       if (!locatorResult.ok) return locatorResult;
-      sessionStats = await loadCanonicalSessionStats(
+      sessionStats = await loadCanonicalSessionMetadata(
         locatorResult.locator.canonicalSessionId,
         locatorResult.locator.userId
       );
     } else {
       // 检查 Session 所有权（需要从数据库获取 userId）
-      sessionStats = await loadCanonicalSessionStats(
+      sessionStats = await loadCanonicalSessionMetadata(
         sessionId,
         isAdmin ? undefined : currentUserId
       );
@@ -1276,7 +1284,7 @@ export async function getSessionRequests(
     const currentUserId = authSession.user.id;
 
     // 1. 验证 Session 所有权
-    const sessionStats = await loadCanonicalSessionStats(
+    const sessionStats = await loadCanonicalSessionMetadata(
       sessionId,
       isAdmin ? undefined : currentUserId
     );
@@ -1347,12 +1355,9 @@ export async function terminateActiveSession(sessionId: string): Promise<ActionR
     const isAdmin = authSession.user.role === "admin";
     const currentUserId = authSession.user.id;
 
-    // 1. 获取 session 统计数据以验证所有权
-    const { aggregateMultipleSessionStats, resolveSessionIdentity } = await import(
-      "@/repository/message"
-    );
-    const [sessionStats] = await aggregateMultipleSessionStats(
-      [sessionId],
+    // 1. 验证 Session 所有权
+    const sessionStats = await loadCanonicalSessionMetadata(
+      sessionId,
       isAdmin ? undefined : currentUserId
     );
 
@@ -1481,10 +1486,7 @@ export async function terminateActiveSessionsBatch(
     }
 
     // 1. 验证每个 Session 的所有权
-    const { aggregateMultipleSessionStats, resolveSessionIdentity } = await import(
-      "@/repository/message"
-    );
-    const sessionsData = await aggregateMultipleSessionStats(
+    const sessionsData = await resolveMultipleSessionMetadata(
       uniqueSessionIds,
       isAdmin ? undefined : currentUserId
     );

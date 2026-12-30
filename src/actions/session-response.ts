@@ -5,6 +5,7 @@ import { getSession } from "@/lib/auth";
 import { logger } from "@/lib/logger";
 import { SessionManager } from "@/lib/session-manager";
 import { resolveSessionRequestLocator } from "@/lib/session-request-locator";
+import { resolveMultipleSessionMetadata } from "@/repository/message";
 
 /**
  * 获取 session 响应体内容
@@ -32,9 +33,8 @@ export async function getSessionResponse(
     const isAdmin = authSession.user.role === "admin";
     const currentUserId = authSession.user.id;
 
-    // 1. 获取 session 统计数据以验证所有权
-    const { aggregateMultipleSessionStats } = await import("@/repository/message");
-    const [sessionStats] = await aggregateMultipleSessionStats(
+    // 1. 验证 Session 所有权
+    const [sessionStats] = await resolveMultipleSessionMetadata(
       [sessionId],
       isAdmin ? undefined : currentUserId
     );

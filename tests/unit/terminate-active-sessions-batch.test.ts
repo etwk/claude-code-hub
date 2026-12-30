@@ -1,38 +1,16 @@
 import { describe, expect, test } from "vitest";
 import {
-  type AggregateSessionStatsEntry,
   summarizeTerminateSessionsBatch,
+  type TerminationSession,
 } from "@/actions/active-sessions-utils";
 
 let sessionIndex = 0;
 
-function buildSessionEntry(
-  overrides: Partial<AggregateSessionStatsEntry>
-): AggregateSessionStatsEntry {
-  const sessionId = overrides.sessionId ?? `session-${sessionIndex++}`;
+function buildSessionEntry(overrides: Partial<TerminationSession>): TerminationSession {
   return {
-    sessionId,
-    requestCount: overrides.requestCount ?? 1,
-    totalCostUsd: overrides.totalCostUsd ?? "0",
-    totalInputTokens: overrides.totalInputTokens ?? 0,
-    totalOutputTokens: overrides.totalOutputTokens ?? 0,
-    totalCacheCreationTokens: overrides.totalCacheCreationTokens ?? 0,
-    totalCacheReadTokens: overrides.totalCacheReadTokens ?? 0,
-    totalDurationMs: overrides.totalDurationMs ?? 0,
-    firstRequestAt: overrides.firstRequestAt ?? null,
-    lastRequestAt: overrides.lastRequestAt ?? null,
-    providers: overrides.providers ?? [],
-    models: overrides.models ?? [],
-    userName: overrides.userName ?? "user",
+    sessionId: overrides.sessionId ?? `session-${sessionIndex++}`,
     userId: overrides.userId ?? 1,
-    keyName: overrides.keyName ?? "default-key",
-    keyId: overrides.keyId ?? 1,
-    userAgent: overrides.userAgent ?? null,
-    apiType: overrides.apiType ?? "chat",
     requestedSessionIds: overrides.requestedSessionIds,
-    sessionIdentityKind: overrides.sessionIdentityKind ?? "session_id",
-    sessionFingerprint: overrides.sessionFingerprint ?? null,
-    cacheTtlApplied: overrides.cacheTtlApplied ?? null,
   };
 }
 

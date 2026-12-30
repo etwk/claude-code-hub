@@ -1,8 +1,8 @@
-export type AggregateSessionStatsResult = Awaited<
-  ReturnType<typeof import("@/repository/message")["aggregateMultipleSessionStats"]>
->;
+import type { CanonicalSessionMetadata } from "@/repository/message";
 
-export type AggregateSessionStatsEntry = AggregateSessionStatsResult[number];
+export type TerminationSession = Pick<CanonicalSessionMetadata, "sessionId" | "userId"> & {
+  requestedSessionIds?: string[];
+};
 
 export type BatchTerminationSummary = {
   uniqueRequestedIds: string[];
@@ -13,7 +13,7 @@ export type BatchTerminationSummary = {
 
 export function summarizeTerminateSessionsBatch(
   requestedSessionIds: string[],
-  sessionsData: AggregateSessionStatsResult,
+  sessionsData: TerminationSession[],
   currentUserId: number,
   isAdmin: boolean
 ): BatchTerminationSummary {
@@ -21,8 +21,8 @@ export function summarizeTerminateSessionsBatch(
 
   const claimedRequestedIds = new Set<string>();
 
-  const allowedSessions: AggregateSessionStatsEntry[] = [];
-  const unauthorizedSessions: AggregateSessionStatsEntry[] = [];
+  const allowedSessions: TerminationSession[] = [];
+  const unauthorizedSessions: TerminationSession[] = [];
 
   for (const session of sessionsData) {
     const requestedIds = session.requestedSessionIds?.length

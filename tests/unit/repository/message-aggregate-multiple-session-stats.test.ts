@@ -1,428 +1,292 @@
-import { beforeEach, describe, expect, test, vi } from "vitest";
-import { providers, usageLedger } from "@/drizzle/schema";
-import { aggregateMultipleSessionStats } from "@/repository/message";
-import { createDrizzleQuery, sqlText } from "./message-query-test-support";
+// @vitest-environment node
+import type { SQL } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/postgres-js";
+import postgres from "postgres";
+import { afterAll, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  aggregateMultipleSessionStats,
+  resolveMultipleSessionMetadata,
+} from "@/repository/message";
 
-const boundary = vi.hoisted(() => {
-  const writerDb = { execute: vi.fn<(query: unknown) => Promise<readonly unknown[]>>() };
-  return {
-    select: vi.fn<(selection?: unknown) => unknown>(),
-    selectDistinct: vi.fn<(selection?: unknown) => unknown>(),
-    execute: vi.fn<(query: unknown) => Promise<readonly unknown[]>>(),
-    ledgerOnly: vi.fn<() => Promise<boolean>>(),
-    getWriterDb: vi.fn(() => writerDb),
-  };
+const { execute } = vi.hoisted(() => ({ execute: vi.fn() }));
+vi.mock("@/drizzle/db", () => ({ db: { execute } }));
+
+// Opt in with an isolated PostgreSQL DSN; all fixture tables are connection-local.
+const dsn = process.env.ACTIVE_SESSION_TEST_DSN;
+const root = "pfx:scope:root";
+const fork = "pfx:scope:fork";
+const epoch = "2025-01-01T00:00:00Z";
+const recent = "2026-12-30T00:00:00Z";
+
+test("returns empty batches without accessing PostgreSQL", async () => {
+  expect(await aggregateMultipleSessionStats([])).toEqual([]);
+  expect(await resolveMultipleSessionMetadata([])).toEqual([]);
+  expect(execute).not.toHaveBeenCalled();
 });
 
-vi.mock("@/drizzle/db", () => ({
-  db: {
-    select: boundary.select,
-    selectDistinct: boundary.selectDistinct,
-    execute: boundary.execute,
-  },
-  getMessageWriterDb: boundary.getWriterDb,
-}));
-vi.mock("@/lib/config/env.schema", () => ({
-  getEnvConfig: () => ({ MESSAGE_REQUEST_WRITE_MODE: "sync" }),
-  isDevelopment: () => false,
-}));
-vi.mock("@/lib/ledger-fallback", () => ({ isLedgerOnlyMode: boundary.ledgerOnly }));
+describe.skipIf(!dsn)("active session aggregation on PostgreSQL", () => {
+  let client: ReturnType<typeof postgres>;
+  let db: ReturnType<typeof drizzle>;
+  const statements: Array<{ query: string; params: unknown[] }> = [];
 
-type StatsRow = {
-  readonly sessionId: string;
-  readonly requestCount: number;
-  readonly totalCostUsd: string;
-  readonly totalInputTokens: number;
-  readonly totalOutputTokens: number;
-  readonly totalCacheCreationTokens: number;
-  readonly totalCacheReadTokens: number;
-  readonly totalDurationMs: number;
-  readonly firstRequestAt: Date;
-  readonly lastRequestAt: Date;
-};
+  beforeAll(async () => {
+    client = postgres(dsn!, { max: 1 });
+    await client`SET search_path TO pg_temp`;
+    await client.unsafe(`
+      CREATE TEMP TABLE users (id integer PRIMARY KEY, name varchar);
+      CREATE TEMP TABLE keys (id integer PRIMARY KEY, key varchar UNIQUE, name varchar);
+      CREATE TEMP TABLE providers (id integer PRIMARY KEY, name varchar);
+      CREATE TEMP TABLE message_request (
+        id serial PRIMARY KEY, session_id varchar(64), session_identity varchar(64),
+        user_id integer NOT NULL, key varchar NOT NULL, deleted_at timestamptz, created_at timestamptz,
+        session_identity_kind varchar(20), affinity_fingerprint varchar(64),
+        api_type varchar(20), user_agent text
+      );
+      CREATE INDEX ON message_request (COALESCE(session_identity, session_id), created_at DESC NULLS LAST, id DESC)
+        WHERE deleted_at IS NULL;
+      CREATE INDEX ON message_request (session_id) WHERE deleted_at IS NULL;
+      CREATE TEMP TABLE usage_ledger (
+        id serial PRIMARY KEY, session_id varchar(64), session_identity varchar(64), user_id integer NOT NULL,
+        final_provider_id integer NOT NULL, cost_usd numeric(21,15), input_tokens bigint,
+        output_tokens bigint, cache_creation_input_tokens bigint, cache_read_input_tokens bigint,
+        duration_ms integer, model varchar(128), cache_ttl_applied varchar(10), endpoint varchar(256),
+        is_replay boolean NOT NULL DEFAULT false, blocked_by varchar(50), created_at timestamptz NOT NULL
+      );
+      CREATE INDEX ON usage_ledger (COALESCE(session_identity, session_id), user_id, created_at DESC NULLS LAST)
+        WHERE blocked_by IS NULL AND is_replay = false;
 
-const firstRequestAt = new Date("2026-05-02T08:00:00.000Z");
-const lastRequestAt = new Date("2026-05-02T09:00:00.000Z");
+      INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob');
+      INSERT INTO keys VALUES (11, 'alice-key', 'Alice key'), (12, 'alice-next', 'Next key'), (21, 'bob-key', 'Bob key');
+      INSERT INTO providers VALUES (3, 'Named provider'), (4, '');
+      INSERT INTO message_request (
+        session_id, session_identity, user_id, key, created_at, deleted_at,
+        session_identity_kind, affinity_fingerprint, user_agent, api_type
+      ) VALUES
+        ('physical-merge', '${root}', 1, 'alice-key', '${epoch}', NULL, 'prefix_affinity', 'root', 'merge-agent', 'chat'),
+        ('physical-fork', '${root}', 1, 'alice-key', '${epoch}', NULL, 'prefix_affinity', 'root', NULL, NULL),
+        ('physical-fork', '${fork}', 1, 'alice-key', '${recent}', NULL, 'prefix_affinity', 'fork', NULL, NULL),
+        ('physical-fork', '${root}', 1, 'alice-key', '2027-01-01', now(), 'prefix_affinity', 'deleted', NULL, NULL),
+        ('physical-next', '${root}', 1, 'alice-next', '${recent}', NULL, 'prefix_affinity', 'root', 'current-agent', 'codex'),
+        ('other-source', '${root}', 2, 'bob-key', '${recent}', NULL, 'prefix_affinity', 'root', NULL, NULL),
+        ('physical-fork', 'sid:bob', 2, 'bob-key', '2027-01-01', NULL, 'session_id', NULL, NULL, NULL),
+        ('${root}', 'sid:spoof', 1, 'alice-key', '2027-01-01', NULL, 'session_id', NULL, NULL, NULL),
+        ('${root}', NULL, 1, 'alice-key', '2027-01-01', NULL, NULL, NULL, NULL, NULL),
+        ('old-client', NULL, 1, 'alice-key', '${recent}', NULL, NULL, NULL, NULL, NULL),
+        ('exact-source', 'old-client', 1, 'alice-key', '${epoch}', NULL, 'session_id', NULL, 'exact-agent', 'chat'),
+        ('old-client', 'sid:newer', 1, 'alice-key', '2027-01-01', NULL, 'session_id', NULL, NULL, NULL),
+        ('legacy-null', NULL, 1, 'alice-key', '${recent}', NULL, NULL, NULL, NULL, NULL),
+        ('physical-sid', 'sid:root', 1, 'alice-key', '${recent}', NULL, 'session_id', NULL, NULL, NULL),
+        ('replay-source', 'sid:replay-only', 1, 'alice-key', '${recent}', NULL, 'session_id', NULL, NULL, NULL);
 
-function statsRow(sessionId: string, ordinal: number): StatsRow {
-  return {
-    sessionId,
-    requestCount: ordinal,
-    totalCostUsd: `${ordinal}.000000000000`,
-    totalInputTokens: ordinal * 10,
-    totalOutputTokens: ordinal * 5,
-    totalCacheCreationTokens: ordinal * 3,
-    totalCacheReadTokens: ordinal * 7,
-    totalDurationMs: ordinal * 100,
-    firstRequestAt,
-    lastRequestAt,
-  };
-}
+      INSERT INTO usage_ledger (
+        session_id, session_identity, user_id, final_provider_id, cost_usd, input_tokens, output_tokens,
+        cache_creation_input_tokens, cache_read_input_tokens, duration_ms, model, cache_ttl_applied,
+        endpoint, is_replay, blocked_by, created_at
+      ) VALUES
+        ('retired-source', '${root}', 1, 3, 0.000000000000001, 12, 4, 2, 1, 200, 'alpha', '5m', NULL, false, NULL, '${epoch}'),
+        ('physical-fork', '${root}', 1, 3, 0.2, 8, 2, NULL, 3, 100, 'alpha', '5m', '/v1/messages', false, NULL, '2025-02-01'),
+        ('physical-merge', '${root}', 1, 4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '', '', false, NULL, '2025-03-01'),
+        ('physical-next', '${root}', 1, 9, 0.3, 10, 5, 6, 9, 300, 'omega', '1h', '/v1/responses', false, NULL, '${recent}'),
+        ('physical-fork', '${fork}', 1, 3, 0.1, 42, NULL, NULL, NULL, 50, '', '5m', '/v1/messages', false, NULL, '${recent}'),
+        ('unobserved-fork', '${fork}', 1, 3, NULL, 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, '${epoch}'),
+        ('physical-merge', '${root}', 1, 99, 99, 99, 99, 99, 99, 99, 'replay', 'wrong', NULL, true, NULL, '2027-01-01'),
+        ('physical-merge', '${root}', 1, 99, 99, 99, 99, 99, 99, 99, 'blocked', 'wrong', NULL, false, 'guard', '2027-01-01'),
+        ('physical-merge', '${root}', 1, 99, 99, 99, 99, 99, 99, 99, 'count', 'wrong', '/V1/MESSAGES/COUNT_TOKENS///', false, NULL, '2027-01-01'),
+        ('physical-merge', '${root}', 1, 99, 99, 99, 99, 99, 99, 99, 'compact', 'wrong', '/v1/responses/compact/', false, NULL, '2027-01-01'),
+        ('${root}', NULL, 1, 99, 99, 99, 99, 99, 99, 99, 'spoof', 'wrong', NULL, false, NULL, '2027-01-01'),
+        ('${root}', 'sid:spoof', 1, 99, 99, 99, 99, 99, 99, 99, 'other', 'wrong', NULL, false, NULL, '2027-01-01'),
+        ('other-source', '${root}', 2, 19, 99, 99, 99, 99, 99, 99, 'private', 'wrong', NULL, false, NULL, '${recent}'),
+        ('old-client', NULL, 1, 3, 0.1, 7, NULL, NULL, NULL, NULL, NULL, '', NULL, false, NULL, '${recent}'),
+        ('exact-source', 'old-client', 1, 3, 0.1, 8, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, '${epoch}'),
+        ('legacy-null', NULL, 1, 3, NULL, 5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, '${recent}'),
+        ('physical-sid', 'sid:root', 1, 3, 0.1, 2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, '${recent}'),
+        ('sid:root', NULL, 1, 99, 99, 99, 99, 99, 99, 99, 'spoof', 'wrong', NULL, false, NULL, '2027-01-01'),
+        ('replay-source', 'sid:replay-only', 1, 99, 0, 99, 99, 99, 99, 99, 'replay', 'wrong', NULL, true, NULL, '${recent}');
 
-describe("message repository aggregateMultipleSessionStats", () => {
+      INSERT INTO usage_ledger (session_id, user_id, final_provider_id, created_at)
+        SELECT 'unrelated-' || i, 1, 3, '${recent}' FROM generate_series(1, 8000) AS i;
+      ANALYZE usage_ledger;
+    `);
+    db = drizzle(client, {
+      logger: { logQuery: (query, params) => statements.push({ query, params }) },
+    });
+  });
+
   beforeEach(() => {
-    boundary.select.mockReset();
-    boundary.selectDistinct.mockReset();
-    boundary.execute.mockReset();
-    boundary.ledgerOnly.mockReset();
+    statements.length = 0;
+    execute.mockImplementation((query: SQL) => db.execute(query));
   });
 
-  test("returns an empty batch without querying the database", async () => {
-    const result = await aggregateMultipleSessionStats([]);
-
-    expect(result).toEqual([]);
-    expect(boundary.select).not.toHaveBeenCalled();
-    expect(boundary.selectDistinct).not.toHaveBeenCalled();
-    expect(boundary.execute).not.toHaveBeenCalled();
+  afterAll(async () => {
+    await client?.end();
   });
 
-  test("groups related rows and returns sessions in requested order", async () => {
-    const stats = createDrizzleQuery([
-      statsRow("session-a", 1),
-      statsRow("session-b", 2),
-      statsRow("session-without-owner", 3),
-    ]);
-    const providerList = createDrizzleQuery([
-      { sessionId: "session-b", providerId: 21, providerName: "Provider B1" },
-      { sessionId: "session-a", providerId: 11, providerName: null },
-      { sessionId: "session-b", providerId: 22, providerName: "Provider B2" },
-      { sessionId: null, providerId: 99, providerName: "Ignored" },
-    ]);
-    const modelList = createDrizzleQuery([
-      { sessionId: "session-a", model: "model-a" },
-      { sessionId: "session-b", model: "model-b1" },
-      { sessionId: "session-b", model: "model-b2" },
-    ]);
-    const cacheTtlList = createDrizzleQuery([
-      { sessionId: "session-b", cacheTtl: "5m" },
-      { sessionId: "session-b", cacheTtl: "1h" },
-      { sessionId: "session-a", cacheTtl: null },
-    ]);
+  test("keeps full merged and forked history while returning only requested identities", async () => {
+    const result = await aggregateMultipleSessionStats(
+      ["physical-fork", "missing", root, "physical-merge", "physical-merge"],
+      1
+    );
 
-    boundary.select.mockReturnValueOnce(stats);
-    boundary.selectDistinct
-      .mockReturnValueOnce(providerList)
-      .mockReturnValueOnce(modelList)
-      .mockReturnValueOnce(cacheTtlList);
-    boundary.execute.mockResolvedValueOnce([
-      {
-        requested_session_id: "session-a",
-        session_id: "session-a",
-        session_identity_kind: "session_id",
-        session_fingerprint: null,
-        user_name: "Alice",
-        user_id: 1,
-        key_name: "Key A",
-        key_id: 101,
-        user_agent: null,
-        api_type: "claude",
-      },
-      {
-        requested_session_id: "session-b",
-        session_id: "session-b",
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "fingerprint-b",
-        user_name: "Bob",
-        user_id: 2,
-        key_name: "Key B",
-        key_id: 202,
-        user_agent: "codex-cli/1.0",
-        api_type: "codex",
-      },
-    ]);
-
-    const result = await aggregateMultipleSessionStats([
-      "session-b",
-      "session-without-owner",
-      "session-a",
-    ]);
-
-    expect(result).toEqual([
-      {
-        sessionId: "session-b",
-        requestedSessionIds: ["session-b"],
-        sessionIdentityKind: "prefix_affinity",
-        sessionFingerprint: "fingerprint-b",
-        requestCount: 2,
-        totalCostUsd: "2.000000000000",
-        totalInputTokens: 20,
-        totalOutputTokens: 10,
-        totalCacheCreationTokens: 6,
-        totalCacheReadTokens: 14,
-        totalDurationMs: 200,
-        firstRequestAt,
-        lastRequestAt,
-        providers: [
-          { id: 21, name: "Provider B1" },
-          { id: 22, name: "Provider B2" },
-        ],
-        models: ["model-b1", "model-b2"],
-        userName: "Bob",
-        userId: 2,
-        keyName: "Key B",
-        keyId: 202,
-        userAgent: "codex-cli/1.0",
-        apiType: "codex",
-        cacheTtlApplied: "mixed",
-      },
-      {
-        sessionId: "session-a",
-        requestedSessionIds: ["session-a"],
-        sessionIdentityKind: "session_id",
-        sessionFingerprint: null,
-        requestCount: 1,
-        totalCostUsd: "1.000000000000",
-        totalInputTokens: 10,
-        totalOutputTokens: 5,
-        totalCacheCreationTokens: 3,
-        totalCacheReadTokens: 7,
-        totalDurationMs: 100,
-        firstRequestAt,
-        lastRequestAt,
-        providers: [{ id: 11, name: "Provider #11" }],
-        models: ["model-a"],
-        userName: "Alice",
-        userId: 1,
-        keyName: "Key A",
-        keyId: 101,
-        userAgent: null,
-        apiType: "claude",
-        cacheTtlApplied: null,
-      },
-    ]);
-    expect(stats.trace.from).toEqual([usageLedger]);
-    expect(sqlText(stats.trace.where)).not.toContain("session-without-owner");
-    expect(sqlText(stats.trace.groupBy)).toContain("session_id");
-    expect(providerList.trace.leftJoins.map(({ source }) => source)).toEqual([providers]);
-    expect(modelList.trace.from).toEqual([usageLedger]);
-    expect(cacheTtlList.trace.from).toEqual([usageLedger]);
-    const ownerQuery = sqlText(boundary.execute.mock.calls.at(0)?.at(0));
-    expect(ownerQuery).toContain("unnest");
-    expect(ownerQuery).toContain("session-without-owner");
-    expect(ownerQuery).toContain("union all");
-    expect(ownerQuery).toContain("coalesce(session_identity, session_id) = sid");
-    expect(ownerQuery).toContain("sid not like 'pfx:%'");
-    expect(ownerQuery).toContain("sid not like 'sid:%'");
-    expect(ownerQuery).toContain("created_at desc nulls last, id desc");
+    expect(result).toHaveLength(2);
+    expect(result[0]).toMatchObject({
+      sessionId: fork,
+      requestedSessionIds: ["physical-fork"],
+      sessionIdentityKind: "prefix_affinity",
+      sessionFingerprint: "fork",
+      requestCount: 2,
+      totalInputTokens: 43,
+      cacheTtlApplied: "5m",
+      models: [""],
+      firstRequestAt: new Date(epoch),
+    });
+    expect(result[1]).toEqual({
+      sessionId: root,
+      requestedSessionIds: [root, "physical-merge"],
+      sessionIdentityKind: "prefix_affinity",
+      sessionFingerprint: "root",
+      userName: "Alice",
+      userId: 1,
+      keyName: "Next key",
+      keyId: 12,
+      userAgent: "current-agent",
+      apiType: "codex",
+      requestCount: 4,
+      totalCostUsd: "0.500000000000001",
+      totalInputTokens: 30,
+      totalOutputTokens: 11,
+      totalCacheCreationTokens: 8,
+      totalCacheReadTokens: 13,
+      totalDurationMs: 600,
+      firstRequestAt: new Date(epoch),
+      lastRequestAt: new Date(recent),
+      providers: [
+        { id: 3, name: "Named provider" },
+        { id: 4, name: "Provider #4" },
+        { id: 9, name: "Provider #9" },
+      ],
+      models: ["alpha", "omega"],
+      cacheTtlApplied: "mixed",
+    });
   });
 
-  test("returns Replay-only owners with zero billing aggregates", async () => {
-    boundary.select.mockReturnValueOnce(createDrizzleQuery([]));
-    boundary.selectDistinct
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]));
-    boundary.execute.mockResolvedValueOnce([
-      {
-        requested_session_id: "pfx:scope:replay",
-        session_id: "pfx:scope:replay",
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "replay",
-        user_name: "Replay User",
-        user_id: 3,
-        key_name: "Replay Key",
-        key_id: 303,
-        user_agent: null,
-        api_type: "claude",
-      },
-    ]);
-
-    await expect(aggregateMultipleSessionStats(["pfx:scope:replay"])).resolves.toEqual([
+  test("preserves null legacy fallback, exact-identity precedence and nonbilling-only sessions", async () => {
+    expect(
+      await aggregateMultipleSessionStats(
+        ["old-client", "legacy-null", "sid:root", "sid:replay-only"],
+        1
+      )
+    ).toEqual([
       expect.objectContaining({
-        sessionId: "pfx:scope:replay",
-        requestedSessionIds: ["pfx:scope:replay"],
-        sessionIdentityKind: "prefix_affinity",
-        sessionFingerprint: "replay",
+        sessionId: "old-client",
+        userAgent: "exact-agent",
+        requestCount: 2,
+        totalInputTokens: 15,
+        cacheTtlApplied: null,
+      }),
+      expect.objectContaining({
+        sessionId: "legacy-null",
+        sessionIdentityKind: "session_id",
+        requestCount: 1,
+        totalInputTokens: 5,
+        totalCostUsd: "0",
+      }),
+      expect.objectContaining({ sessionId: "sid:root", requestCount: 1, totalInputTokens: 2 }),
+      expect.objectContaining({
+        sessionId: "sid:replay-only",
         requestCount: 0,
         totalCostUsd: "0",
         totalInputTokens: 0,
-        totalOutputTokens: 0,
+        firstRequestAt: null,
+        lastRequestAt: null,
+        providers: [],
+        models: [],
+        cacheTtlApplied: null,
       }),
     ]);
   });
 
-  test("canonicalizes a physical Session id to its prefix identity before batch aggregation", async () => {
-    const canonicalId = "pfx:scope:root";
-    boundary.select.mockReturnValueOnce(createDrizzleQuery([statsRow(canonicalId, 1)]));
-    boundary.selectDistinct
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]));
-    boundary.execute.mockResolvedValueOnce([
-      {
-        requested_session_id: "physical-a",
-        session_id: canonicalId,
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "root",
-        user_name: "Alice",
-        user_id: 1,
-        key_name: "Key A",
-        key_id: 101,
-        user_agent: null,
-        api_type: "claude",
-      },
-    ]);
-
-    await expect(aggregateMultipleSessionStats(["physical-a"])).resolves.toEqual([
+  test("selects and aggregates only the authorized owner when public or physical IDs collide", async () => {
+    expect(await aggregateMultipleSessionStats([root, "physical-fork"], 2)).toEqual([
+      expect.objectContaining({ sessionId: root, userId: 2, requestCount: 1, models: ["private"] }),
       expect.objectContaining({
-        sessionId: canonicalId,
-        requestedSessionIds: ["physical-a"],
-        sessionIdentityKind: "prefix_affinity",
-        requestCount: 1,
+        sessionId: "sid:bob",
+        requestedSessionIds: ["physical-fork"],
+        userId: 2,
       }),
     ]);
-    const ownerQuery = sqlText(boundary.execute.mock.calls.at(0)?.at(0)).toLowerCase();
-    expect(ownerQuery).toContain("session_id = sid");
-    expect(ownerQuery).toContain("requested_session_id");
-    expect(ownerQuery).toContain("union all");
-  });
-
-  test("resolves a physical Session id inside the authenticated owner scope", async () => {
-    const canonicalId = "pfx:scope:root";
-    const stats = createDrizzleQuery([statsRow(canonicalId, 1)]);
-    boundary.select.mockReturnValueOnce(stats);
-    boundary.selectDistinct
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]));
-    boundary.execute.mockResolvedValueOnce([
-      {
-        requested_session_id: "physical-a",
-        session_id: canonicalId,
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "root",
-        user_name: "Alice",
-        user_id: 7,
-        key_name: "Key A",
-        key_id: 101,
-        user_agent: null,
-        api_type: "claude",
-      },
-    ]);
-
-    await aggregateMultipleSessionStats(["physical-a"], 7);
-
-    const ownerQuery = sqlText(boundary.execute.mock.calls.at(0)?.at(0)).toLowerCase();
-    expect(ownerQuery).toContain("session_id = sid");
-    expect(ownerQuery).toContain("and user_id =");
-    expect(ownerQuery).toContain(" 7");
-    expect(sqlText(stats.trace.where)).toContain("coalesce");
-  });
-
-  test("deduplicates current public and physical aliases using the latest identity", async () => {
-    const canonicalId = "pfx:scope:new";
-    boundary.select.mockReturnValueOnce(createDrizzleQuery([statsRow(canonicalId, 1)]));
-    boundary.selectDistinct
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]));
-    boundary.execute.mockResolvedValueOnce([
-      {
-        requested_session_id: canonicalId,
-        session_id: canonicalId,
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "new",
-        user_name: "Alice",
-        user_id: 1,
-        key_name: "Key A",
-        key_id: 101,
-        user_agent: null,
-        api_type: "claude",
-      },
-      {
-        requested_session_id: "physical-a",
-        session_id: canonicalId,
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "new",
-        user_name: "Alice",
-        user_id: 1,
-        key_name: "Key A",
-        key_id: 101,
-        user_agent: null,
-        api_type: "claude",
-      },
-    ]);
-
-    await expect(aggregateMultipleSessionStats([canonicalId, "physical-a"])).resolves.toEqual([
+    expect(await aggregateMultipleSessionStats(["other-source", "sid:bob"], 1)).toEqual([]);
+    expect(await aggregateMultipleSessionStats(["physical-merge", root])).toEqual([
       expect.objectContaining({
-        sessionId: canonicalId,
-        requestedSessionIds: [canonicalId, "physical-a"],
+        sessionId: root,
+        userId: 1,
+        keyId: 11,
+        requestedSessionIds: ["physical-merge", root],
+        requestCount: 4,
       }),
     ]);
-    const ownerQuery = sqlText(boundary.execute.mock.calls.at(0)?.at(0)).toLowerCase();
-    expect(ownerQuery).toContain("union all");
-    expect(ownerQuery).toContain("created_at desc nulls last, id desc");
   });
 
-  test("prefers an exact public identity over a newer same-named physical Session", async () => {
-    const canonicalId = "pfx:scope:root";
-    boundary.select.mockReturnValueOnce(createDrizzleQuery([statsRow(canonicalId, 1)]));
-    boundary.selectDistinct
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]))
-      .mockReturnValueOnce(createDrizzleQuery([]));
-    boundary.execute.mockResolvedValueOnce([
-      {
-        requested_session_id: canonicalId,
-        session_id: canonicalId,
-        session_identity_kind: "prefix_affinity",
-        session_fingerprint: "root",
-        user_name: "Alice",
-        user_id: 1,
-        key_name: "Key A",
-        key_id: 101,
-        user_agent: null,
-        api_type: "claude",
-      },
+  test("reads the ledger once for duplicate aliases and never for metadata-only authorization", async () => {
+    await aggregateMultipleSessionStats([root, "physical-merge", root], 1);
+    expect(statements).toHaveLength(1);
+    const [{ query, params }] = statements;
+    const [explain] = await client.unsafe(
+      `EXPLAIN (ANALYZE, FORMAT JSON) ${query}`,
+      params as Parameters<typeof client.unsafe>[1]
+    );
+
+    type Plan = {
+      "Node Type": string;
+      "Relation Name"?: string;
+      "Actual Loops": number;
+      Plans?: Plan[];
+    };
+    const ledgerNodes: Plan[] = [];
+    const visit = (node: Plan) => {
+      if (node["Relation Name"] === "usage_ledger") ledgerNodes.push(node);
+      node.Plans?.forEach(visit);
+    };
+    visit(explain["QUERY PLAN"][0].Plan);
+    expect(ledgerNodes).toEqual([
+      expect.objectContaining({
+        "Node Type": expect.stringMatching(/^(Index|Bitmap Heap) Scan$/),
+        "Actual Loops": 1,
+      }),
     ]);
 
-    await aggregateMultipleSessionStats([canonicalId]);
-
-    const ownerQuery = sqlText(boundary.execute.mock.calls.at(0)?.at(0)).toLowerCase();
-    expect(ownerQuery).toContain("union all");
-    expect(ownerQuery).toContain("coalesce(session_identity, session_id) = sid");
-    expect(ownerQuery).toContain("sid not like 'pfx:%'");
-    expect(ownerQuery).not.toContain("session_identity = sid or session_id = sid");
-    expect(ownerQuery).toContain("created_at desc nulls last, id desc");
-  });
-
-  test.each(["pfx:scope:root", "sid:owner-root"])(
-    "aggregates reserved canonical identity from explicit ledger identity only: %s",
-    async (canonicalId) => {
-      const stats = createDrizzleQuery([statsRow(canonicalId, 1)]);
-      const providerList = createDrizzleQuery([]);
-      const modelList = createDrizzleQuery([]);
-      const cacheTtlList = createDrizzleQuery([]);
-      boundary.select.mockReturnValueOnce(stats);
-      boundary.selectDistinct
-        .mockReturnValueOnce(providerList)
-        .mockReturnValueOnce(modelList)
-        .mockReturnValueOnce(cacheTtlList);
-      boundary.execute.mockResolvedValueOnce([
-        {
-          requested_session_id: canonicalId,
-          session_id: canonicalId,
-          session_identity_kind: "prefix_affinity",
-          session_fingerprint: "root",
-          user_name: "Alice",
-          user_id: 1,
-          key_name: "Key A",
-          key_id: 101,
-          user_agent: null,
-          api_type: "claude",
-        },
+    statements.length = 0;
+    // Prove the ownership path doesn't need the ledger, even when it cannot read the relation.
+    await client`ALTER TABLE usage_ledger RENAME TO inaccessible_session_ledger`;
+    try {
+      expect(
+        await resolveMultipleSessionMetadata([root, "physical-merge", "other-source"], 1)
+      ).toEqual([
+        expect.objectContaining({
+          sessionId: root,
+          userId: 1,
+          requestedSessionIds: [root, "physical-merge"],
+        }),
       ]);
-
-      await aggregateMultipleSessionStats([canonicalId]);
-
-      for (const query of [stats, providerList, modelList, cacheTtlList]) {
-        const whereSql = sqlText(query.trace.where).toLowerCase();
-        expect(whereSql).toContain("coalesce");
-        expect(whereSql).toContain("session_identity");
-        expect(whereSql.match(new RegExp(canonicalId, "g"))).toHaveLength(2);
-        expect(whereSql).not.toContain(`session_id = ${canonicalId}`);
-        expect(whereSql).toContain("user_id");
-      }
+      expect(statements).toHaveLength(1);
+    } finally {
+      await client`ALTER TABLE inaccessible_session_ledger RENAME TO usage_ledger`;
     }
-  );
+  });
+
+  test("sees both late historical corrections and newly committed requests on the next read", async () => {
+    const [before] = await aggregateMultipleSessionStats(["legacy-null"], 1);
+    expect(before).toMatchObject({ requestCount: 1, totalInputTokens: 5, totalCostUsd: "0" });
+    await client.begin(async (tx) => {
+      await tx`UPDATE usage_ledger SET input_tokens = 20 WHERE session_id = 'legacy-null'`;
+      await tx`INSERT INTO usage_ledger (session_id, user_id, final_provider_id, input_tokens, cost_usd, created_at)
+        VALUES ('legacy-null', 1, 3, 12, 0.15, '2026-12-31T00:00:00Z')`;
+    });
+    const [after] = await aggregateMultipleSessionStats(["legacy-null"], 1);
+    expect(after).toMatchObject({
+      requestCount: 2,
+      totalInputTokens: 32,
+      totalCostUsd: "0.150000000000000",
+      lastRequestAt: new Date("2026-12-31T00:00:00Z"),
+    });
+  });
 });

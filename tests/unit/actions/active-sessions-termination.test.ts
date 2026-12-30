@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 const getSessionMock = vi.fn();
-const aggregateSessionStatsMock = vi.fn();
-const aggregateMultipleSessionStatsMock = vi.fn();
+const resolveMultipleSessionMetadataMock = vi.fn();
 const resolveSessionIdentityMock = vi.fn();
 const listPhysicalSessionSourcesForIdentityMock = vi.fn();
 const terminateSessionMock = vi.fn();
@@ -15,8 +14,7 @@ const clearAllSessionsQueryCacheMock = vi.fn();
 
 vi.mock("@/lib/auth", () => ({ getSession: getSessionMock }));
 vi.mock("@/repository/message", () => ({
-  aggregateSessionStats: aggregateSessionStatsMock,
-  aggregateMultipleSessionStats: aggregateMultipleSessionStatsMock,
+  resolveMultipleSessionMetadata: resolveMultipleSessionMetadataMock,
   resolveSessionIdentity: resolveSessionIdentityMock,
   listPhysicalSessionSourcesForIdentity: listPhysicalSessionSourcesForIdentityMock,
 }));
@@ -57,11 +55,7 @@ describe("active Session termination identity contract", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
-    aggregateSessionStatsMock.mockResolvedValue({
-      sessionId: "pfx:scope:tip",
-      userId: 1,
-    });
-    aggregateMultipleSessionStatsMock.mockImplementation(async (sessionIds: string[]) =>
+    resolveMultipleSessionMetadataMock.mockImplementation(async (sessionIds: string[]) =>
       sessionIds.map((sessionId) => ({ sessionId, requestedSessionIds: [sessionId], userId: 1 }))
     );
     resolveSessionIdentityMock.mockResolvedValue({
@@ -101,7 +95,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("single termination canonicalizes a physical alias before invalidating prefix affinity", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValueOnce([
+    resolveMultipleSessionMetadataMock.mockResolvedValueOnce([
       {
         sessionId: "pfx:scope:tip",
         requestedSessionIds: ["physical-session"],
@@ -123,7 +117,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("ordinary identity termination clears observed state after physical cleanup", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValueOnce([
+    resolveMultipleSessionMetadataMock.mockResolvedValueOnce([
       {
         sessionId: "ordinary-client-session",
         requestedSessionIds: ["ordinary-client-session"],
@@ -204,7 +198,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("treats a client-controlled pfx-prefixed physical Session as a physical Session", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValueOnce([
+    resolveMultipleSessionMetadataMock.mockResolvedValueOnce([
       {
         sessionId: "sid:key-bound-client-session",
         requestedSessionIds: ["pfx:foreign-scope:foreign-fingerprint"],
@@ -246,7 +240,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("batch termination applies prefix and physical Session semantics independently", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "pfx:scope:tip", userId: 1 },
       { sessionId: "physical-session", userId: 1 },
     ]);
@@ -295,7 +289,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("batch termination clears physical aliases and canonical detail caches", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       {
         sessionId: "pfx:scope:tip",
         requestedSessionIds: ["physical-session"],
@@ -315,7 +309,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("batch counts affinity invalidation failures instead of observed cleanup results", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "pfx:scope:tip", userId: 1 },
       { sessionId: "pfx:scope:parent", userId: 1 },
     ]);
@@ -350,7 +344,7 @@ describe("active Session termination identity contract", () => {
 
   test("batch termination processes identities in chunks of 20", async () => {
     const identities = Array.from({ length: 21 }, (_, index) => `physical-${index + 1}`);
-    aggregateMultipleSessionStatsMock.mockResolvedValue(
+    resolveMultipleSessionMetadataMock.mockResolvedValue(
       identities.map((sessionId) => ({ sessionId, userId: 1 }))
     );
     let activeResolutions = 0;
@@ -386,7 +380,7 @@ describe("active Session termination identity contract", () => {
   });
 
   test("batch termination isolates a rejected identity and still clears caches", async () => {
-    aggregateMultipleSessionStatsMock.mockResolvedValue([
+    resolveMultipleSessionMetadataMock.mockResolvedValue([
       { sessionId: "physical-failed", requestedSessionIds: ["physical-failed"], userId: 1 },
       { sessionId: "physical-success", requestedSessionIds: ["physical-success"], userId: 1 },
     ]);

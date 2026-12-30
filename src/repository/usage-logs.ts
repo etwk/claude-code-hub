@@ -1235,11 +1235,7 @@ export async function findUsageLogsForKeyBatch(
   };
 }
 
-const distinctModelsByKeyCache = new TTLMap<string, string[]>({
-  ttlMs: 5 * 60 * 1000,
-  maxSize: 200,
-});
-const distinctEndpointsByKeyCache = new TTLMap<string, string[]>({
+const optionsByKey = new TTLMap<string, ReturnType<typeof loadKeyOptions>>({
   ttlMs: 5 * 60 * 1000,
   maxSize: 200,
 });
@@ -1609,74 +1605,52 @@ export async function findReadonlyUsageLogsBatchForKey(
   };
 }
 
-export async function getDistinctModelsForKey(keyString: string): Promise<string[]> {
-  const cached = distinctModelsByKeyCache.get(keyString);
-  if (cached !== undefined) return cached;
-
+async function loadKeyOptions(keyString: string) {
   const ledgerConditions = buildKeyLedgerConditions(keyString, { keyString });
+  // Probe the two partial (key, value) indexes. For imports, skip any pair
+  // already covered by active messages before doing the per-request anti-join.
+  const rows = await db.execute<{ model: string | null; endpoint: string | null }>(sql`
+    WITH models AS (${messageOptionsQuery("model", keyString)}),
+         endpoints AS (${messageOptionsQuery("endpoint", keyString)})
+    SELECT value AS model, NULL AS endpoint FROM models
+    UNION ALL SELECT NULL, value FROM endpoints
+    UNION ALL
+    SELECT ${usageLedger.model}, ${usageLedger.endpoint}
+    FROM ${usageLedger}
+    WHERE (${ledgerConditions ? and(...ledgerConditions) : sql`false`})
+      AND ((${usageLedger.model} IS NOT NULL AND ${usageLedger.model} NOT IN (SELECT value FROM models))
+        OR (${usageLedger.endpoint} IS NOT NULL AND ${usageLedger.endpoint} NOT IN (SELECT value FROM endpoints)))
+    GROUP BY GROUPING SETS ((${usageLedger.model}), (${usageLedger.endpoint}))
+  `);
+  const models = new Set<string>();
+  const endpoints = new Set<string>();
+  for (const { model, endpoint } of rows) {
+    if (isNonBlankString(model)) models.add(model);
+    if (isNonBlankString(endpoint)) endpoints.add(endpoint);
+  }
+  return {
+    models: Array.from(models).sort((a, b) => a.localeCompare(b)),
+    endpoints: Array.from(endpoints).sort((a, b) => a.localeCompare(b)),
+  };
+}
 
-  const [messageModels, ledgerModels] = await Promise.all([
-    db.execute(
-      sql`select distinct ${messageRequest.model} as model
-          from ${messageRequest}
-          where ${messageRequest.key} = ${keyString}
-            and ${messageRequest.deletedAt} is null
-            and (${EXCLUDE_WARMUP_CONDITION})
-            and ${messageRequest.model} is not null`
-    ),
-    ledgerConditions
-      ? db
-          .selectDistinct({ model: usageLedger.model })
-          .from(usageLedger)
-          .where(and(...ledgerConditions, sql`${usageLedger.model} is not null`))
-      : Promise.resolve([]),
-  ]);
+function keyOptions(keyString: string) {
+  const cached = optionsByKey.get(keyString);
+  if (cached) return cached;
+  const pending = loadKeyOptions(keyString).catch((error) => {
+    if (optionsByKey.get(keyString) === pending) optionsByKey.delete(keyString);
+    throw error;
+  });
+  optionsByKey.set(keyString, pending);
+  return pending;
+}
 
-  const models = Array.from(
-    new Set(
-      [...Array.from(messageModels), ...Array.from(ledgerModels)]
-        .map((row) => (row as { model?: string }).model)
-        .filter((model): model is string => !!model && model.trim().length > 0)
-    )
-  ).sort((a, b) => a.localeCompare(b));
-
-  distinctModelsByKeyCache.set(keyString, models);
-  return models;
+export async function getDistinctModelsForKey(keyString: string): Promise<string[]> {
+  return (await keyOptions(keyString)).models;
 }
 
 export async function getDistinctEndpointsForKey(keyString: string): Promise<string[]> {
-  const cached = distinctEndpointsByKeyCache.get(keyString);
-  if (cached !== undefined) return cached;
-
-  const ledgerConditions = buildKeyLedgerConditions(keyString, { keyString });
-
-  const [messageEndpoints, ledgerEndpoints] = await Promise.all([
-    db.execute(
-      sql`select distinct ${messageRequest.endpoint} as endpoint
-          from ${messageRequest}
-          where ${messageRequest.key} = ${keyString}
-            and ${messageRequest.deletedAt} is null
-            and (${EXCLUDE_WARMUP_CONDITION})
-            and ${messageRequest.endpoint} is not null`
-    ),
-    ledgerConditions
-      ? db
-          .selectDistinct({ endpoint: usageLedger.endpoint })
-          .from(usageLedger)
-          .where(and(...ledgerConditions, sql`${usageLedger.endpoint} is not null`))
-      : Promise.resolve([]),
-  ]);
-
-  const endpoints = Array.from(
-    new Set(
-      [...Array.from(messageEndpoints), ...Array.from(ledgerEndpoints)]
-        .map((row) => (row as { endpoint?: string }).endpoint)
-        .filter((endpoint): endpoint is string => !!endpoint && endpoint.trim().length > 0)
-    )
-  ).sort((a, b) => a.localeCompare(b));
-
-  distinctEndpointsByKeyCache.set(keyString, endpoints);
-  return endpoints;
+  return (await keyOptions(keyString)).endpoints;
 }
 
 function buildMessageUsageLogConditions(filters: UsageLogFilters): SQL[] {
@@ -1884,11 +1858,17 @@ export async function findUsageLogsWithDetails(filters: UsageLogFilters): Promis
 
 // Walk the existing active indexes one distinct value at a time. A plain
 // DISTINCT reads millions of duplicate entries to populate these small menus.
-async function usedOptions<C extends "model" | "statusCode" | "endpoint">(field: C) {
+type OptionField = "model" | "statusCode" | "endpoint";
+
+function messageOptionsQuery(field: OptionField, keyString?: string) {
   const column = messageRequest[field];
-  const active = and(isNull(messageRequest.deletedAt), sql`${column} IS NOT NULL`);
-  type Value = NonNullable<(typeof messageRequest.$inferSelect)[C]>;
-  const rows = await db.execute<{ value: Value }>(sql`
+  const active = and(
+    isNull(messageRequest.deletedAt),
+    sql`${column} IS NOT NULL`,
+    keyString === undefined ? undefined : eq(messageRequest.key, keyString),
+    keyString === undefined ? undefined : EXCLUDE_WARMUP_CONDITION
+  );
+  return sql`
     WITH RECURSIVE options(value) AS (
       (SELECT ${column} FROM ${messageRequest} WHERE ${active} ORDER BY ${column} LIMIT 1)
       UNION ALL
@@ -1896,8 +1876,15 @@ async function usedOptions<C extends "model" | "statusCode" | "endpoint">(field:
               WHERE ${active} AND ${column} > options.value ORDER BY ${column} LIMIT 1)
       FROM options WHERE options.value IS NOT NULL
     )
-    SELECT value FROM options WHERE value IS NOT NULL ORDER BY value
-  `);
+    SELECT value FROM options WHERE value IS NOT NULL
+  `;
+}
+
+async function usedOptions<C extends OptionField>(field: C) {
+  type Value = NonNullable<(typeof messageRequest.$inferSelect)[C]>;
+  const rows = await db.execute<{ value: Value }>(
+    sql`${messageOptionsQuery(field)} ORDER BY value`
+  );
   return rows.map(({ value }) => value);
 }
 
