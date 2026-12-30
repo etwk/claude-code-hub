@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import type Redis from "ioredis";
 import { logger } from "@/lib/logger";
 import {
   getGlobalActiveSessionsKey,
@@ -12,6 +14,72 @@ import {
 } from "./redis/session-binding";
 
 const PROVIDER_ACTIVE_SESSIONS_PATTERN = /^provider:(\d+):active_sessions$/;
+
+const CONCURRENT_COUNT_TTL_SECONDS = 600;
+
+// Keep the existing integer key readable as-is. The auxiliary generation expires
+// with it and prevents a late release from touching a new counter under that key.
+const ACQUIRE_CONCURRENT_COUNT = `
+if redis.call('SET', KEYS[1], '1', 'EX', ARGV[1], 'NX') then
+  redis.call('SETEX', KEYS[2], ARGV[1], ARGV[2])
+  return ARGV[2]
+end
+local generation = redis.call('GET', KEYS[2]) or ARGV[2]
+redis.call('INCR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+redis.call('SETEX', KEYS[2], ARGV[1], generation)
+return generation
+`;
+
+const RELEASE_CONCURRENT_COUNT = `
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then
+  return
+end
+local count = redis.call('GET', KEYS[1])
+if count then
+  if tonumber(count) <= 1 then
+    redis.call('DEL', KEYS[1], KEYS[2])
+  else
+    redis.call('DECR', KEYS[1])
+  end
+end
+`;
+
+export type ReleaseConcurrentCount = () => Promise<void>;
+
+async function acquireConcurrentCount(
+  redis: Redis,
+  key: string,
+  nextGeneration: string
+): Promise<ReleaseConcurrentCount | undefined> {
+  const generationKey = `${key}:generation`;
+  try {
+    const generation = (await redis.eval(
+      ACQUIRE_CONCURRENT_COUNT,
+      2,
+      key,
+      generationKey,
+      CONCURRENT_COUNT_TTL_SECONDS,
+      nextGeneration
+    )) as string;
+    let released = false;
+    return async () => {
+      if (released) return;
+      // Set before the network call: never repeat a release on an ambiguous timeout.
+      released = true;
+      if (redis.status !== "ready") return;
+      try {
+        await redis.eval(RELEASE_CONCURRENT_COUNT, 2, key, generationKey, generation);
+      } catch (error) {
+        logger.error("SessionTracker: Failed to release concurrent count", { error, key });
+      }
+    };
+  } catch (error) {
+    // No acknowledgement means no ownership to release. If Redis applied the
+    // write, rely on the existing idle TTL rather than risking a false decrement.
+    logger.error("SessionTracker: Failed to acquire concurrent count", { error, key });
+  }
+}
 
 function getProviderActiveSessionRefsKey(activeSessionsKey: string): string | null {
   const match = PROVIDER_ACTIVE_SESSIONS_PATTERN.exec(activeSessionsKey);
@@ -770,84 +838,36 @@ export class SessionTracker {
     }
   }
 
-  /**
-   * 增加 session 并发计数
-   *
-   * 调用时机：请求开始时（在 proxy-handler.ts 中）
-   *
-   * @param sessionId - Session ID
-   */
-  static async incrementConcurrentCount(sessionId: string): Promise<void> {
+  static async acquireConcurrentCounts(
+    sessionId: string | null,
+    observedIdentity: string | null
+  ): Promise<ReleaseConcurrentCount | undefined> {
+    if (!sessionId && !observedIdentity) return;
     const redis = getRedisClient();
     if (redis?.status !== "ready") return;
 
-    try {
-      const key = `session:${sessionId}:concurrent_count`;
-      await redis.incr(key);
-      await redis.expire(key, 600); // 10 分钟 TTL（比 session TTL 长一倍，防止计数泄漏）
+    const nextGeneration = randomUUID();
+    const legacy = sessionId
+      ? acquireConcurrentCount(redis, `session:${sessionId}:concurrent_count`, nextGeneration)
+      : undefined;
+    const observed = observedIdentity
+      ? acquireConcurrentCount(
+          redis,
+          `observed_session:${observedIdentity}:concurrent_count`,
+          nextGeneration
+        )
+      : undefined;
+    if (!legacy) return observed;
+    if (!observed) return legacy;
 
-      logger.trace("SessionTracker: Incremented concurrent count", { sessionId });
-    } catch (error) {
-      logger.error("SessionTracker: Failed to increment concurrent count", { error, sessionId });
-    }
-  }
-
-  static async incrementObservedConcurrentCount(sessionIdentity: string): Promise<void> {
-    const redis = getRedisClient();
-    if (redis?.status !== "ready" || !sessionIdentity) return;
-
-    try {
-      const key = `observed_session:${sessionIdentity}:concurrent_count`;
-      await redis.incr(key);
-      await redis.expire(key, 600);
-    } catch (error) {
-      logger.error("SessionTracker: Failed to increment observed concurrent count", {
-        error,
-        sessionIdentity,
-      });
-    }
-  }
-
-  /**
-   * 减少 session 并发计数
-   *
-   * 调用时机：请求结束时（在 proxy-handler.ts 的 finally 块中）
-   *
-   * @param sessionId - Session ID
-   */
-  static async decrementConcurrentCount(sessionId: string): Promise<void> {
-    const redis = getRedisClient();
-    if (redis?.status !== "ready") return;
-
-    try {
-      const key = `session:${sessionId}:concurrent_count`;
-      const newCount = await redis.decr(key);
-
-      // 如果计数降到 0 或负数，删除 key（避免无用 key 堆积）
-      if (newCount <= 0) {
-        await redis.del(key);
-      }
-
-      logger.trace("SessionTracker: Decremented concurrent count", { sessionId, newCount });
-    } catch (error) {
-      logger.error("SessionTracker: Failed to decrement concurrent count", { error, sessionId });
-    }
-  }
-
-  static async decrementObservedConcurrentCount(sessionIdentity: string): Promise<void> {
-    const redis = getRedisClient();
-    if (redis?.status !== "ready" || !sessionIdentity) return;
-
-    try {
-      const key = `observed_session:${sessionIdentity}:concurrent_count`;
-      const newCount = await redis.decr(key);
-      if (newCount <= 0) await redis.del(key);
-    } catch (error) {
-      logger.error("SessionTracker: Failed to decrement observed concurrent count", {
-        error,
-        sessionIdentity,
-      });
-    }
+    // Independent keys: launch both commands before waiting, preserving the
+    // shared client's command timeout for each and keeping partial successes.
+    const [releaseLegacy, releaseObserved] = await Promise.all([legacy, observed]);
+    if (!releaseLegacy) return releaseObserved;
+    if (!releaseObserved) return releaseLegacy;
+    return async () => {
+      await Promise.all([releaseLegacy(), releaseObserved()]);
+    };
   }
 
   /**

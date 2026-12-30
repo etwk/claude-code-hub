@@ -12,8 +12,7 @@ type ProxySettingsFixture = {
 };
 
 const boundary = vi.hoisted(() => ({
-  decrementConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
-  incrementConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
+  acquireConcurrentCounts: vi.fn(),
   loadSettings: vi.fn<() => Promise<ProxySettingsFixture>>(),
   runGuards: vi.fn<(session: ProxySession) => Promise<Response | null>>(),
   send: vi.fn<(session: ProxySession) => Promise<Response>>(),
@@ -59,8 +58,7 @@ vi.mock("@/app/v1/_lib/proxy/fake-streaming/proxy-integration", async (importOri
 
 vi.mock("@/lib/session-tracker", () => ({
   SessionTracker: {
-    decrementConcurrentCount: boundary.decrementConcurrentCount,
-    incrementConcurrentCount: boundary.incrementConcurrentCount,
+    acquireConcurrentCounts: boundary.acquireConcurrentCounts,
     refreshSession: vi.fn(),
   },
 }));
@@ -106,16 +104,14 @@ describe("handleProxyRequest public success behavior", () => {
     boundary.fakeStreamingCalls = 0;
     boundary.runGuards.mockReset();
     boundary.send.mockReset();
-    boundary.incrementConcurrentCount.mockReset();
-    boundary.decrementConcurrentCount.mockReset();
+    boundary.acquireConcurrentCounts.mockReset();
     boundary.loadSettings.mockReset();
     boundary.loadSettings.mockResolvedValue(defaultSettings);
     boundary.runGuards.mockImplementation(async (session) => {
       observedSession = session;
       return null;
     });
-    boundary.incrementConcurrentCount.mockResolvedValue(undefined);
-    boundary.decrementConcurrentCount.mockResolvedValue(undefined);
+    boundary.acquireConcurrentCounts.mockResolvedValue(undefined);
   });
 
   it("returns a successful upstream response through the real dispatcher", async () => {
