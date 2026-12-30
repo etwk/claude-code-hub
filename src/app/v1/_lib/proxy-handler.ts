@@ -8,7 +8,7 @@ import { buildLocalCapacityResponse } from "@/lib/memory/http";
 import { withRequestMemoryLifetime } from "@/lib/memory/request-lifetime";
 import { ProxyStatusTracker } from "@/lib/proxy-status-tracker";
 import { SessionManager } from "@/lib/session-manager";
-import { SessionTracker } from "@/lib/session-tracker";
+import { type ReleaseConcurrentCount, SessionTracker } from "@/lib/session-tracker";
 import { ProxyErrorHandler } from "./proxy/error-handler";
 import { attachSessionIdToErrorResponse } from "./proxy/error-session-id";
 import { ProxyError, UNKNOWN_PROXY_ERROR_MESSAGE } from "./proxy/errors";
@@ -30,8 +30,7 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
   const handlerStartedAt = Date.now();
   let session: ProxySession | null = null;
   let cachedSystemSettings: Awaited<ReturnType<typeof getCachedSystemSettings>> | null = null;
-  let acquiredConcurrencySessionId: string | null = null;
-  let acquiredObservedSessionIdentity: string | null = null;
+  let releaseConcurrentCounts: ReleaseConcurrentCount | undefined;
 
   const trackObservedSession = async (resolvedSession: ProxySession): Promise<string | null> => {
     if (!resolvedSession.shouldTrackSessionObservability()) return null;
@@ -142,13 +141,14 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
     const observedSessionIdentity = await trackObservedSession(session);
 
     // 9. 增加并发计数（在所有检查通过后，请求开始前）- 跳过 count_tokens
-    if (session.sessionId && session.getEndpointPolicy().trackConcurrentRequests) {
-      await SessionTracker.incrementConcurrentCount(session.sessionId);
-      acquiredConcurrencySessionId = session.sessionId;
-    }
-    if (observedSessionIdentity && session.getEndpointPolicy().trackConcurrentRequests) {
-      await SessionTracker.incrementObservedConcurrentCount(observedSessionIdentity);
-      acquiredObservedSessionIdentity = observedSessionIdentity;
+    if (
+      session.getEndpointPolicy().trackConcurrentRequests &&
+      (session.sessionId || observedSessionIdentity)
+    ) {
+      releaseConcurrentCounts = await SessionTracker.acquireConcurrentCounts(
+        session.sessionId,
+        observedSessionIdentity
+      );
     }
 
     // 10. 记录请求开始
@@ -216,12 +216,7 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
 
     return ProxyResponses.buildError(500, UNKNOWN_PROXY_ERROR_MESSAGE);
   } finally {
-    // 11. 减少并发计数（确保无论成功失败都执行）- 跳过 count_tokens
-    if (acquiredConcurrencySessionId) {
-      await SessionTracker.decrementConcurrentCount(acquiredConcurrencySessionId);
-    }
-    if (acquiredObservedSessionIdentity) {
-      await SessionTracker.decrementObservedConcurrentCount(acquiredObservedSessionIdentity);
-    }
+    // 11. 只释放本次请求实际获得的计数，无论成功失败都执行。
+    await releaseConcurrentCounts?.();
   }
 }

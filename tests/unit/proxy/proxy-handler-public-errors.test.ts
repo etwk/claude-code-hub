@@ -14,13 +14,11 @@ type ProxySettingsFixture = {
 };
 
 const boundary = vi.hoisted(() => ({
-  decrementConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
-  decrementObservedConcurrentCount: vi.fn<(identity: string) => Promise<void>>(),
+  acquireConcurrentCounts: vi.fn(),
+  releaseConcurrentCounts: vi.fn<() => Promise<void>>(),
   emitProxyLangfuseTrace: vi.fn(),
   endRequest: vi.fn(),
   getErrorOverride: vi.fn<(error: Error) => Promise<null>>(),
-  incrementConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
-  incrementObservedConcurrentCount: vi.fn<(identity: string) => Promise<void>>(),
   loadSettings: vi.fn<() => Promise<ProxySettingsFixture>>(),
   // 进程缓存中的当前设置对象；只有与之相同的读取结果才会同步到内存准入开关。
   processCache: { current: null as ProxySettingsFixture | null },
@@ -79,10 +77,7 @@ vi.mock("@/repository/message", () => ({
 
 vi.mock("@/lib/session-tracker", () => ({
   SessionTracker: {
-    decrementConcurrentCount: boundary.decrementConcurrentCount,
-    decrementObservedConcurrentCount: boundary.decrementObservedConcurrentCount,
-    incrementConcurrentCount: boundary.incrementConcurrentCount,
-    incrementObservedConcurrentCount: boundary.incrementObservedConcurrentCount,
+    acquireConcurrentCounts: boundary.acquireConcurrentCounts,
     refreshSession: vi.fn(),
     trackObservedSession: boundary.trackObservedSession,
   },
@@ -121,10 +116,8 @@ describe("handleProxyRequest public error behavior", () => {
   beforeEach(() => {
     boundary.runGuards.mockReset();
     boundary.send.mockReset();
-    boundary.incrementConcurrentCount.mockReset();
-    boundary.decrementConcurrentCount.mockReset();
-    boundary.incrementObservedConcurrentCount.mockReset();
-    boundary.decrementObservedConcurrentCount.mockReset();
+    boundary.acquireConcurrentCounts.mockReset();
+    boundary.releaseConcurrentCounts.mockReset();
     boundary.trackObservedSession.mockReset();
     boundary.loadSettings.mockReset();
     boundary.getErrorOverride.mockReset();
@@ -136,10 +129,8 @@ describe("handleProxyRequest public error behavior", () => {
     boundary.recordPreAuthLocalCapacityRejection.mockResolvedValue(true);
     cacheSettings(settings);
     boundary.getErrorOverride.mockResolvedValue(null);
-    boundary.incrementConcurrentCount.mockResolvedValue(undefined);
-    boundary.decrementConcurrentCount.mockResolvedValue(undefined);
-    boundary.incrementObservedConcurrentCount.mockResolvedValue(undefined);
-    boundary.decrementObservedConcurrentCount.mockResolvedValue(undefined);
+    boundary.acquireConcurrentCounts.mockResolvedValue(boundary.releaseConcurrentCounts);
+    boundary.releaseConcurrentCounts.mockResolvedValue(undefined);
     boundary.trackObservedSession.mockResolvedValue(undefined);
   });
 
@@ -208,8 +199,11 @@ describe("handleProxyRequest public error behavior", () => {
         code: "service_unavailable_error",
       },
     });
-    expect(boundary.incrementConcurrentCount).toHaveBeenCalledWith("session-forward-error");
-    expect(boundary.decrementConcurrentCount).toHaveBeenCalledWith("session-forward-error");
+    expect(boundary.acquireConcurrentCounts).toHaveBeenCalledWith(
+      "session-forward-error",
+      "session-forward-error"
+    );
+    expect(boundary.releaseConcurrentCounts).toHaveBeenCalledOnce();
   });
 
   it("returns a public ProxyError response when request decoding fails before session creation", async () => {
@@ -229,7 +223,7 @@ describe("handleProxyRequest public error behavior", () => {
     expect(body.error.type).toBe("invalid_request_error");
     expect(body.error.message).toContain("Failed to decode 'gzip' request body");
     expect(boundary.runGuards).not.toHaveBeenCalled();
-    expect(boundary.decrementConcurrentCount).not.toHaveBeenCalled();
+    expect(boundary.releaseConcurrentCounts).not.toHaveBeenCalled();
   });
 
   it("hides an unknown failure that occurs before session creation", async () => {
@@ -255,7 +249,7 @@ describe("handleProxyRequest public error behavior", () => {
       },
     });
     expect(boundary.runGuards).not.toHaveBeenCalled();
-    expect(boundary.decrementConcurrentCount).not.toHaveBeenCalled();
+    expect(boundary.releaseConcurrentCounts).not.toHaveBeenCalled();
   });
 
   it("本地过载保留 429 与 Retry-After，不能变成供应商错误", async () => {

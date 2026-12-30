@@ -12,6 +12,7 @@ export default createTestRunnerConfig({
     "tests/integration/rolling-cost-redis.test.ts",
     "tests/integration/lease-settlement-redis.test.ts",
     "tests/integration/session-binding-versioning-redis.test.ts",
+    "tests/integration/session-concurrency-redis.test.ts",
     "tests/integration/session-response-body-dedup-redis.test.ts",
     "tests/integration/db-pool-isolation-postgres.test.ts",
     "tests/integration/db-pool-slow-close-postgres.test.ts",

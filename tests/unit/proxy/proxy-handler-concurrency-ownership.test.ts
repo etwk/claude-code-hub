@@ -1,6 +1,7 @@
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
+import type { ReleaseConcurrentCount } from "@/lib/session-tracker";
 
 type ProxySettingsFixture = {
   readonly enableHighConcurrencyMode: boolean;
@@ -8,10 +9,14 @@ type ProxySettingsFixture = {
 };
 
 const boundary = vi.hoisted(() => ({
-  decrementConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
-  decrementObservedConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
-  incrementConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
-  incrementObservedConcurrentCount: vi.fn<(sessionId: string) => Promise<void>>(),
+  acquireConcurrentCounts:
+    vi.fn<
+      (
+        legacy: string | null,
+        observed: string | null
+      ) => Promise<ReleaseConcurrentCount | undefined>
+    >(),
+  releaseConcurrentCounts: vi.fn<ReleaseConcurrentCount>(),
   loadSettings: vi.fn<() => Promise<ProxySettingsFixture>>(),
   loggerWarn: vi.fn(),
   runGuards: vi.fn<(session: ProxySession) => Promise<Response | null>>(),
@@ -37,10 +42,7 @@ vi.mock("@/app/v1/_lib/proxy/forwarder", () => ({
 
 vi.mock("@/lib/session-tracker", () => ({
   SessionTracker: {
-    decrementConcurrentCount: boundary.decrementConcurrentCount,
-    decrementObservedConcurrentCount: boundary.decrementObservedConcurrentCount,
-    incrementConcurrentCount: boundary.incrementConcurrentCount,
-    incrementObservedConcurrentCount: boundary.incrementObservedConcurrentCount,
+    acquireConcurrentCounts: boundary.acquireConcurrentCounts,
     trackObservedSession: boundary.trackObservedSession,
   },
 }));
@@ -67,13 +69,17 @@ vi.mock("@/lib/proxy-status-tracker", () => ({
   },
 }));
 
+import { ProxyError } from "@/app/v1/_lib/proxy/errors";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
 
 function createContext(
-  message: Record<string, unknown> = { model: "claude-test", messages: [] }
+  message: Record<string, unknown> = { model: "claude-test", messages: [] },
+  path = "/v1/messages",
+  signal?: AbortSignal
 ): Context {
-  const request = new Request("http://localhost/v1/messages", {
+  const request = new Request(`http://localhost${path}`, {
     method: "POST",
+    signal,
     headers: { "content-type": "application/json" },
     body: JSON.stringify(message),
   });
@@ -84,10 +90,8 @@ describe("handleProxyRequest concurrency ownership", () => {
   beforeEach(() => {
     boundary.runGuards.mockReset();
     boundary.send.mockReset();
-    boundary.incrementConcurrentCount.mockReset();
-    boundary.decrementConcurrentCount.mockReset();
-    boundary.incrementObservedConcurrentCount.mockReset();
-    boundary.decrementObservedConcurrentCount.mockReset();
+    boundary.acquireConcurrentCounts.mockReset();
+    boundary.releaseConcurrentCounts.mockReset();
     boundary.trackObservedSession.mockReset();
     boundary.storeSessionInfo.mockReset();
     boundary.loggerWarn.mockReset();
@@ -95,10 +99,8 @@ describe("handleProxyRequest concurrency ownership", () => {
       enableHighConcurrencyMode: false,
       allowNonConversationEndpointProviderFallback: true,
     });
-    boundary.incrementConcurrentCount.mockResolvedValue(undefined);
-    boundary.decrementConcurrentCount.mockResolvedValue(undefined);
-    boundary.incrementObservedConcurrentCount.mockResolvedValue(undefined);
-    boundary.decrementObservedConcurrentCount.mockResolvedValue(undefined);
+    boundary.acquireConcurrentCounts.mockResolvedValue(boundary.releaseConcurrentCounts);
+    boundary.releaseConcurrentCounts.mockResolvedValue(undefined);
     boundary.trackObservedSession.mockResolvedValue(undefined);
     boundary.storeSessionInfo.mockResolvedValue(undefined);
     boundary.send.mockResolvedValue(new Response("unused", { status: 200 }));
@@ -114,8 +116,8 @@ describe("handleProxyRequest concurrency ownership", () => {
 
     expect(response.status).toBe(429);
     expect(await response.text()).toBe("guard rejected");
-    expect(boundary.incrementConcurrentCount).not.toHaveBeenCalled();
-    expect(boundary.decrementConcurrentCount).not.toHaveBeenCalled();
+    expect(boundary.acquireConcurrentCounts).not.toHaveBeenCalled();
+    expect(boundary.releaseConcurrentCounts).not.toHaveBeenCalled();
     expect(boundary.send).not.toHaveBeenCalled();
     expect(boundary.trackObservedSession).toHaveBeenCalledWith("session-early");
   });
@@ -134,6 +136,7 @@ describe("handleProxyRequest concurrency ownership", () => {
       const response = await handleProxyRequest(createContext());
 
       expect(response.headers.get("x-cch-replay")).toBe(mode);
+      expect(boundary.acquireConcurrentCounts).not.toHaveBeenCalled();
       expect(boundary.trackObservedSession).not.toHaveBeenCalled();
       expect(boundary.send).not.toHaveBeenCalled();
     }
@@ -164,11 +167,12 @@ describe("handleProxyRequest concurrency ownership", () => {
     );
 
     expect(response.status).toBe(200);
+    expect(boundary.acquireConcurrentCounts).not.toHaveBeenCalled();
     expect(boundary.trackObservedSession).not.toHaveBeenCalled();
     expect(boundary.send).not.toHaveBeenCalled();
   });
 
-  it("releases exactly one concurrency count after acquiring it", async () => {
+  it("releases the acquired counters exactly once", async () => {
     boundary.runGuards.mockImplementation(async (session) => {
       session.setSessionId("session-forwarded");
       return null;
@@ -179,10 +183,97 @@ describe("handleProxyRequest concurrency ownership", () => {
 
     expect(response.status).toBe(201);
     expect(await response.text()).toBe("forwarded");
-    expect(boundary.incrementConcurrentCount).toHaveBeenCalledOnce();
-    expect(boundary.incrementConcurrentCount).toHaveBeenCalledWith("session-forwarded");
-    expect(boundary.decrementConcurrentCount).toHaveBeenCalledOnce();
-    expect(boundary.decrementConcurrentCount).toHaveBeenCalledWith("session-forwarded");
+    expect(boundary.acquireConcurrentCounts).toHaveBeenCalledExactlyOnceWith(
+      "session-forwarded",
+      "session-forwarded"
+    );
+    expect(boundary.releaseConcurrentCounts).toHaveBeenCalledOnce();
+  });
+
+  it.each(["/v1/messages/count_tokens", "/v1/responses/compact"])(
+    "preserves the no-counter policy for %s",
+    async (path) => {
+      boundary.runGuards.mockImplementation(async (session) => {
+        session.setSessionId("raw-session");
+        return null;
+      });
+
+      const response = await handleProxyRequest(createContext({ model: "claude-test" }, path));
+
+      expect(await response.text()).toBe("unused");
+      expect(boundary.trackObservedSession).toHaveBeenCalledWith("raw-session");
+      expect(boundary.acquireConcurrentCounts).not.toHaveBeenCalled();
+    }
+  );
+
+  it("acquires only the legacy counter in high-concurrency mode", async () => {
+    boundary.loadSettings.mockResolvedValue({
+      enableHighConcurrencyMode: true,
+      allowNonConversationEndpointProviderFallback: true,
+    });
+    boundary.runGuards.mockImplementation(async (session) => {
+      session.setSessionId("legacy-only");
+      return null;
+    });
+
+    const response = await handleProxyRequest(createContext());
+
+    expect(await response.text()).toBe("unused");
+    expect(boundary.acquireConcurrentCounts).toHaveBeenCalledExactlyOnceWith("legacy-only", null);
+    expect(boundary.trackObservedSession).not.toHaveBeenCalled();
+    expect(boundary.releaseConcurrentCounts).toHaveBeenCalledOnce();
+  });
+
+  it("keeps two concurrent streaming requests' ownership separate through cancellation and dispatch", async () => {
+    boundary.runGuards.mockImplementation(async (session) => {
+      session.setSessionId("shared-stream-session");
+      return null;
+    });
+    const releaseFirst = vi.fn<ReleaseConcurrentCount>().mockResolvedValue(undefined);
+    const releaseSecond = vi.fn<ReleaseConcurrentCount>().mockResolvedValue(undefined);
+    boundary.acquireConcurrentCounts
+      .mockResolvedValueOnce(releaseFirst)
+      .mockResolvedValueOnce(releaseSecond);
+    const firstStarted = Promise.withResolvers<void>();
+    const secondStarted = Promise.withResolvers<void>();
+    const secondUpstream = Promise.withResolvers<Response>();
+    boundary.send
+      .mockImplementationOnce((session) => {
+        const upstream = Promise.withResolvers<Response>();
+        session.clientAbortSignal?.addEventListener(
+          "abort",
+          () => upstream.reject(new ProxyError("Client aborted request", 499)),
+          { once: true }
+        );
+        firstStarted.resolve();
+        return upstream.promise;
+      })
+      .mockImplementationOnce(() => {
+        secondStarted.resolve();
+        return secondUpstream.promise;
+      });
+    const message = { model: "claude-test", messages: [], stream: true };
+    const client = new AbortController();
+    const first = handleProxyRequest(createContext(message, "/v1/messages", client.signal));
+    await firstStarted.promise;
+    const second = handleProxyRequest(createContext(message));
+    await secondStarted.promise;
+    expect(releaseFirst).not.toHaveBeenCalled();
+    expect(releaseSecond).not.toHaveBeenCalled();
+
+    client.abort();
+    expect((await first).status).toBe(499);
+    expect(releaseFirst).toHaveBeenCalledOnce();
+    expect(releaseSecond).not.toHaveBeenCalled();
+
+    secondUpstream.resolve(
+      new Response("data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } })
+    );
+    const response = await second;
+    expect(releaseSecond).toHaveBeenCalledOnce();
+    expect(await response.text()).toBe("data: [DONE]\n\n");
+    expect(releaseFirst).toHaveBeenCalledOnce();
+    expect(releaseSecond).toHaveBeenCalledOnce();
   });
 
   it("isolates observed Session persistence failures from the proxy response", async () => {

@@ -89,11 +89,11 @@ vi.mock("@/lib/logger", () => ({
 
 vi.mock("@/lib/session-tracker", () => ({
   SessionTracker: {
-    incrementConcurrentCount: async () => {
+    acquireConcurrentCounts: async () => {
       h.trackerCalls.push("inc");
-    },
-    decrementConcurrentCount: async () => {
-      h.trackerCalls.push("dec");
+      return async () => {
+        h.trackerCalls.push("dec");
+      };
     },
   },
 }));

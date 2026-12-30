@@ -127,11 +127,11 @@ vi.mock("@/app/v1/_lib/proxy/error-handler", () => ({
 
 vi.mock("@/lib/session-tracker", () => ({
   SessionTracker: {
-    incrementConcurrentCount: async () => {
+    acquireConcurrentCounts: async () => {
       h.trackerCalls.push("inc");
-    },
-    decrementConcurrentCount: async () => {
-      h.trackerCalls.push("dec");
+      return async () => {
+        h.trackerCalls.push("dec");
+      };
     },
   },
 }));
