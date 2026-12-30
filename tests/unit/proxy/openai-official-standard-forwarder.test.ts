@@ -18,12 +18,22 @@ vi.mock("@/lib/logger", () => ({
   },
 }));
 
-vi.mock("@/lib/request-filter-engine", () => ({
-  requestFilterEngine: {
-    applyForProvider: vi.fn(async () => {}),
-    applyFinal: vi.fn(async () => {}),
-  },
-}));
+vi.mock("@/lib/request-filter-engine", () => {
+  const applyFinal = vi.fn<
+    (session: ProxySession, body: Record<string, unknown>, headers: Headers) => Promise<void>
+  >(async () => {});
+  return {
+    requestFilterEngine: {
+      applyForProvider: vi.fn(async () => {}),
+      applyFinal,
+      prepareFinal: vi.fn(async (session: ProxySession) => ({
+        mutatesBody: true,
+        apply: (body: Record<string, unknown> | undefined, headers: Headers) =>
+          applyFinal(session, body ?? {}, headers),
+      })),
+    },
+  };
+});
 
 function createProvider(providerType: "openai-compatible" | "codex"): Provider {
   return {
@@ -102,6 +112,51 @@ function createSession(
 describe("ProxyForwarder - official OpenAI endpoints stay on provider URL", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+  });
+
+  it("filters nested private fields without detaching the whole body for header-only rules", async () => {
+    const provider = createProvider("openai-compatible");
+    const session = createSession("/v1/chat/completions", "openai-compatible");
+    session.method = "POST";
+    session.request.model = "example";
+    session.request.message = {
+      model: "example",
+      stream: true,
+      stream_options: { custom: true },
+      _local: "not upstream",
+      messages: [{ role: "user", content: [{ type: "text", text: "hello", _private: true }] }],
+      tools: [{ type: "function", function: { name: "example" } }],
+    };
+    const apply = vi.fn((_body: Record<string, unknown> | undefined, headers: Headers) => {
+      headers.set("x-final", "header-only");
+    });
+    vi.mocked(requestFilterEngine.prepareFinal).mockResolvedValueOnce({
+      mutatesBody: false,
+      apply,
+    });
+    const internals = ProxyForwarder as unknown as {
+      doForward: (session: ProxySession, provider: Provider, baseUrl: string) => Promise<Response>;
+      fetchWithoutAutoDecode: (url: string, init: RequestInit) => Promise<Response>;
+    };
+    const fetch = vi.spyOn(internals, "fetchWithoutAutoDecode");
+    fetch.mockResolvedValueOnce(
+      new Response("{}", { headers: { "content-type": "application/json" } })
+    );
+    await internals.doForward(session, provider, provider.url);
+    const [, init] = fetch.mock.calls[0];
+    expect(apply).toHaveBeenCalledWith(undefined, expect.any(Headers));
+    expect(new Headers(init.headers).get("x-final")).toBe("header-only");
+    expect(JSON.parse(init.body as string)).toEqual({
+      model: "example",
+      stream: true,
+      stream_options: { custom: true, include_usage: true },
+      messages: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      tools: session.request.message.tools,
+    });
+    expect(session.request.message.stream_options).toEqual({ custom: true });
+    expect(session.request.message.messages).toEqual([
+      { role: "user", content: [{ type: "text", text: "hello", _private: true }] },
+    ]);
   });
 
   it("preserves opaque rerank documents while filtering private top-level parameters", async () => {

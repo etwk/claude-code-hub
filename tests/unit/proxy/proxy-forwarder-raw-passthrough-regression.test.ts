@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
     eligible: false,
   })),
   tryResponsesWebsocketUpstream: vi.fn(),
-  applyFinalRequestFilters: vi.fn(async () => undefined),
+  prepareFinalRequestFilters: vi.fn(async () => undefined),
 }));
 
 vi.mock("@/lib/config", async (importOriginal) => {
@@ -54,7 +54,7 @@ vi.mock("@/app/v1/_lib/responses-ws/upstream-adapter", async (importOriginal) =>
 vi.mock("@/lib/request-filter-engine", () => ({
   requestFilterEngine: {
     applyForProvider: vi.fn(async () => {}),
-    applyFinal: mocks.applyFinalRequestFilters,
+    prepareFinal: mocks.prepareFinalRequestFilters,
   },
 }));
 
@@ -557,7 +557,8 @@ describe("ProxyForwarder raw passthrough regression", () => {
   });
 
   it("remote compaction v2 将单对象 input 规范化后再透传", async () => {
-    const originalBody = '{"model":"gpt-5.5","stream":true,"input":{"type":"compaction_trigger"}}';
+    const originalBody =
+      '{ "model":"gpt-5.5", "stream":true, "input":{"type":"compaction_trigger","id":9007199254740993} }';
     const session = createRawPassthroughSession(originalBody, {
       "x-codex-beta-features": "remote_compaction_v2",
     });
@@ -565,8 +566,8 @@ describe("ProxyForwarder raw passthrough regression", () => {
     const provider = createProvider();
 
     const result = rectifyResponseInput(session.request.message);
-    expect(result.applied).toBe(true);
-    await session.syncRequestBodyFromMessage();
+    if (!result.applied) throw new Error("Expected shorthand normalization");
+    session.syncNormalizedResponseInput(result.action);
 
     let capturedUrl: string | null = null;
     let capturedBody: BodyInit | undefined;
@@ -590,9 +591,9 @@ describe("ProxyForwarder raw passthrough regression", () => {
 
     expect(new URL(capturedUrl as string).pathname).toBe("/v1/responses");
     expect(new URL(capturedUrl as string).searchParams.get("transport")).toBe("http");
-    expect(JSON.parse(readBodyText(capturedBody) ?? "{}").input).toEqual([
-      { type: "compaction_trigger" },
-    ]);
+    expect(readBodyText(capturedBody)).toBe(
+      '{ "model":"gpt-5.5", "stream":true, "input":[{"type":"compaction_trigger","id":9007199254740993}] }'
+    );
     expect(capturedHeaders?.get("content-length")).toBeNull();
     expect(capturedHeaders?.get("x-codex-beta-features")).toBe("remote_compaction_v2");
   });

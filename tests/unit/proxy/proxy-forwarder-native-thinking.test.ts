@@ -33,7 +33,11 @@ vi.mock("@/lib/request-filter-engine", () => ({
   requestFilterEngine: {
     applyGlobal: mocks.applyGlobal,
     applyForProvider: mocks.applyForProvider,
-    applyFinal: mocks.applyFinal,
+    prepareFinal: async (session: ProxySession) => ({
+      mutatesBody: true,
+      apply: (body: Record<string, unknown>, headers: Headers) =>
+        mocks.applyFinal(session, body, headers),
+    }),
   },
 }));
 vi.mock("@/repository/message", () => ({

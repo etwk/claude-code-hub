@@ -156,6 +156,65 @@ describe("session model identity boundaries", () => {
     expect(session.request.message.model).toBe("client-A");
   });
 
+  it("transfers owned guard output and keeps one first-attempt copy isolated across retries", async () => {
+    const session = await jsonSession({ model: "client-A", input: [] }, "/v1/responses");
+    const replacement = { nested: [{ text: "routing" }] };
+    requestFilterEngine.setFiltersForTest([
+      modelFilter(replacement, { target: "metadata" }),
+      modelFilter("provider", {
+        id: 2,
+        target: "metadata.nested[0].text",
+        bindingType: "providers",
+        providerIds: [1],
+      }),
+    ]);
+    await ProxyRequestFilter.ensure(session);
+    const preAttempt = session.request.message;
+    const clone = vi.spyOn(globalThis, "structuredClone");
+    try {
+      session.beginProviderAttempt();
+      expect(clone.mock.calls).toEqual([[preAttempt]]);
+    } finally {
+      clone.mockRestore();
+    }
+
+    session.provider = { id: 1 } as Provider;
+    await ProxyProviderRequestFilter.ensure(session);
+    expect(session.request.message.metadata).toEqual({ nested: [{ text: "provider" }] });
+    expect(preAttempt.metadata).toEqual(replacement);
+    session.beginProviderAttempt();
+    expect(session.request.message.metadata).toEqual({ nested: [{ text: "routing" }] });
+    expect(session.request.message.metadata).not.toBe(replacement);
+  });
+
+  it("selects a stable header-only final plan when body rules target other providers", async () => {
+    const session = await jsonSession({ model: "client-A" });
+    session.provider = { id: 1 } as Provider;
+    requestFilterEngine.setFiltersForTest([
+      modelFilter(null, {
+        scope: "body",
+        ruleMode: "advanced",
+        operations: [{ op: "set", scope: "header", path: "x-final", value: "yes" }],
+        executionPhase: "final",
+      }),
+      modelFilter("provider-C", {
+        id: 2,
+        bindingType: "providers",
+        providerIds: [2],
+        executionPhase: "final",
+      }),
+    ]);
+    const plan = await requestFilterEngine.prepareFinal(session);
+    expect(plan?.mutatesBody).toBe(false);
+    requestFilterEngine.setFiltersForTest([
+      modelFilter("late-reload", { executionPhase: "final" }),
+    ]);
+    const headers = new Headers({ "content-length": "17" });
+    await plan?.apply(undefined, headers);
+    expect(headers.get("x-final")).toBe("yes");
+    expect(headers.has("content-length")).toBe(false);
+  });
+
   it("replays serial retry fixes without retaining provider edits or mutating hedge registries", async () => {
     const originalMessage = {
       model: "client-A",
@@ -289,7 +348,7 @@ describe("session model identity boundaries", () => {
 
   it("drops retained routing snapshots when request memory is forcibly released", async () => {
     const session = await jsonSession({ model: "client-A", messages: [{ content: "large body" }] });
-    session.captureRoutingBaseline();
+    session.beginProviderAttempt();
     session.registerProviderRetryRectifier(1, rectifyThinkingBudget);
     session.dropRequestBodyAfterForcedMemoryRelease();
     expect(session.request.buffer).toBeUndefined();
@@ -303,7 +362,6 @@ describe("session model identity boundaries", () => {
       { requests: [{ model: "models/gemini-A", content: {} }] },
       "/v1beta/models/gemini-A:batchEmbedContents"
     );
-    session.captureRoutingBaseline();
     session.beginProviderAttempt();
     const requests = session.request.message.requests;
     if (!Array.isArray(requests)) throw new Error("Expected native batch requests");
@@ -343,7 +401,7 @@ describe("audio multipart session parsing", () => {
       expect(session.request.log).not.toContain("Content-Disposition");
       const metadata = session.request.audioMultipart;
       const buffer = session.request.buffer;
-      session.captureRoutingBaseline();
+      session.beginProviderAttempt();
       session.request.message.model = "other";
       session.beginProviderAttempt();
       expect(session.request.audioMultipart).toBe(metadata);

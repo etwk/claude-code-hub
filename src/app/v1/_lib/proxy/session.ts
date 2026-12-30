@@ -15,7 +15,10 @@ import {
   normalizeEndpointPath,
   V1_ENDPOINT_PATHS,
 } from "@/app/v1/_lib/proxy/endpoint-paths";
-import { hasDuplicateRawJsonModel } from "@/app/v1/_lib/proxy/raw-json-model";
+import {
+  hasDuplicateRawJsonModel,
+  rewriteRawJsonResponseInput,
+} from "@/app/v1/_lib/proxy/raw-json-model";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
 import { MAX_DECOMPRESSED_REQUEST_BYTES } from "@/app/v1/_lib/proxy/request-body-codec";
 import { loadRequestBody, retainRequestMemory } from "@/lib/body-store/request-body-store";
@@ -263,13 +266,13 @@ export class ProxySession {
   private readonly originalBodyHasModel: boolean;
   private routingModelName?: string | null;
   private nonStreamUpstreamRequired = false;
-  private routingBaseline?: {
-    message: Record<string, unknown>;
+  private routingBaseline?: Readonly<{
+    message: Readonly<Record<string, unknown>>;
     headers: Headers;
     pathname: string;
     buffer?: ArrayBuffer;
     imageRequestMetadata?: OpenAIImageRequestMetadata | null;
-  };
+  }>;
   private providerRetryRectifiers?: ReadonlyArray<{
     providerId: number;
     rectify: (message: Record<string, unknown>) => unknown;
@@ -1423,23 +1426,6 @@ export class ProxySession {
     this.routingModelName = this.request.model;
   }
 
-  /** Capture forwarding state lazily, after internal transforms and before provider mutations. */
-  captureRoutingBaseline(): void {
-    if (this.routingBaseline) return;
-    this.captureRoutingModel();
-    this.routingBaseline = {
-      // Native OCR only rewrites the top-level model. Share opaque document data
-      // between attempts instead of copying multi-megabyte strings.
-      message: isOcrEndpointPath(this.requestUrl.pathname)
-        ? { ...this.request.message }
-        : structuredClone(this.request.message),
-      headers: new Headers(this.headers),
-      pathname: this.requestUrl.pathname,
-      buffer: this.request.buffer,
-      imageRequestMetadata: cloneOpenAIImageRequestMetadata(this.request.imageRequestMetadata),
-    };
-  }
-
   /** Fake streaming requires buffered upstream JSON regardless of request filters. */
   requireNonStreamUpstream(): void {
     this.nonStreamUpstreamRequired = true;
@@ -1467,21 +1453,34 @@ export class ProxySession {
 
   /** Fresh logical state per attempt; binary buffers and multipart metadata stay paired. */
   beginProviderAttempt(): void {
-    this.captureRoutingBaseline();
-    const baseline = this.routingBaseline!;
-    this.request.message = isOcrEndpointPath(baseline.pathname)
-      ? { ...baseline.message }
-      : structuredClone(baseline.message);
+    const baseline = this.routingBaseline;
+    const message = baseline?.message ?? this.request.message;
+    const pathname = baseline?.pathname ?? this.requestUrl.pathname;
+    // Native OCR only rewrites the top-level model. Its document is read-only.
+    this.request.message = isOcrEndpointPath(pathname) ? { ...message } : structuredClone(message);
+    if (!baseline) {
+      // Transfer the pre-provider graph into the private, read-only baseline.
+      // All provider attempts write only to their own copy, including shadows.
+      this.captureRoutingModel();
+      this.routingBaseline = {
+        message,
+        headers: new Headers(this.headers),
+        pathname,
+        buffer: this.request.buffer,
+        imageRequestMetadata: cloneOpenAIImageRequestMetadata(this.request.imageRequestMetadata),
+      };
+    } else {
+      this.request.buffer = baseline.buffer;
+      this.request.imageRequestMetadata = cloneOpenAIImageRequestMetadata(
+        baseline.imageRequestMetadata
+      );
+      this.requestUrl.pathname = baseline.pathname;
+      for (const key of [...this.headers.keys()]) this.headers.delete(key);
+      baseline.headers.forEach((value, key) => this.headers.set(key, value));
+    }
     this.request.model = this.getRoutingModel();
-    this.request.buffer = baseline.buffer;
-    this.request.imageRequestMetadata = cloneOpenAIImageRequestMetadata(
-      baseline.imageRequestMetadata
-    );
     this.cachedPriceData = undefined;
     this.resolvedPricingCache?.clear();
-    this.requestUrl.pathname = baseline.pathname;
-    for (const key of [...this.headers.keys()]) this.headers.delete(key);
-    baseline.headers.forEach((value, key) => this.headers.set(key, value));
     this.clearCurrentModelRedirect();
   }
 
@@ -1558,17 +1557,11 @@ export class ProxySession {
     return this.endpointPolicy;
   }
 
-  /**
-   * 在请求 message 被原地规范化后，同步 raw wire body 与审计日志。
-   * 标准数组请求不会调用此方法，因此原始请求字节仍保持不变。
-   */
-  async syncRequestBodyFromMessage(): Promise<void> {
-    const serialized = JSON.stringify(this.request.message);
-    if (serialized === undefined) {
-      throw new ProxyError("The normalized request body could not be serialized", 400);
+  /** Normal forwarding will serialize the final message; only raw routes need new wire bytes here. */
+  syncNormalizedResponseInput(action: Parameters<typeof rewriteRawJsonResponseInput>[1]): void {
+    if (this.getEndpointPolicy().bypassForwarderPreprocessing && this.request.buffer) {
+      this.request.buffer = rewriteRawJsonResponseInput(this.request.buffer, action);
     }
-
-    this.request.buffer = new TextEncoder().encode(serialized).buffer;
     setLazyRequestLog(this.request);
   }
 

@@ -20,11 +20,10 @@ export type ResponseInputRectifierAction =
   | "empty_string_to_empty_array"
   | "passthrough";
 
-export type ResponseInputRectifierResult = {
-  applied: boolean;
-  action: ResponseInputRectifierAction;
-  originalType: "string" | "object" | "array" | "other";
-};
+export type ResponseInputRectifierResult = (
+  | { applied: true; action: Exclude<ResponseInputRectifierAction, "passthrough"> }
+  | { applied: false; action: "passthrough" }
+) & { originalType: "string" | "object" | "array" | "other" };
 
 /**
  * 规范化 Response API 请求体的 input 字段。
@@ -89,7 +88,7 @@ export async function normalizeResponseInput(session: ProxySession): Promise<voi
   const result = rectifyResponseInput(message);
 
   if (result.applied) {
-    await session.syncRequestBodyFromMessage();
+    session.syncNormalizedResponseInput(result.action);
     session.addSpecialSetting({
       type: "response_input_rectifier",
       scope: "request",

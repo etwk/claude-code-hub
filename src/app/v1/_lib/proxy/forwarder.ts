@@ -60,6 +60,7 @@ import {
 } from "@/lib/proxy-agent/http2-quarantine";
 import { RateLimitService } from "@/lib/rate-limit/service";
 import type { SessionBindingSnapshot } from "@/lib/redis/session-binding";
+import { requestFilterEngine } from "@/lib/request-filter-engine";
 import { SessionManager } from "@/lib/session-manager";
 import { extractNativeThinkingConfigFromRequestBody } from "@/lib/utils/native-thinking";
 import { mergeSpecialSettingSnapshots } from "@/lib/utils/special-settings";
@@ -80,6 +81,7 @@ import type {
 } from "@/types/special-settings";
 import type { SystemSettings } from "@/types/system-config";
 import { GeminiAuth } from "../gemini/auth";
+import { getGeminiModelAction } from "../gemini/model";
 import { GEMINI_PROTOCOL } from "../gemini/protocol";
 import {
   applyOpencodeSessionHeader,
@@ -1083,51 +1085,67 @@ function buildEndpointAttemptKey(endpointId: number | null, endpointUrl: string)
 // connectTimeout 属于 Dispatcher/Client 配置（已在全局 Agent / ProxyAgent 里处理）。
 
 /**
- * 过滤私有参数（下划线前缀）
- *
- * 目的：防止私有参数（下划线前缀）泄露到上游供应商导致 "Unsupported parameter" 错误
- *
- * @param obj - 原始请求对象
- * @param recursive - 是否递归过滤嵌套的应用数据
- * @returns 过滤后的请求对象
+ * Remove underscore-prefixed fields before forwarding. Without a mutating
+ * final filter, share untouched branches with the attempt
+ * (never with the routing baseline). Scan for private keys and copy changed
+ * ancestors in the same pass. Opaque native fields are not traversed.
  */
-function filterPrivateParameters(obj: unknown, recursive = true): unknown {
-  // 非对象类型直接返回
-  if (typeof obj !== "object" || obj === null) {
-    return obj;
-  }
-
-  // 数组类型递归处理
+function filterPrivateParameters(obj: unknown, recursive: boolean, detach: boolean): unknown {
+  if (typeof obj !== "object" || obj === null) return obj;
   if (Array.isArray(obj)) {
-    return recursive ? obj.map((item) => filterPrivateParameters(item)) : structuredClone(obj);
-  }
-
-  // 对象类型：过滤下划线前缀的键
-  const filtered: Record<string, unknown> = {};
-  const removedKeys: string[] = [];
-
-  for (const [key, value] of Object.entries(obj)) {
-    if (key.startsWith("_")) {
-      // 私有参数：跳过
-      removedKeys.push(key);
-    } else {
-      // Final filters must not mutate the original opaque document data across retries.
-      filtered[key] =
-        recursive || typeof value !== "object" || value === null
-          ? filterPrivateParameters(value)
-          : structuredClone(value);
+    if (!recursive) return detach ? structuredClone(obj) : obj;
+    if (detach) return obj.map((item) => filterPrivateParameters(item, true, true));
+    let copy: unknown[] | undefined;
+    for (let i = 0; i < obj.length; i++) {
+      if (!(i in obj)) continue;
+      const value = filterPrivateParameters(obj[i], true, false);
+      if (!Object.is(value, obj[i])) (copy ??= obj.slice())[i] = value;
     }
+    return copy ?? obj;
   }
 
-  // 记录被过滤的参数（debug 级别）
-  if (removedKeys.length > 0) {
+  const source = obj as Record<string, unknown>;
+  let filtered: Record<string, unknown> | undefined = detach ? {} : undefined;
+  let removedKeys: string[] | undefined;
+  for (const key in source) {
+    if (!Object.hasOwn(source, key)) continue;
+    if (key.startsWith("_")) {
+      if (!detach) delete (filtered ??= { ...source })[key];
+      (removedKeys ??= []).push(key);
+      continue;
+    }
+    const value = source[key];
+    const clean = recursive
+      ? filterPrivateParameters(value, true, detach)
+      : detach && typeof value === "object" && value !== null
+        ? structuredClone(value)
+        : value;
+    if (detach || !Object.is(clean, value)) (filtered ??= { ...source })[key] = clean;
+  }
+
+  if (removedKeys) {
     logger.debug("[ProxyForwarder] Filtered private parameters from request", {
       removedKeys,
       reason: "Private parameters (underscore-prefixed) should not be sent to upstream providers",
     });
   }
 
-  return filtered;
+  return filtered ?? obj;
+}
+
+/** Later forwarder rewrites own the root; only Gemini has nested model writes. */
+function hasNestedModelWrites(pathname: string): boolean {
+  const action = getGeminiModelAction(pathname);
+  return action === "batchembedcontents" || action === "counttokens";
+}
+
+function prepareOutgoingBody(
+  message: Record<string, unknown>,
+  recursive: boolean,
+  detach: boolean
+): Record<string, unknown> {
+  const filtered = filterPrivateParameters(message, recursive, detach) as Record<string, unknown>;
+  return filtered === message ? { ...filtered } : filtered;
 }
 
 type ClaudeMetadataUserIdInjectionResult = {
@@ -3597,13 +3615,16 @@ export class ProxyForwarder {
           isApiKey
         );
 
-        // Final-phase request filter for Gemini: after headers built, before body serialization
-        // Clone body to prevent in-place mutation of session.request.message on retries
-        if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
-          const { requestFilterEngine } = await import("@/lib/request-filter-engine");
-          const bodyForFinal = structuredClone(bodyToSerialize);
-          await requestFilterEngine.applyFinal(session, bodyForFinal, processedHeaders);
-          bodyToSerialize = bodyForFinal;
+        const finalFilters = await ProxyForwarder.prepareFinalFilters(session);
+        bodyToSerialize =
+          finalFilters?.mutatesBody || hasNestedModelWrites(session.requestUrl.pathname)
+            ? structuredClone(bodyToSerialize)
+            : { ...bodyToSerialize };
+        if (finalFilters) {
+          await finalFilters.apply(
+            finalFilters.mutatesBody ? bodyToSerialize : undefined,
+            processedHeaders
+          );
         }
         session.enforceUpstreamRequestMode(bodyToSerialize);
         session.synchronizeRequestModel(bodyToSerialize);
@@ -3649,7 +3670,6 @@ export class ProxyForwarder {
 
         // Final-phase request filter for no-body requests (header-only operations)
         if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
-          const { requestFilterEngine } = await import("@/lib/request-filter-engine");
           await requestFilterEngine.applyFinal(
             session,
             {} as Record<string, unknown>,
@@ -3879,13 +3899,17 @@ export class ProxyForwarder {
             throw new ProxyError("Invalid request: image multipart metadata is missing.", 400);
           }
 
-          const logicalBody = filterPrivateParameters(
-            structuredClone(session.request.message)
-          ) as Record<string, unknown>;
-
-          if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
-            const { requestFilterEngine } = await import("@/lib/request-filter-engine");
-            await requestFilterEngine.applyFinal(session, logicalBody, processedHeaders);
+          const finalFilters = await ProxyForwarder.prepareFinalFilters(session);
+          const logicalBody = prepareOutgoingBody(
+            session.request.message,
+            true,
+            finalFilters?.mutatesBody ?? false
+          );
+          if (finalFilters) {
+            await finalFilters.apply(
+              finalFilters.mutatesBody ? logicalBody : undefined,
+              processedHeaders
+            );
           }
           session.enforceUpstreamRequestMode(logicalBody);
           session.synchronizeRequestModel(logicalBody);
@@ -3927,12 +3951,14 @@ export class ProxyForwarder {
         } else {
           // Native inference fields may contain opaque application data.
           const normalizedPath = normalizeEndpointPath(requestPath);
-          const filteredMessage = filterPrivateParameters(
+          const finalFilters = await ProxyForwarder.prepareFinalFilters(session);
+          const filteredMessage = prepareOutgoingBody(
             session.request.message,
             !isAudioSpeech &&
               normalizedPath !== V1_ENDPOINT_PATHS.RERANK &&
-              normalizedPath !== V1_ENDPOINT_PATHS.SYSTEMONE
-          ) as Record<string, unknown>;
+              normalizedPath !== V1_ENDPOINT_PATHS.SYSTEMONE,
+            finalFilters?.mutatesBody === true || hasNestedModelWrites(requestPath)
+          );
 
           // 将 metadata.user_id 注入放在私有参数过滤之后，避免受过滤逻辑影响。
           let messageToSend: Record<string, unknown> = filteredMessage;
@@ -3959,10 +3985,12 @@ export class ProxyForwarder {
             }
           }
 
-          // Final-phase request filter: after all provider overrides, before serialization
-          if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
-            const { requestFilterEngine } = await import("@/lib/request-filter-engine");
-            await requestFilterEngine.applyFinal(session, messageToSend, processedHeaders);
+          // Final-phase filters run after provider overrides and metadata injection.
+          if (finalFilters) {
+            await finalFilters.apply(
+              finalFilters.mutatesBody ? messageToSend : undefined,
+              processedHeaders
+            );
           }
           session.enforceUpstreamRequestMode(messageToSend);
           session.synchronizeRequestModel(messageToSend);
@@ -3997,7 +4025,11 @@ export class ProxyForwarder {
             }
             session.request.message.input = messageToSend.input;
           }
-          const bodyString = JSON.stringify(messageToSend);
+          // Audio multipart is serialized directly from text fields and opaque binary slices.
+          const bodyString =
+            !audioMultipart || retainForwardedBody || process.env.NODE_ENV === "development"
+              ? JSON.stringify(messageToSend)
+              : "";
           if (audioMultipart) {
             requestBody = serializeAudioMultipartBody(
               session.request.buffer!,
@@ -4013,8 +4045,11 @@ export class ProxyForwarder {
           } else {
             requestBody = bodyString;
           }
-          const bodyLog = isAudioSpeech ? session.request.log : bodyString;
-          session.forwardedRequestBody = retainForwardedBody ? bodyLog : null;
+          session.forwardedRequestBody = retainForwardedBody
+            ? isAudioSpeech
+              ? session.request.log
+              : bodyString
+            : null;
           isStreaming =
             !isAudioSpeech &&
             !isSystemOneEndpointPath(requestPath) &&
@@ -4038,7 +4073,6 @@ export class ProxyForwarder {
       } else {
         // No body (GET/HEAD): still run final-phase for header-only filter operations
         if (!ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) {
-          const { requestFilterEngine } = await import("@/lib/request-filter-engine");
           await requestFilterEngine.applyFinal(
             session,
             {} as Record<string, unknown>,
@@ -5144,6 +5178,11 @@ export class ProxyForwarder {
       default:
         return "unknown";
     }
+  }
+
+  private static prepareFinalFilters(session: ProxySession) {
+    if (ProxyForwarder.getEndpointPolicy(session).bypassRequestFilters) return undefined;
+    return requestFilterEngine.prepareFinal(session);
   }
 
   private static getEndpointPolicy(session: ProxySession) {
@@ -9214,7 +9253,8 @@ export class ProxyForwarder {
       Object.getPrototypeOf(session.request),
       Object.getOwnPropertyDescriptors(session.request)
     );
-    // attempt 改写采用顶层 copy-on-write；发送前的私有参数过滤会生成独立深拷贝。
+    // An early shadow may own a different root for the same read-only ingress
+    // branches. Each attempt replaces its view before any provider writes.
     shadowState.request.message = { ...session.request.message };
     // 原始字节共享只读 buffer，改写必须整体替换属性。
     shadowState.request.imageRequestMetadata = cloneOpenAIImageRequestMetadata(
