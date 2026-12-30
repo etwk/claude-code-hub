@@ -265,10 +265,8 @@ describe("Usage logs CSV export retryCount", () => {
     const result = await exportUsageLogs({});
 
     expect(result.ok).toBe(true);
-    expect(findUsageLogsWithDetailsMock).toHaveBeenCalledWith(
-      expect.objectContaining({ page: 1, pageSize: 1 }),
-      { includeSourceSessionIds: false }
-    );
+    expect(findUsageLogsWithDetailsMock).not.toHaveBeenCalled();
+    expect(findUsageLogsStatsMock).not.toHaveBeenCalled();
     const csv = result.data;
     const csvNoBom = csv.replace(/^\uFEFF/, "");
     const lines = csvNoBom
@@ -343,6 +341,33 @@ describe("Usage logs CSV export retryCount", () => {
     expect(row3[endpointIndex]).toBe("' \t@SUM(A1:A2)");
   });
 
+  test("background exports report ledger progress across multiple pages", async () => {
+    vi.useFakeTimers();
+    findUsageLogsStatsMock.mockResolvedValue(createSummary(4));
+    findUsageLogsBatchMock
+      .mockResolvedValueOnce({
+        logs: [createLog()],
+        nextCursor: { createdAt: "2026-03-16T00:00:00.000Z", id: 2 },
+        hasMore: true,
+      })
+      .mockImplementationOnce(async () => {
+        expect(Array.from(exportStatusStore.values())[0]).toMatchObject({
+          processedRows: 1,
+          totalRows: 4,
+          progressPercent: 25,
+        });
+        return { logs: [createLog(), createLog(), createLog()], nextCursor: null, hasMore: false };
+      });
+    const { getUsageLogsExportStatus, startUsageLogsExport } = await import("@/actions/usage-logs");
+    const result = await startUsageLogsExport({});
+    if (!result.ok) throw new Error(result.error);
+    await vi.runAllTimersAsync();
+    expect(await getUsageLogsExportStatus(result.data.jobId)).toMatchObject({
+      ok: true,
+      data: { status: "completed", processedRows: 4, totalRows: 4, progressPercent: 100 },
+    });
+  });
+
   test("startUsageLogsExport: 异步导出任务完成后可轮询并下载", async () => {
     vi.useFakeTimers();
     findUsageLogsWithDetailsMock.mockResolvedValue({
@@ -374,6 +399,9 @@ describe("Usage logs CSV export retryCount", () => {
     expect(completedStatus.data.status).toBe("completed");
     expect(completedStatus.data.progressPercent).toBe(100);
     expect(completedStatus.data.processedRows).toBe(1);
+    expect(completedStatus.data.totalRows).toBe(1);
+    expect(findUsageLogsWithDetailsMock).not.toHaveBeenCalled();
+    expect(findUsageLogsStatsMock).not.toHaveBeenCalled();
 
     const downloadResult = await downloadUsageLogsExport(jobId);
     expect(downloadResult.ok).toBe(true);

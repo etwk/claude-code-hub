@@ -30,17 +30,32 @@ import {
 } from "@/repository/usage-logs";
 import type { ActionResult } from "./types";
 
-/**
- * 筛选器选项缓存
- * 5 分钟 TTL，避免每次筛选器组件挂载时执行 3 次 DISTINCT 全表扫描
- */
-const FILTER_OPTIONS_CACHE_TTL_MS = 5 * 60 * 1000; // 5 分钟
-let filterOptionsCache: {
-  models: string[];
-  statusCodes: number[];
-  endpoints: string[];
-  expiresAt: number;
-} | null = null;
+// The dashboard opens each filter independently. Share the same five-minute
+// cache with the combined endpoint, without loading unopened menus.
+const FILTER_OPTIONS_CACHE_TTL_MS = 5 * 60 * 1000;
+function cachedOptions<T>(load: () => Promise<T[]>) {
+  let pending: Promise<T[]> | undefined;
+  let expiresAt = 0;
+  return () => {
+    if (!pending || Date.now() >= expiresAt) {
+      expiresAt = Infinity;
+      pending = load().then(
+        (values) => {
+          expiresAt = Date.now() + FILTER_OPTIONS_CACHE_TTL_MS;
+          return values;
+        },
+        (error) => {
+          pending = undefined;
+          throw error;
+        }
+      );
+    }
+    return pending;
+  };
+}
+const loadModels = cachedOptions(getUsedModels);
+const loadStatusCodes = cachedOptions(getUsedStatusCodes);
+const loadEndpoints = cachedOptions(getUsedEndpoints);
 
 const USAGE_LOGS_EXPORT_BATCH_SIZE = 500;
 const USAGE_LOGS_EXPORT_JOB_TTL_MS = 15 * 60 * 1000;
@@ -157,16 +172,7 @@ async function buildUsageLogsExport(
     progress: Pick<UsageLogsExportStatus, "processedRows" | "totalRows" | "progressPercent">
   ) => Promise<void> | void
 ): Promise<string> {
-  const initialResult = await findUsageLogsWithDetails(
-    { ...filters, page: 1, pageSize: 1 },
-    { includeSourceSessionIds: false }
-  );
-  let estimatedTotalRows = initialResult.total;
-
-  if (estimatedTotalRows === 0) {
-    const stats = await findUsageLogsStats(filters);
-    estimatedTotalRows = stats.totalRequests;
-  }
+  let estimatedTotalRows = 0;
 
   // Both formats stream batch-by-batch into string buffers (CSV lines / XLSX row
   // XML + an incremental summary) so the full UsageLogRow[] is never retained.
@@ -196,9 +202,23 @@ async function buildUsageLogsExport(
       processedRows += batch.logs.length;
     }
 
-    const progress = buildUsageLogsExportProgress(processedRows, estimatedTotalRows, batch.hasMore);
-    estimatedTotalRows = progress.totalRows;
-    await onProgress?.(progress);
+    if (onProgress) {
+      // Only a multi-page background export needs an estimated denominator.
+      if (!cursor && batch.hasMore) {
+        const initial = await findUsageLogsWithDetails(
+          { ...filters, page: 1, pageSize: 1 },
+          { includeSourceSessionIds: false }
+        );
+        estimatedTotalRows = initial.total || (await findUsageLogsStats(filters)).totalRequests;
+      }
+      const progress = buildUsageLogsExportProgress(
+        processedRows,
+        estimatedTotalRows,
+        batch.hasMore
+      );
+      estimatedTotalRows = progress.totalRows;
+      await onProgress(progress);
+    }
 
     if (!batch.hasMore || !batch.nextCursor) {
       break;
@@ -478,7 +498,7 @@ export async function getModelList(): Promise<ActionResult<string[]>> {
       return { ok: false, error: "未登录" };
     }
 
-    const models = await getUsedModels();
+    const models = await loadModels();
     return { ok: true, data: models };
   } catch (error) {
     logger.error("获取模型列表失败:", error);
@@ -496,7 +516,7 @@ export async function getStatusCodeList(): Promise<ActionResult<number[]>> {
       return { ok: false, error: "未登录" };
     }
 
-    const codes = await getUsedStatusCodes();
+    const codes = await loadStatusCodes();
     return { ok: true, data: codes };
   } catch (error) {
     logger.error("获取状态码列表失败:", error);
@@ -514,7 +534,7 @@ export async function getEndpointList(): Promise<ActionResult<string[]>> {
       return { ok: false, error: "未登录" };
     }
 
-    const endpoints = await getUsedEndpoints();
+    const endpoints = await loadEndpoints();
     return { ok: true, data: endpoints };
   } catch (error) {
     logger.error("获取 Endpoint 列表失败:", error);
@@ -531,14 +551,6 @@ export interface FilterOptions {
   endpoints: string[];
 }
 
-/**
- * 获取筛选器选项（带缓存）
- * 合并获取 models、statusCodes、endpoints，使用内存缓存减少 DISTINCT 全表扫描
- *
- * 优化效果：
- * - 首次加载：3 次 DISTINCT 查询
- * - 5 分钟内再次加载：0 次查询（命中缓存）
- */
 export async function getFilterOptions(): Promise<ActionResult<FilterOptions>> {
   try {
     const session = await getSession();
@@ -546,41 +558,12 @@ export async function getFilterOptions(): Promise<ActionResult<FilterOptions>> {
       return { ok: false, error: "未登录" };
     }
 
-    const now = Date.now();
-
-    // 检查缓存是否有效
-    if (filterOptionsCache && filterOptionsCache.expiresAt > now) {
-      logger.debug("筛选器选项命中缓存");
-      return {
-        ok: true,
-        data: {
-          models: filterOptionsCache.models,
-          statusCodes: filterOptionsCache.statusCodes,
-          endpoints: filterOptionsCache.endpoints,
-        },
-      };
-    }
-
-    // 缓存过期或不存在，重新查询
-    logger.debug("筛选器选项缓存未命中，执行 DISTINCT 查询");
     const [models, statusCodes, endpoints] = await Promise.all([
-      getUsedModels(),
-      getUsedStatusCodes(),
-      getUsedEndpoints(),
+      loadModels(),
+      loadStatusCodes(),
+      loadEndpoints(),
     ]);
-
-    // 更新缓存
-    filterOptionsCache = {
-      models,
-      statusCodes,
-      endpoints,
-      expiresAt: now + FILTER_OPTIONS_CACHE_TTL_MS,
-    };
-
-    return {
-      ok: true,
-      data: { models, statusCodes, endpoints },
-    };
+    return { ok: true, data: { models, statusCodes, endpoints } };
   } catch (error) {
     logger.error("获取筛选器选项失败:", error);
     return { ok: false, error: "获取筛选器选项失败" };
