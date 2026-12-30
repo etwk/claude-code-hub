@@ -50,13 +50,12 @@ export async function getUserStatistics(
       throw new Error(`Invalid time range: ${timeRange}`);
     }
 
-    const settings = await getSystemSettings();
     const isAdmin = session.user.role === "admin";
 
     // 确定显示模式
     const mode: "users" | "keys" | "mixed" = isAdmin
       ? "users"
-      : settings.allowGlobalUsageView
+      : (await getSystemSettings()).allowGlobalUsageView
         ? "mixed"
         : "keys";
 

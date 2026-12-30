@@ -1,22 +1,24 @@
-import { cache } from "react";
 import { getOverviewData } from "@/actions/overview";
 import { getUserStatistics } from "@/actions/statistics";
 import { getSystemSettings } from "@/repository/system-config";
 import { DEFAULT_TIME_RANGE } from "@/types/statistics";
 import { DashboardBento } from "./bento/dashboard-bento";
 
-const getCachedSystemSettings = cache(getSystemSettings);
-
 interface DashboardBentoSectionProps {
   isAdmin: boolean;
 }
 
 export async function DashboardBentoSection({ isAdmin }: DashboardBentoSectionProps) {
-  const [systemSettings, statistics, overviewResult] = await Promise.all([
-    getCachedSystemSettings(),
-    getUserStatistics(DEFAULT_TIME_RANGE),
-    getOverviewData(),
-  ]);
+  // Start all reads together. Only the settings gate the layout; each panel
+  // consumes its own server result and can retry a failed read on the client.
+  const settings = getSystemSettings();
+  const statistics = getUserStatistics(DEFAULT_TIME_RANGE).then((result) =>
+    result.ok ? result.data : undefined
+  );
+  const overview = isAdmin
+    ? getOverviewData().then((result) => (result.ok ? result.data : undefined))
+    : undefined;
+  const systemSettings = await settings;
 
   return (
     <DashboardBento
@@ -24,8 +26,8 @@ export async function DashboardBentoSection({ isAdmin }: DashboardBentoSectionPr
       currencyCode={systemSettings.currencyDisplay}
       allowGlobalUsageView={systemSettings.allowGlobalUsageView}
       enableHighConcurrencyMode={systemSettings.enableHighConcurrencyMode}
-      initialStatistics={statistics.ok ? statistics.data : undefined}
-      initialOverview={overviewResult.ok ? overviewResult.data : undefined}
+      initialStatistics={statistics}
+      initialOverview={overview}
     />
   );
 }

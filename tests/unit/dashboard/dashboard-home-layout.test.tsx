@@ -9,7 +9,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NextIntlClientProvider } from "next-intl";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { DashboardBento } from "@/app/[locale]/dashboard/_components/bento/dashboard-bento";
+import { DashboardBentoSection } from "@/app/[locale]/dashboard/_components/dashboard-bento-sections";
 import { DashboardMain } from "@/app/[locale]/dashboard/_components/dashboard-main";
 import type { OverviewData } from "@/actions/overview";
 import type { UserStatisticsData } from "@/types/statistics";
@@ -35,6 +35,13 @@ const statisticsMocks = vi.hoisted(() => ({
   getUserStatistics: vi.fn(),
 }));
 vi.mock("@/actions/statistics", () => statisticsMocks);
+
+const settings = vi.hoisted(() => ({
+  currencyDisplay: "USD",
+  allowGlobalUsageView: false,
+  enableHighConcurrencyMode: false,
+}));
+vi.mock("@/repository/system-config", () => ({ getSystemSettings: async () => settings }));
 
 vi.mock("@/app/[locale]/dashboard/_components/bento/live-sessions-panel", () => ({
   LiveSessionsPanel: () => <div data-testid="live-sessions-panel" />,
@@ -93,7 +100,7 @@ function renderSimple(node: ReactNode) {
   };
 }
 
-function renderWithProviders(node: ReactNode) {
+async function renderWithProviders(node: ReactNode) {
   const container = document.createElement("div");
   document.body.appendChild(container);
   const root = createRoot(container);
@@ -106,7 +113,7 @@ function renderWithProviders(node: ReactNode) {
     },
   });
 
-  act(() => {
+  await act(async () => {
     root.render(
       <QueryClientProvider client={queryClient}>
         <NextIntlClientProvider
@@ -135,24 +142,10 @@ function findByClassToken(root: ParentNode, token: string) {
   );
 }
 
-function findClosestWithClasses(element: Element | null, classes: string[]) {
-  let current = element?.parentElement ?? null;
-  while (current) {
-    const hasAll = classes.every((cls) => current.classList.contains(cls));
-    if (hasAll) return current;
-    current = current.parentElement;
-  }
-  return null;
-}
-
-async function flushPromises() {
-  await act(async () => {
-    await Promise.resolve();
-  });
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
+  settings.enableHighConcurrencyMode = false;
+  settings.allowGlobalUsageView = false;
   document.body.innerHTML = "";
   overviewMocks.getOverviewData.mockResolvedValue({ ok: true, data: mockOverviewData });
   activeSessionsMocks.getActiveSessions.mockResolvedValue({ ok: true, data: [] });
@@ -203,18 +196,68 @@ describe("DashboardMain layout classes", () => {
   });
 });
 
+describe("Dashboard panel readiness", () => {
+  test("shows actual metrics and rankings while the chart is pending", async () => {
+    const chart = Promise.withResolvers<{ ok: true; data: UserStatisticsData }>();
+    statisticsMocks.getUserStatistics.mockReturnValueOnce(chart.promise);
+    const { container, unmount } = await renderWithProviders(
+      await DashboardBentoSection({ isAdmin: true })
+    );
+    expect(container.textContent).toContain("Today's Requests");
+    expect(container.textContent).toContain("12");
+    expect(overviewMocks.getOverviewData).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="leaderboard-card"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="statistics-chart-card"]')).toBeNull();
+    await act(async () => chart.resolve({ ok: true, data: mockStatisticsData }));
+    expect(statisticsMocks.getUserStatistics).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[data-testid="statistics-chart-card"]')).toBeTruthy();
+    unmount();
+  });
+
+  test("shows the chart without reporting zero metrics while the overview is pending", async () => {
+    const metrics = Promise.withResolvers<{ ok: true; data: OverviewData }>();
+    overviewMocks.getOverviewData.mockReturnValueOnce(metrics.promise);
+    const { container, unmount } = await renderWithProviders(
+      await DashboardBentoSection({ isAdmin: true })
+    );
+    expect(container.querySelector('[data-testid="statistics-chart-card"]')).toBeTruthy();
+    expect(container.textContent).not.toContain("Today's Requests");
+    await act(async () => metrics.resolve({ ok: true, data: mockOverviewData }));
+    expect(container.textContent).toContain("Today's Requests");
+    unmount();
+  });
+
+  test("a shared dashboard shows rankings without requesting admin metrics or sessions", async () => {
+    settings.allowGlobalUsageView = true;
+    const { container, unmount } = await renderWithProviders(
+      await DashboardBentoSection({ isAdmin: false })
+    );
+    expect(container.querySelector('[data-testid="leaderboard-card"]')).toBeTruthy();
+    expect(container.textContent).not.toContain("Today's Requests");
+    expect(overviewMocks.getOverviewData).not.toHaveBeenCalled();
+    expect(activeSessionsMocks.getActiveSessions).not.toHaveBeenCalled();
+    unmount();
+  });
+
+  test("a private dashboard does not request or render admin data", async () => {
+    const { container, unmount } = await renderWithProviders(
+      await DashboardBentoSection({ isAdmin: false })
+    );
+    expect(container.querySelector('[data-testid="statistics-chart-card"]')).toBeTruthy();
+    expect(container.querySelector('[data-testid="leaderboard-card"]')).toBeNull();
+    expect(overviewMocks.getOverviewData).not.toHaveBeenCalled();
+    expect(activeSessionsMocks.getActiveSessions).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    unmount();
+  });
+});
+
 describe("DashboardBento admin layout", () => {
   test("renders RPM metric and hides live sessions panel in high concurrency mode", async () => {
-    const { container, unmount } = renderWithProviders(
-      <DashboardBento
-        isAdmin={true}
-        currencyCode="USD"
-        allowGlobalUsageView={false}
-        enableHighConcurrencyMode={true}
-        initialStatistics={mockStatisticsData}
-      />
+    settings.enableHighConcurrencyMode = true;
+    const { container, unmount } = await renderWithProviders(
+      await DashboardBentoSection({ isAdmin: true })
     );
-    await flushPromises();
 
     const grid = findByClassToken(container, "lg:grid-cols-3");
     expect(grid).toBeTruthy();
@@ -232,16 +275,9 @@ describe("DashboardBento admin layout", () => {
   });
 
   test("renders active sessions metric and live sessions panel in normal mode", async () => {
-    const { container, unmount } = renderWithProviders(
-      <DashboardBento
-        isAdmin={true}
-        currencyCode="USD"
-        allowGlobalUsageView={false}
-        enableHighConcurrencyMode={false}
-        initialStatistics={mockStatisticsData}
-      />
+    const { container, unmount } = await renderWithProviders(
+      await DashboardBentoSection({ isAdmin: true })
     );
-    await flushPromises();
 
     const grid = findByClassToken(container, "lg:grid-cols-[1fr_1fr_1fr_280px]");
     expect(grid).toBeTruthy();

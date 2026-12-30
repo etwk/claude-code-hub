@@ -431,13 +431,7 @@ export async function getModelPricesPaginated(
  */
 export async function hasPriceTable(): Promise<boolean> {
   try {
-    const session = await getSession();
-
-    if (session && session.user.role === "admin") {
-      const prices = await getModelPrices();
-      return prices.length > 0;
-    }
-
+    // The setup gate only needs existence, never the full catalog, even for admins.
     return await hasAnyPriceRecords();
   } catch (error) {
     logger.error("检查价格表失败:", error);
