@@ -4,6 +4,8 @@ const getSessionMock = vi.fn();
 
 const findProviderByIdMock = vi.fn();
 const findAllProvidersFreshMock = vi.fn();
+const findProviderVisibilityRefsMock = vi.fn();
+const getAllHealthStatusAsyncMock = vi.fn(async () => ({}));
 const getProviderStatisticsMock = vi.fn();
 const createProviderMock = vi.fn();
 const updateProviderMock = vi.fn();
@@ -33,6 +35,7 @@ vi.mock("@/repository/provider", () => ({
   findAllProviders: vi.fn(async () => []),
   findAllProvidersFresh: findAllProvidersFreshMock,
   findProviderById: findProviderByIdMock,
+  findProviderVisibilityRefs: findProviderVisibilityRefsMock,
   getProviderStatistics: getProviderStatisticsMock,
   resetProviderTotalCostResetAt: vi.fn(async () => {}),
   updateProvider: updateProviderMock,
@@ -51,7 +54,7 @@ vi.mock("@/lib/redis/circuit-breaker-config", () => ({
 vi.mock("@/lib/circuit-breaker", () => ({
   clearConfigCache: clearConfigCacheMock,
   clearProviderState: clearProviderStateMock,
-  getAllHealthStatusAsync: vi.fn(async () => ({})),
+  getAllHealthStatusAsync: getAllHealthStatusAsyncMock,
   resetCircuit: vi.fn(),
 }));
 
@@ -414,6 +417,50 @@ describe("Provider Actions - Async Optimization", () => {
         expect(applied.data.applied).toBe(true);
       }
     });
+  });
+
+  it("keeps dashboard and public health visibility distinct without loading provider displays", async () => {
+    const { getProvidersHealthStatus } = await import("@/actions/providers");
+    findProviderVisibilityRefsMock.mockResolvedValue([
+      { id: 11, providerType: "claude" },
+      { id: 22, providerType: "claude-auth" },
+    ]);
+    const closed = {
+      circuitState: "closed",
+      failureCount: 0,
+      lastFailureTime: null,
+      circuitOpenUntil: null,
+    };
+    getAllHealthStatusAsyncMock.mockResolvedValue({ 11: closed, 22: closed, 33: closed });
+    expect(await getProvidersHealthStatus()).toEqual({
+      11: { ...closed, recoveryMinutes: null },
+      22: { ...closed, recoveryMinutes: null },
+    });
+    expect(await getProvidersHealthStatus(false)).toEqual({
+      11: { ...closed, recoveryMinutes: null },
+    });
+    expect(getAllHealthStatusAsyncMock).toHaveBeenLastCalledWith([11, 22], { forceRefresh: true });
+    expect(findProviderVisibilityRefsMock).toHaveBeenCalledTimes(2);
+    expect(findAllProvidersFreshMock).not.toHaveBeenCalled();
+  });
+
+  it("does not return cached dashboard statistics for a subsequently deleted provider", async () => {
+    const { getProviderStatisticsAsync } = await import("@/actions/providers");
+    findProviderVisibilityRefsMock.mockResolvedValue([{ id: 22, providerType: "claude-auth" }]);
+    getProviderStatisticsMock.mockResolvedValue(
+      [11, 22].map((id) => ({
+        id,
+        today_cost: "3.25",
+        today_calls: 2,
+        last_call_time: null,
+        last_call_model: null,
+      }))
+    );
+    expect(await getProviderStatisticsAsync(true)).toEqual({
+      22: { todayCost: "3.25", todayCalls: 2, lastCallTime: null, lastCallModel: null },
+    });
+    expect(findProviderVisibilityRefsMock).toHaveBeenCalledTimes(1);
+    expect(findAllProvidersFreshMock).not.toHaveBeenCalled();
   });
 
   describe("getProviderStatisticsAsync", () => {

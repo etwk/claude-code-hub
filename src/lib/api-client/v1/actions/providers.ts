@@ -43,14 +43,7 @@ export function getProviders(): Promise<ProviderDisplay[]> {
 }
 
 export function getProviderStatisticsAsync(): Promise<ProviderStatisticsMap> {
-  return apiGet("/api/v1/providers?include=statistics", dashboardCompatOptions).then((body) => {
-    const items = unwrapItems(
-      body as { items?: Array<{ id: number; statistics?: ProviderStatisticsMap[number] }> }
-    );
-    return Object.fromEntries(
-      items.flatMap((item) => (item.statistics ? [[item.id, item.statistics]] : []))
-    ) as ProviderStatisticsMap;
-  });
+  return apiGet<ProviderStatisticsMap>("/api/v1/providers/statistics", dashboardCompatOptions);
 }
 
 export function getAvailableProviderGroups(userId?: number): Promise<string[]> {

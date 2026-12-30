@@ -11,6 +11,7 @@ import { db } from "@/drizzle/db";
 import { type ProviderBatchApplyLedgerResult, providers as providersTable } from "@/drizzle/schema";
 import { normalizeAllowedModelRules } from "@/lib/allowed-model-rules";
 import { redactUrlCredentials } from "@/lib/api/v1/_shared/redaction";
+import { HIDDEN_PROVIDER_TYPES } from "@/lib/api/v1/schemas/providers";
 import { emitActionAudit } from "@/lib/audit/emit";
 import { getSession } from "@/lib/auth";
 import { publishProviderCacheInvalidation } from "@/lib/cache/provider-cache";
@@ -78,6 +79,7 @@ import {
   findProviderBatchApplyOperation,
   findProviderBatchUndoOperation,
   findProviderById,
+  findProviderVisibilityRefs,
   getProviderStatistics,
   type ProviderBatchExpectedPreimage,
   type ProviderBatchUpdateGroup,
@@ -422,17 +424,24 @@ export async function getProviders(): Promise<ProviderDisplay[]> {
  * Async get provider statistics data (today cost, call count, last call info)
  * Called independently by frontend, does not block main list loading
  */
-export async function getProviderStatisticsAsync(): Promise<ProviderStatisticsMap> {
+export async function getProviderStatisticsAsync(
+  currentProvidersOnly = false
+): Promise<ProviderStatisticsMap> {
   try {
     const session = await getSession();
     if (session?.user.role !== "admin") return {};
 
     const statistics = await getProviderStatistics();
 
-    // Transform to Record<providerId, stats> format
+    // The statistics cache can outlive a provider deletion. Keep dashboard
+    // statistics scoped to the current list, without loading display records.
+    const currentIds = currentProvidersOnly
+      ? new Set((await findProviderVisibilityRefs()).map(({ id }) => id))
+      : undefined;
     const result: ProviderStatisticsMap = {};
 
     for (const s of statistics) {
+      if (currentIds && !currentIds.has(s.id)) continue;
       let lastCallTimeStr: string | null = null;
       if (s.last_call_time) {
         if (s.last_call_time instanceof Date) {
@@ -1234,19 +1243,20 @@ export async function autoSortProviderPriority(args: {
  * 获取所有供应商的熔断器健康状态
  * 返回格式：{ providerId: { circuitState, failureCount, circuitOpenUntil, ... } }
  */
-export async function getProvidersHealthStatus() {
+export async function getProvidersHealthStatus(includeHiddenProviderTypes = true) {
   try {
     const session = await getSession();
     if (session?.user.role !== "admin") {
       return {};
     }
 
-    const providerIds = await findAllProvidersFresh().then((providers) =>
-      providers.map((p) => p.id)
+    const providerRefs = await findProviderVisibilityRefs();
+    const healthStatus = await getAllHealthStatusAsync(
+      providerRefs.map(({ id }) => id),
+      {
+        forceRefresh: true,
+      }
     );
-    const healthStatus = await getAllHealthStatusAsync(providerIds, {
-      forceRefresh: true,
-    });
 
     // 转换为前端友好的格式
     const enrichedStatus: Record<
@@ -1260,8 +1270,11 @@ export async function getProvidersHealthStatus() {
       }
     > = {};
 
-    Object.entries(healthStatus).forEach(([providerId, health]) => {
-      enrichedStatus[Number(providerId)] = {
+    for (const { id, providerType } of providerRefs) {
+      if (!includeHiddenProviderTypes && HIDDEN_PROVIDER_TYPES.has(providerType as never)) continue;
+      const health = healthStatus[id];
+      if (!health) continue;
+      enrichedStatus[id] = {
         circuitState: health.circuitState,
         failureCount: health.failureCount,
         lastFailureTime: health.lastFailureTime,
@@ -1270,7 +1283,7 @@ export async function getProvidersHealthStatus() {
           ? Math.ceil((health.circuitOpenUntil - Date.now()) / 60000)
           : null,
       };
-    });
+    }
 
     return enrichedStatus;
   } catch (error) {

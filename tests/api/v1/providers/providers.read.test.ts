@@ -177,10 +177,10 @@ describe("v1 providers read endpoints", () => {
     ]);
     getProviderStatisticsAsyncMock.mockResolvedValue({});
     getUnmaskedProviderKeyMock.mockResolvedValue({ ok: true, data: { key: "sk-real-secret" } });
-    getProvidersHealthStatusMock.mockResolvedValue({
+    getProvidersHealthStatusMock.mockImplementation(async (includeHidden: boolean) => ({
       1: { circuitState: "closed", failureCount: 0 },
-      2: { circuitState: "open", failureCount: 10 },
-    });
+      ...(includeHidden ? { 2: { circuitState: "open", failureCount: 10 } } : {}),
+    }));
     resetProviderCircuitMock.mockResolvedValue({ ok: true });
     resetProviderTotalUsageMock.mockResolvedValue({ ok: true });
     batchResetProviderCircuitsMock.mockResolvedValue({ ok: true, data: { resetCount: 1 } });
@@ -333,6 +333,35 @@ describe("v1 providers read endpoints", () => {
       expect(item).not.toHaveProperty("statistics");
     }
     expect(getProviderStatisticsAsyncMock).not.toHaveBeenCalled();
+  });
+
+  test("loads dashboard statistics without materializing provider display records", async () => {
+    const statistics = {
+      2: { todayCost: "12.34", todayCalls: 5, lastCallTime: null, lastCallModel: null },
+    };
+    getProviderStatisticsAsyncMock.mockResolvedValue(statistics);
+    const pathname = "/api/v1/providers/statistics";
+    const headers = { Authorization: "Bearer admin-token", [DASHBOARD_COMPAT_HEADER]: "1" };
+    const dashboard = await callV1Route({ method: "GET", pathname, headers });
+    expect(dashboard.response.status).toBe(200);
+    expect(dashboard.json).toEqual(statistics);
+
+    const publicRequest = await callV1Route({
+      method: "GET",
+      pathname,
+      headers: { Authorization: "Bearer admin-token" },
+    });
+    expect(publicRequest.response.status).toBe(404);
+
+    validateAuthTokenMock.mockResolvedValueOnce({
+      ...adminSession,
+      user: { ...adminSession.user, role: "user" },
+    });
+    const nonAdmin = await callV1Route({ method: "GET", pathname, headers });
+    expect(nonAdmin.response.status).toBe(403);
+    expect(getProviderStatisticsAsyncMock).toHaveBeenCalledTimes(1);
+    expect(getProviderStatisticsAsyncMock).toHaveBeenCalledWith(true);
+    expect(getProvidersMock).not.toHaveBeenCalled();
   });
 
   test("searches providers and filters hidden provider types", async () => {
@@ -719,7 +748,16 @@ describe("v1 providers read endpoints", () => {
     });
     expect(health.response.status).toBe(200);
     expect(health.json).toEqual({ "1": { circuitState: "closed", failureCount: 0 } });
-    expect(getProvidersHealthStatusMock).toHaveBeenCalled();
+    const dashboardHealth = await callV1Route({
+      method: "GET",
+      pathname: "/api/v1/providers/health",
+      headers: { Authorization: "Bearer admin-token", [DASHBOARD_COMPAT_HEADER]: "1" },
+    });
+    expect(dashboardHealth.json).toEqual({
+      1: { circuitState: "closed", failureCount: 0 },
+      2: { circuitState: "open", failureCount: 10 },
+    });
+    expect(getProvidersMock).not.toHaveBeenCalled();
 
     const resetCircuit = await callV1Route({
       method: "POST",

@@ -1,12 +1,11 @@
 import { Info } from "lucide-react";
 import { getTranslations } from "next-intl/server";
 import { Suspense } from "react";
-import { getUserLimitUsage, getUsersBatch } from "@/actions/users";
+import { getUsersBatch } from "@/actions/users";
 import { QuotaToolbar } from "@/components/quota/quota-toolbar";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Link, redirect } from "@/i18n/routing";
 import { getSession } from "@/lib/auth";
-import { mapWithConcurrency } from "@/lib/provider-balance/concurrency";
 import { resolveKeyCostResetAt } from "@/lib/rate-limit/cost-reset-utils";
 import { sumKeyTotalCostBatchByIds, sumUserTotalCostBatch } from "@/repository/statistics";
 import { getSystemSettings } from "@/repository/system-config";
@@ -14,14 +13,10 @@ import type { UserDisplay } from "@/types/user";
 import { UsersQuotaSkeleton } from "../_components/users-quota-skeleton";
 import type { UserKeyWithUsage, UserQuotaWithUsage } from "./_components/types";
 import { UsersQuotaClient } from "./_components/users-quota-client";
+import { getUserQuotaSnapshots } from "./_lib/get-user-quota-snapshots";
 
 // Force dynamic rendering (this page needs real-time data and auth)
 export const dynamic = "force-dynamic";
-
-// Per-user limit usage still issues a few sequential queries per user, so cap
-// how many users are in flight at once. An unbounded Promise.all over all
-// users can exceed the database pool admission limit (issue #1511).
-const USER_QUOTA_QUERY_CONCURRENCY = 6;
 
 async function getUsersWithQuotas(): Promise<UserQuotaWithUsage[]> {
   const collectedUsers: UserDisplay[] = [];
@@ -72,10 +67,8 @@ async function getUsersWithQuotas(): Promise<UserQuotaWithUsage[]> {
     }
   }
 
-  // Total costs are batched aggregations; per-user limit usage runs with
-  // bounded concurrency instead of an N-way fan-out.
-  const [quotaResults, userCostMap, keyCostMap] = await Promise.all([
-    mapWithConcurrency(users, USER_QUOTA_QUERY_CONCURRENCY, (u) => getUserLimitUsage(u.id)),
+  const [quotas, userCostMap, keyCostMap] = await Promise.all([
+    getUserQuotaSnapshots(users),
     sumUserTotalCostBatch(
       allUserIds,
       Infinity,
@@ -88,9 +81,7 @@ async function getUsersWithQuotas(): Promise<UserQuotaWithUsage[]> {
     ),
   ]);
 
-  return users.map((user, idx) => {
-    const quotaResult = quotaResults[idx];
-
+  return users.map((user) => {
     const keysWithUsage: UserKeyWithUsage[] = user.keys.map((key) => ({
       id: key.id,
       name: key.name,
@@ -116,7 +107,7 @@ async function getUsersWithQuotas(): Promise<UserQuotaWithUsage[]> {
       expiresAt: user.expiresAt ?? null,
       providerGroup: user.providerGroup,
       tags: user.tags,
-      quota: quotaResult.ok ? quotaResult.data : null,
+      quota: quotas.get(user.id) ?? null,
       limit5hUsd: user.limit5hUsd ?? null,
       limitWeeklyUsd: user.limitWeeklyUsd ?? null,
       limitMonthlyUsd: user.limitMonthlyUsd ?? null,

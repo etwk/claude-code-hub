@@ -43,6 +43,7 @@ import {
   createProvider,
   deleteProvider,
   fetchProviderUpstreamModels,
+  getDashboardProviderStatistics,
   getProvider,
   getProviderBalancesBatch,
   getProviderLimit,
@@ -158,6 +159,9 @@ providersRouter.openapi(
   }),
   listProviders as never
 );
+
+// Internal dashboard projection; the public list expansion remains unchanged.
+providersRouter.get("/providers/statistics", requireAuth("admin"), getDashboardProviderStatistics);
 
 providersRouter.openapi(
   createRoute({

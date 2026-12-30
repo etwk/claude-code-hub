@@ -191,6 +191,17 @@ describe("v1 action compatibility client", () => {
     });
   });
 
+  test("reads dashboard statistics separately from the list", async () => {
+    const statistics = {
+      2: { todayCost: "12.34", todayCalls: 5, lastCallTime: null, lastCallModel: null },
+    };
+    getMock.mockResolvedValue(statistics);
+    await expect(providers.getProviderStatisticsAsync()).resolves.toEqual(statistics);
+    expect(getMock).toHaveBeenCalledExactlyOnceWith("/api/v1/providers/statistics", {
+      headers: { [DASHBOARD_COMPAT_HEADER]: "1" },
+    });
+  });
+
   test("maps my-usage IP lookup to the v1 self-scoped endpoint", async () => {
     getMock.mockResolvedValue({ status: "success", ip: "203.0.113.1" });
 

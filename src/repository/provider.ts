@@ -564,6 +564,14 @@ export async function findAllProviders(): Promise<Provider[]> {
   return getCachedProviders(findAllProvidersFresh);
 }
 
+// Fresh membership for admin health/statistics without loading provider settings or secrets.
+export async function findProviderVisibilityRefs() {
+  return db
+    .select({ id: providers.id, providerType: providers.providerType })
+    .from(providers)
+    .where(isNull(providers.deletedAt));
+}
+
 export async function findProviderById(id: number): Promise<Provider | null> {
   const [provider] = await db
     .select({

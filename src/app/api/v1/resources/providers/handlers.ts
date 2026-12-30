@@ -1,5 +1,6 @@
 import type { Context } from "hono";
 import { z } from "zod";
+import { getProviderStatisticsAsync, getProvidersHealthStatus } from "@/actions/providers";
 import type { ActionResult } from "@/actions/types";
 import { hasLegacyRedactedWritePlaceholders } from "@/lib/api/legacy-action-sanitizers";
 import { callAction } from "@/lib/api/v1/_shared/action-bridge";
@@ -81,13 +82,7 @@ export async function listProviders(c: Context): Promise<Response> {
 
   let statisticsMap: ProviderStatisticsMap | undefined;
   if (query.data.include === "statistics") {
-    const providerActions = await import("@/actions/providers");
-    const statsResult = await callAction(
-      c,
-      providerActions.getProviderStatisticsAsync,
-      [] as never[],
-      c.get("auth")
-    );
+    const statsResult = await callAction(c, getProviderStatisticsAsync, [], c.get("auth"));
     if (!statsResult.ok) return actionError(c, statsResult);
     statisticsMap = statsResult.data;
   }
@@ -233,19 +228,22 @@ export async function revealProviderKey(c: Context): Promise<Response> {
   return jsonResponse(result.data, { headers: withNoStoreHeaders() });
 }
 
-export async function getProvidersHealth(c: Context): Promise<Response> {
-  const providerActions = await import("@/actions/providers");
-  const result = await callAction(c, providerActions.getProvidersHealthStatus, [], c.get("auth"));
+export async function getDashboardProviderStatistics(c: Context): Promise<Response> {
+  if (!isDashboardCompatRequest(c)) return providerNotFound(c);
+  const result = await callAction(c, getProviderStatisticsAsync, [true] as never[], c.get("auth"));
   if (!result.ok) return actionError(c, result);
+  return jsonResponse(result.data);
+}
 
-  const visibleProviders = await loadVisibleProviders(c);
-  if (visibleProviders instanceof Response) return visibleProviders;
-  const visibleIds = new Set(visibleProviders.map((provider) => String(provider.id)));
-  return jsonResponse(
-    Object.fromEntries(
-      Object.entries(result.data as Record<string, unknown>).filter(([id]) => visibleIds.has(id))
-    )
+export async function getProvidersHealth(c: Context): Promise<Response> {
+  const result = await callAction(
+    c,
+    getProvidersHealthStatus,
+    [isDashboardCompatRequest(c)] as never[],
+    c.get("auth")
   );
+  if (!result.ok) return actionError(c, result);
+  return jsonResponse(result.data);
 }
 
 export async function resetProviderCircuit(c: Context): Promise<Response> {
