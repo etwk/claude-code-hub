@@ -13,11 +13,7 @@ import { getUserStatistics } from "@/lib/api-client/v1/actions/statistics";
 import type { CurrencyCode } from "@/lib/utils";
 import { cn } from "@/lib/utils";
 import { formatCurrency } from "@/lib/utils/currency";
-import type {
-  LeaderboardEntry,
-  ModelLeaderboardEntry,
-  ProviderLeaderboardEntry,
-} from "@/repository/leaderboard";
+import type { DashboardRankingsData } from "@/repository/leaderboard";
 import type { ActiveSessionInfo } from "@/types/session";
 import type { TimeRange, UserStatisticsData } from "@/types/statistics";
 import { DEFAULT_TIME_RANGE } from "@/types/statistics";
@@ -43,14 +39,6 @@ interface DashboardBentoProps {
   initialOverview?: Promise<OverviewData | undefined>;
 }
 
-interface LeaderboardData {
-  id: string | number;
-  name: string;
-  totalRequests: number;
-  totalTokens: number;
-  totalCost: number;
-}
-
 async function fetchOverviewData(): Promise<OverviewData> {
   const result = await getOverviewData();
   if (!result.ok) throw new Error(result.error || "Failed to fetch overview");
@@ -69,38 +57,12 @@ async function fetchStatistics(timeRange: TimeRange): Promise<UserStatisticsData
   return result.data;
 }
 
-async function fetchLeaderboard(scope: "user" | "provider" | "model"): Promise<LeaderboardData[]> {
-  const res = await fetch(`/api/leaderboard?period=daily&scope=${scope}`, {
+async function fetchDashboardRankings(): Promise<DashboardRankingsData> {
+  const res = await fetch("/api/leaderboard?period=daily&scope=dashboard", {
     credentials: "include",
   });
-  if (!res.ok) throw new Error("Failed to fetch leaderboard");
-  const data = await res.json();
-
-  if (scope === "user") {
-    return (data as LeaderboardEntry[]).map((item) => ({
-      id: `user-${item.userId}`,
-      name: item.userName ?? "",
-      totalRequests: item.totalRequests ?? 0,
-      totalTokens: item.totalTokens ?? 0,
-      totalCost: item.totalCost ?? 0,
-    }));
-  }
-  if (scope === "provider") {
-    return (data as ProviderLeaderboardEntry[]).map((item) => ({
-      id: `provider-${item.providerId}`,
-      name: item.providerName ?? "",
-      totalRequests: item.totalRequests ?? 0,
-      totalTokens: item.totalTokens ?? 0,
-      totalCost: item.totalCost ?? 0,
-    }));
-  }
-  return (data as ModelLeaderboardEntry[]).map((item) => ({
-    id: `model-${item.model}`,
-    name: item.model ?? "",
-    totalRequests: item.totalRequests ?? 0,
-    totalTokens: item.totalTokens ?? 0,
-    totalCost: item.totalCost ?? 0,
-  }));
+  if (!res.ok) throw new Error("Failed to fetch dashboard rankings");
+  return res.json();
 }
 
 function formatResponseTime(ms: number): string {
@@ -190,28 +152,9 @@ function DashboardRankings({
     enabled: isAdmin && !enableHighConcurrencyMode,
   });
 
-  // Leaderboards
-  const { data: userLeaderboard = [], isLoading: userLeaderboardLoading } = useQuery<
-    LeaderboardData[]
-  >({
-    queryKey: ["leaderboard", "user"],
-    queryFn: () => fetchLeaderboard("user"),
-    staleTime: 60_000,
-  });
-
-  const { data: providerLeaderboard = [], isLoading: providerLeaderboardLoading } = useQuery<
-    LeaderboardData[]
-  >({
-    queryKey: ["leaderboard", "provider"],
-    queryFn: () => fetchLeaderboard("provider"),
-    staleTime: 60_000,
-  });
-
-  const { data: modelLeaderboard = [], isLoading: modelLeaderboardLoading } = useQuery<
-    LeaderboardData[]
-  >({
-    queryKey: ["leaderboard", "model"],
-    queryFn: () => fetchLeaderboard("model"),
+  const { data: rankings, isLoading: rankingsLoading } = useQuery({
+    queryKey: ["leaderboard", "dashboard"],
+    queryFn: fetchDashboardRankings,
     staleTime: 60_000,
   });
 
@@ -236,9 +179,9 @@ function DashboardRankings({
     >
       <LeaderboardCard
         title={tl("userRankings")}
-        entries={userLeaderboard}
+        entries={rankings?.user ?? []}
         currencyCode={currencyCode}
-        isLoading={userLeaderboardLoading}
+        isLoading={rankingsLoading}
         emptyText={tl("noData")}
         viewAllHref="/dashboard/leaderboard"
         maxItems={3}
@@ -246,9 +189,9 @@ function DashboardRankings({
       />
       <LeaderboardCard
         title={tl("providerRankings")}
-        entries={providerLeaderboard}
+        entries={rankings?.provider ?? []}
         currencyCode={currencyCode}
-        isLoading={providerLeaderboardLoading}
+        isLoading={rankingsLoading}
         emptyText={tl("noData")}
         viewAllHref="/dashboard/leaderboard"
         maxItems={3}
@@ -256,9 +199,9 @@ function DashboardRankings({
       />
       <LeaderboardCard
         title={tl("modelRankings")}
-        entries={modelLeaderboard}
+        entries={rankings?.model ?? []}
         currencyCode={currencyCode}
-        isLoading={modelLeaderboardLoading}
+        isLoading={rankingsLoading}
         emptyText={tl("noData")}
         viewAllHref="/dashboard/leaderboard"
         maxItems={3}

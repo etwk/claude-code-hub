@@ -7,9 +7,11 @@ export default createTestRunnerConfig({
   fileParallelism: false,
   testFiles: [
     "tests/integration/usage-ledger.test.ts",
+    "tests/integration/dashboard-rankings-postgres.test.ts",
     "tests/integration/session-identity-postgres.test.ts",
     "tests/integration/my-usage-imported-ledger.test.ts",
     "tests/integration/rolling-cost-redis.test.ts",
+    "tests/integration/read-cache-redis.test.ts",
     "tests/integration/lease-settlement-redis.test.ts",
     "tests/integration/session-binding-versioning-redis.test.ts",
     "tests/integration/session-concurrency-redis.test.ts",

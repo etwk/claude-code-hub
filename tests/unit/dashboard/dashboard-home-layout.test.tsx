@@ -154,7 +154,7 @@ beforeEach(() => {
     "fetch",
     vi.fn(async () => ({
       ok: true,
-      json: async () => [],
+      json: async () => ({ user: [], provider: [], model: [] }),
     }))
   );
 });
@@ -234,6 +234,7 @@ describe("Dashboard panel readiness", () => {
     );
     expect(container.querySelector('[data-testid="leaderboard-card"]')).toBeTruthy();
     expect(container.textContent).not.toContain("Today's Requests");
+    expect(fetch).toHaveBeenCalledTimes(1);
     expect(overviewMocks.getOverviewData).not.toHaveBeenCalled();
     expect(activeSessionsMocks.getActiveSessions).not.toHaveBeenCalled();
     unmount();
