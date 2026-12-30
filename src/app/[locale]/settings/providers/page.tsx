@@ -1,14 +1,15 @@
 import { BarChart3 } from "lucide-react";
 import { getTranslations } from "next-intl/server";
-import { getProviders } from "@/actions/providers";
 import { Section } from "@/components/section";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/i18n/routing";
 import { getSession } from "@/lib/auth";
 import { SettingsPageHeader } from "../_components/settings-page-header";
 import { AutoSortPriorityDialog } from "./_components/auto-sort-priority-dialog";
-import { DispatchSimulatorDialog } from "./_components/dispatch-simulator-dialog";
-import { ProviderManagerLoader } from "./_components/provider-manager-loader";
+import {
+  DispatchSimulatorLoader,
+  ProviderManagerLoader,
+} from "./_components/provider-manager-loader";
 import { ReclusterVendorsDialog } from "./_components/recluster-vendors-dialog";
 import { SchedulingRulesDialog } from "./_components/scheduling-rules-dialog";
 
@@ -22,7 +23,6 @@ export default async function SettingsProvidersPage({
   const { locale } = await params;
   const t = await getTranslations({ locale, namespace: "settings" });
   const session = await getSession();
-  const providers = await getProviders();
 
   return (
     <>
@@ -42,7 +42,7 @@ export default async function SettingsProvidersPage({
             <AutoSortPriorityDialog />
             <ReclusterVendorsDialog />
             <SchedulingRulesDialog />
-            <DispatchSimulatorDialog providers={providers} />
+            <DispatchSimulatorLoader />
           </>
         }
       >

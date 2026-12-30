@@ -38,9 +38,13 @@ import type { ProviderDisplay } from "@/types/provider";
 
 interface DispatchSimulatorDialogProps {
   providers: ProviderDisplay[];
+  providersLoading?: boolean;
 }
 
-export function DispatchSimulatorDialog({ providers }: DispatchSimulatorDialogProps) {
+export function DispatchSimulatorDialog({
+  providers,
+  providersLoading = false,
+}: DispatchSimulatorDialogProps) {
   const t = useTranslations("settings.providers.dispatchSimulator");
 
   const [open, setOpen] = useState(false);
@@ -111,7 +115,7 @@ export function DispatchSimulatorDialog({ providers }: DispatchSimulatorDialogPr
   return (
     <Sheet open={open} onOpenChange={handleOpenChange}>
       <SheetTrigger asChild>
-        <Button variant="outline" size="sm">
+        <Button variant="outline" size="sm" disabled={providersLoading}>
           <FlaskConical className="h-4 w-4" />
           {t("button")}
         </Button>

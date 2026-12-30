@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { queryOptions, useQuery } from "@tanstack/react-query";
 import {
   getProviderStatisticsAsync,
   getProviders,
@@ -9,10 +9,24 @@ import {
 } from "@/lib/api-client/v1/actions/providers";
 import { getSystemSettings } from "@/lib/api-client/v1/actions/system-config";
 import type { CurrencyCode } from "@/lib/utils/currency";
-import type { ProviderDisplay, ProviderStatisticsMap } from "@/types/provider";
+import type { ProviderStatisticsMap } from "@/types/provider";
 import type { User } from "@/types/user";
 import { AddProviderDialog } from "./add-provider-dialog";
+import { DispatchSimulatorDialog } from "./dispatch-simulator-dialog";
 import { ProviderManager } from "./provider-manager";
+
+// Both consumers observe the same request and invalidation after edits.
+const providerListQuery = queryOptions({
+  queryKey: ["providers"],
+  queryFn: getProviders,
+  refetchOnWindowFocus: false,
+  staleTime: 30_000,
+});
+
+export function DispatchSimulatorLoader() {
+  const { data: providers = [], isLoading } = useQuery(providerListQuery);
+  return <DispatchSimulatorDialog providers={providers} providersLoading={isLoading} />;
+}
 
 interface ProviderManagerLoaderProps {
   currentUser?: User;
@@ -27,12 +41,7 @@ function ProviderManagerLoaderContent({
     data: providers = [],
     isLoading: isProvidersLoading,
     isFetching: isProvidersFetching,
-  } = useQuery<ProviderDisplay[]>({
-    queryKey: ["providers"],
-    queryFn: getProviders,
-    refetchOnWindowFocus: false,
-    staleTime: 30_000,
-  });
+  } = useQuery(providerListQuery);
 
   const {
     data: healthStatus = {} as ProviderHealthStatus,

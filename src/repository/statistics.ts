@@ -4,7 +4,7 @@ import { fromZonedTime } from "date-fns-tz";
 import type { SQL } from "drizzle-orm";
 import { and, eq, gte, inArray, isNull, lt, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
-import { keys, messageRequest, usageCostHourly, usageLedger } from "@/drizzle/schema";
+import { keys, messageRequest, usageCostHourly, usageLedger, users } from "@/drizzle/schema";
 import { TTLMap } from "@/lib/cache/ttl-map";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import type {
@@ -763,6 +763,57 @@ export async function sumUserCostInTimeRange(
   endTime: Date
 ): Promise<number> {
   return Number(await sumLedgerCostInTimeRange("user", userId, startTime, endTime));
+}
+
+export interface UserCostWindow {
+  userId: number;
+  startTime: Date;
+  endTime: Date;
+}
+
+/** Sum one window per user in one statement. Deleted users have no result. */
+export async function sumUserCostInTimeRangeBatch(
+  windows: readonly UserCostWindow[]
+): Promise<Map<number, number>> {
+  if (windows.length === 0) return new Map();
+  const values = windows.map(
+    ({ userId, startTime, endTime }) =>
+      sql`(${userId}::int, ${startTime.toISOString()}::timestamptz, ${endTime.toISOString()}::timestamptz)`
+  );
+  // Use rollups only for complete UTC hours; the ledger supplies at most two
+  // partial edges per user. Clamp the tail to the end of the first edge so a
+  // window entirely within one hour never counts any charge twice.
+  const rows = await db.execute(sql`
+    WITH bounds AS (
+      SELECT w.*,
+        CASE WHEN w.starts_at = date_trunc('hour', w.starts_at, 'UTC') THEN w.starts_at
+          ELSE date_trunc('hour', w.starts_at, 'UTC') + interval '1 hour' END AS full_start,
+        date_trunc('hour', w.ends_at, 'UTC') AS full_end
+      FROM (VALUES ${sql.join(values, sql`, `)}) AS w(user_id, starts_at, ends_at)
+      JOIN ${users} ON ${users.id} = w.user_id AND ${users.deletedAt} IS NULL
+    )
+    SELECT b.user_id, totals.cost
+    FROM bounds b
+    CROSS JOIN LATERAL (
+      SELECT COALESCE(SUM(charges.cost_usd), 0) AS cost
+      FROM (
+        SELECT ${usageCostHourly.costUsd} FROM ${usageCostHourly}
+        WHERE ${usageCostHourly.scope} = 'user' AND ${usageCostHourly.owner} = b.user_id::text
+          AND ${usageCostHourly.bucket} >= b.full_start AND ${usageCostHourly.bucket} < b.full_end
+        UNION ALL
+        SELECT ${usageLedger.costUsd} FROM ${usageLedger}
+        WHERE ${usageLedger.userId} = b.user_id AND ${LEDGER_BILLING_CONDITION}
+          AND ${usageLedger.createdAt} >= b.starts_at
+          AND ${usageLedger.createdAt} < LEAST(b.full_start, b.ends_at)
+        UNION ALL
+        SELECT ${usageLedger.costUsd} FROM ${usageLedger}
+        WHERE ${usageLedger.userId} = b.user_id AND ${LEDGER_BILLING_CONDITION}
+          AND ${usageLedger.createdAt} >= GREATEST(b.full_end, b.full_start)
+          AND ${usageLedger.createdAt} < b.ends_at
+      ) charges
+    ) totals
+  `);
+  return new Map(Array.from(rows, (row) => [Number(row.user_id), Number(row.cost)]));
 }
 
 /**

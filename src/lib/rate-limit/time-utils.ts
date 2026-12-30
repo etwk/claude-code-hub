@@ -265,6 +265,24 @@ export async function getResetInfoWithMode(
   return getResetInfo(period, resetTime);
 }
 
+/** Snapshot window for the admin quota display; does not drive enforcement. */
+export function getDailyQuotaDisplayWindow(
+  now: Date,
+  resetTime: string,
+  mode: DailyResetMode,
+  timezone: string
+): TimeRange & { resetAt?: Date } {
+  if (mode === "rolling") {
+    return { startTime: new Date(now.getTime() - 24 * 60 * 60 * 1000), endTime: now };
+  }
+  const normalized = normalizeResetTime(resetTime);
+  return {
+    startTime: getCustomDailyResetTime(now, normalized, timezone),
+    endTime: now,
+    resetAt: getNextDailyResetTime(now, normalized, timezone),
+  };
+}
+
 function getCustomDailyResetTime(now: Date, resetTime: string, timezone: string): Date {
   const { hours, minutes } = parseResetTime(resetTime);
   const zonedNow = toZonedTime(now, timezone);

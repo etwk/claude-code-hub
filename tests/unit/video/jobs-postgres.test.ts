@@ -367,6 +367,52 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
     }
   });
 
+  test("loads 2,000 admin quota rows in four statements with user-specific resets", async () => {
+    const { getUserQuotaSnapshots } = await import(
+      "@/app/[locale]/dashboard/quotas/users/_lib/get-user-quota-snapshots"
+    );
+    await sql`INSERT INTO users (id, name, deleted_at)
+      SELECT id, 'quota ' || id, CASE WHEN id = 2100 THEN now() END FROM generate_series(101, 2100) id`;
+    await sql`INSERT INTO usage_ledger
+      (request_id, user_id, key, provider_id, final_provider_id, created_at, cost_usd, blocked_by, is_replay)
+      SELECT -(id * 10 + n), id, 'first', 1, 1, '2025-02-01 10:00Z'::timestamptz + delta,
+        cost, blocked_by, replay
+      FROM generate_series(101, 2100) id CROSS JOIN (VALUES
+        (1, interval '5 min', 1, NULL::varchar, false),
+        (2, interval '30 min', 2, NULL, false),
+        (3, interval '2 hour 11 min', 4, NULL, false),
+        (4, interval '50 min', 8, 'quota', false),
+        (5, interval '91 min', 16, NULL, true)
+      ) AS v(n, delta, cost, blocked_by, replay)`;
+    const quotaUsers = Array.from({ length: 2000 }, (_, i) => ({
+      id: i + 101,
+      rpm: null,
+      dailyQuota: 10,
+      dailyResetTime: "10:15",
+      dailyResetMode: "fixed" as const,
+      costResetAt: i % 2 === 0 ? new Date("2025-02-01T10:45:00Z") : null,
+    }));
+    // Fixed window starts at 10:15 or 10:45 and ends before the 12:11 charge.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2025-02-01T12:10:00Z"));
+    try {
+      capturedQueries = [];
+      const snapshots = await getUserQuotaSnapshots(quotaUsers);
+      expect(capturedQueries.filter((query) => query.includes("CROSS JOIN LATERAL"))).toHaveLength(
+        4
+      );
+      expect(snapshots.size).toBe(1999);
+      for (const { id, costResetAt } of quotaUsers.slice(0, -1)) {
+        expect(snapshots.get(id)?.dailyCost.current).toBe(costResetAt ? 0 : 2);
+      }
+      expect(snapshots.has(2100)).toBe(false);
+    } finally {
+      capturedQueries = undefined;
+      vi.useRealTimers();
+      await sql`DELETE FROM users WHERE id BETWEEN 101 AND 2100`;
+    }
+  });
+
   test("keeps exact charges at both partial-hour edges and at overlapping resets", async () => {
     // Use the isolated database, including the real ledger and rollup triggers.
     const stats = await import("@/repository/statistics");
@@ -407,6 +453,27 @@ describe.skipIf(!hasPostgres)("video jobs on isolated PostgreSQL", () => {
       ])
     );
     const later = new Date("2025-01-01T10:45:00Z");
+    for (const [startTime, endTime, expected] of [
+      [start, end, 30],
+      [start, later, 2],
+      [later, middle, 4],
+      [middle, new Date("2025-01-01T12:00Z"), 8],
+      [start, start, 0],
+      [end, start, 0],
+    ] as const) {
+      const batched = await stats.sumUserCostInTimeRangeBatch([
+        { userId: 1, startTime, endTime },
+        { userId: 2, startTime, endTime },
+        { userId: 999, startTime, endTime },
+      ]);
+      expect(batched).toEqual(
+        new Map([
+          [1, expected],
+          [2, 0],
+        ])
+      );
+      expect(batched.get(1)).toBe(await stats.sumUserCostInTimeRange(1, startTime, endTime));
+    }
     const costs = await sumLedgerQuotaCosts("key", "first", [
       { start, end },
       { start, end: later },
