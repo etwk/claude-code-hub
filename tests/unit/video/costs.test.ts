@@ -49,13 +49,15 @@ vi.mock("@/lib/rate-limit", () => ({
     getFixed5hOrdinaryCost: vi.fn(),
     restoreFixed5hCost: vi.fn(),
     checkTotalCostLimit: vi.fn(async () => ({ allowed: true })),
-    checkCostLimitsWithLease: vi.fn(async () => ({ allowed: true })),
+    checkKeyUserCostLimitsWithLease: vi.fn(async () => ({ allowed: true })),
     checkAndTrackKeyUserSession: vi.fn(async () => ({ allowed: true })),
     trackCost: vi.fn(),
     settleLeaseBudgets: vi.fn(),
   },
 }));
-vi.mock("@/lib/logger", () => ({ logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }));
+vi.mock("@/lib/logger", () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
 
 const now = new Date("2026-03-19T12:00:00Z");
 const resets = { dailyResetTime: "00:00", dailyResetMode: "fixed", limit5hResetMode: "rolling" };
@@ -655,6 +657,7 @@ describe("video reservation budgets", () => {
       limitType: "usd_monthly",
       currentUsage: 9,
     });
+    expect(RateLimitService.checkKeyUserCostLimitsWithLease).toHaveBeenCalledTimes(1);
     actor.key.limitMonthlyUsd = 10;
     await expect(ProxyRateLimitGuard.ensure(session)).rejects.toMatchObject({
       limitType: "usd_total",

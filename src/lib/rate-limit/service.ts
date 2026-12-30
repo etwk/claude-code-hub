@@ -91,9 +91,15 @@ import {
   sumUserTotalCost,
 } from "@/repository/statistics";
 import { clipStartByResetAt, resolveUser5hCostResetAt } from "./cost-reset-utils";
-import { fixed5hResetFenceKey, type LeaseWindowType, sharedFixed5hExpiry } from "./lease";
+import {
+  fixed5hResetFenceKey,
+  LeaseWindow,
+  type LeaseWindowType,
+  sharedFixed5hExpiry,
+} from "./lease";
 import {
   type DecrementLeaseBudgetResult,
+  type GetCostLeaseParams,
   LeaseService,
   parseFixed5hUsage,
   type SettleLeaseBudgetsParams,
@@ -126,6 +132,54 @@ interface CostLimit {
   name: string;
   resetTime?: string; // 自定义重置时间（仅 daily + fixed 模式使用，格式 "HH:mm"）
   resetMode?: DailyResetMode; // 5h/daily 限额重置模式
+}
+
+interface CostLeaseLimits {
+  limit_5h_usd: number | null;
+  limit_5h_reset_mode?: DailyResetMode;
+  limit_daily_usd: number | null;
+  daily_reset_time?: string;
+  daily_reset_mode?: DailyResetMode;
+  limit_weekly_usd: number | null;
+  limit_monthly_usd: number | null;
+  cost_reset_at?: Date | null;
+  limit_5h_cost_reset_at?: Date | null;
+}
+
+function configuredLeaseCheck<EntityType extends GetCostLeaseParams["entityType"]>(
+  entityId: number,
+  entityType: EntityType,
+  window: LeaseWindowType,
+  limits: CostLeaseLimits
+): GetCostLeaseParams<EntityType> | null {
+  const limitAmount = limits[`limit_${window}_usd`];
+  if (!limitAmount || limitAmount <= 0) return null;
+
+  const resetMode =
+    window === "5h"
+      ? (limits.limit_5h_reset_mode ?? "rolling")
+      : window === "daily"
+        ? (limits.daily_reset_mode ?? "fixed")
+        : "fixed";
+
+  return {
+    entityType,
+    entityId,
+    window,
+    limitAmount,
+    resetMode,
+    resetTime: window === "daily" ? normalizeResetTime(limits.daily_reset_time) : "00:00",
+    costResetAt:
+      entityType === "user" && window === "5h" && resetMode === "rolling"
+        ? resolveUser5hCostResetAt(limits.cost_reset_at, limits.limit_5h_cost_reset_at)
+        : limits.cost_reset_at,
+  };
+}
+
+function leaseLimitReason(check: GetCostLeaseParams, currentUsage: number): string {
+  const typeName =
+    check.entityType === "key" ? "Key" : check.entityType === "provider" ? "Provider" : "User";
+  return `${typeName} ${check.window} cost limit reached (usage: ${currentUsage.toFixed(4)}/${check.limitAmount.toFixed(4)})`;
 }
 
 /**
@@ -1970,104 +2024,18 @@ export class RateLimitService {
   static async checkCostLimitsWithLease(
     entityId: number,
     entityType: "key" | "user" | "provider",
-    limits: {
-      limit_5h_usd: number | null;
-      limit_5h_reset_mode?: DailyResetMode;
-      limit_daily_usd: number | null;
-      daily_reset_time?: string;
-      daily_reset_mode?: DailyResetMode;
-      limit_weekly_usd: number | null;
-      limit_monthly_usd: number | null;
-      cost_reset_at?: Date | null;
-      limit_5h_cost_reset_at?: Date | null;
-    }
+    limits: CostLeaseLimits
   ): Promise<{ allowed: boolean; reason?: string; failOpen?: boolean }> {
-    const normalizedDailyReset = normalizeResetTime(limits.daily_reset_time);
-    const limit5hResetMode = limits.limit_5h_reset_mode ?? "rolling";
-    const effective5hResetAt =
-      limit5hResetMode === "rolling"
-        ? resolveUser5hCostResetAt(limits.cost_reset_at, limits.limit_5h_cost_reset_at)
-        : (limits.cost_reset_at ?? null);
-    const dailyResetMode = limits.daily_reset_mode ?? "fixed";
-
-    // Define windows to check with their limits
-    const windowChecks: Array<{
-      window: LeaseWindowType;
-      limit: number | null;
-      name: string;
-      resetTime: string;
-      resetMode: DailyResetMode;
-    }> = [
-      {
-        window: "5h",
-        limit: limits.limit_5h_usd,
-        name: "5h",
-        resetTime: "00:00",
-        resetMode: limit5hResetMode,
-      },
-      {
-        window: "daily",
-        limit: limits.limit_daily_usd,
-        name: "daily",
-        resetTime: normalizedDailyReset,
-        resetMode: dailyResetMode,
-      },
-      {
-        window: "weekly",
-        limit: limits.limit_weekly_usd,
-        name: "weekly",
-        resetTime: "00:00",
-        resetMode: "fixed" as DailyResetMode,
-      },
-      {
-        window: "monthly",
-        limit: limits.limit_monthly_usd,
-        name: "monthly",
-        resetTime: "00:00",
-        resetMode: "fixed" as DailyResetMode,
-      },
-    ];
-
     try {
-      for (const check of windowChecks) {
-        if (!check.limit || check.limit <= 0) continue;
-
-        // Get or refresh lease from cache/DB
-        const lease = await LeaseService.getCostLease({
-          entityType,
-          entityId,
-          window: check.window,
-          limitAmount: check.limit,
-          resetTime: check.resetTime,
-          resetMode: check.resetMode,
-          costResetAt:
-            entityType === "user" && check.window === "5h" && check.resetMode === "rolling"
-              ? effective5hResetAt
-              : limits.cost_reset_at,
-        });
-
-        // Fail-open if lease retrieval failed
-        if (!lease) {
-          logger.warn("[RateLimit] Lease retrieval failed, fail-open", {
-            entityType,
-            entityId,
-            window: check.window,
-          });
-          continue; // Fail-open: allow this window check
-        }
-
-        // Check if remaining budget is sufficient (> 0)
-        if (lease.remainingBudget <= 0) {
-          const typeName =
-            entityType === "key" ? "Key" : entityType === "provider" ? "Provider" : "User";
-          return {
-            allowed: false,
-            reason: `${typeName} ${check.name} cost limit reached (usage: ${lease.currentUsage.toFixed(4)}/${check.limit.toFixed(4)})`,
-          };
-        }
+      const checks = [];
+      for (const window of LeaseWindow) {
+        const check = configuredLeaseCheck(entityId, entityType, window, limits);
+        if (check) checks.push(check);
       }
-
-      return { allowed: true };
+      const hit = await LeaseService.findExhaustedCostLease(checks);
+      return hit
+        ? { allowed: false, reason: leaseLimitReason(hit.check, hit.lease.currentUsage) }
+        : { allowed: true };
     } catch (error) {
       logger.error("[RateLimit] checkCostLimitsWithLease failed, fail-open", {
         entityType,
@@ -2076,6 +2044,31 @@ export class RateLimitService {
       });
       return { allowed: true, failOpen: true };
     }
+  }
+
+  /** Check configured request quotas in window order, with the key first in each window. */
+  static async checkKeyUserCostLimitsWithLease(
+    key: { id: number; limits: CostLeaseLimits },
+    user: { id: number; limits: CostLeaseLimits }
+  ): Promise<
+    | { allowed: true }
+    | { allowed: false; entityType: "key" | "user"; window: LeaseWindowType; reason: string }
+  > {
+    const checks = [];
+    for (const window of LeaseWindow) {
+      const keyCheck = configuredLeaseCheck(key.id, "key", window, key.limits);
+      if (keyCheck) checks.push(keyCheck);
+      const userCheck = configuredLeaseCheck(user.id, "user", window, user.limits);
+      if (userCheck) checks.push(userCheck);
+    }
+    const hit = await LeaseService.findExhaustedCostLease(checks, { batchRead: true });
+    if (!hit) return { allowed: true };
+    return {
+      allowed: false,
+      entityType: hit.check.entityType,
+      window: hit.check.window,
+      reason: leaseLimitReason(hit.check, hit.lease.currentUsage),
+    };
   }
 
   /**
