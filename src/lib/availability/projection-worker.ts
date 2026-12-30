@@ -38,7 +38,7 @@ function state(): SchedulerState {
 }
 
 type ClaimedEvent = {
-  id: number;
+  id: number | string;
   event_id: string;
   payload: {
     request_id?: number | string;
@@ -53,7 +53,8 @@ export function asPayload(raw: unknown): ClaimedEvent["payload"] {
   if (!raw) return {};
   if (typeof raw === "string") {
     try {
-      return JSON.parse(raw) as ClaimedEvent["payload"];
+      const parsed: unknown = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? (parsed as ClaimedEvent["payload"]) : {};
     } catch {
       return {};
     }
@@ -181,15 +182,21 @@ async function bootstrapBackfill(): Promise<void> {
   }
 }
 
-async function recomputeAvailCurrent(tx: typeof db, providerIds: number[]): Promise<void> {
-  if (providerIds.length === 0) return;
+async function recomputeAvailCurrent(
+  tx: Pick<typeof db, "execute">,
+  providerIds: Iterable<number>
+): Promise<void> {
+  const values = Array.from(providerIds, (id) => sql`${id}`);
+  if (values.length === 0) return;
+  const providerIdList = sql.join(values, sql`, `);
 
-  // Stable ascending lock order across concurrent worker instances (avoids deadlocks).
-  const sortedProviderIds = [...new Set(providerIds)].sort((a, b) => a - b);
-  const providerIdList = sql.join(
-    sortedProviderIds.map((id) => sql`${id}`),
-    sql`, `
-  );
+  // Different minutes for the same provider need not contend on bucket rows. Take ordered
+  // transaction locks before reading totals so each recompute sees the prior worker's commit.
+  await tx.execute(sql`
+    SELECT pg_advisory_xact_lock(hashtext('claude-code-hub:availability-projection-provider'), p.provider_id)
+    FROM unnest(ARRAY[${providerIdList}]::integer[]) AS p(provider_id)
+    ORDER BY p.provider_id
+  `);
 
   await tx.execute(sql`
     INSERT INTO avail_current AS c (
@@ -279,15 +286,17 @@ export async function processBatch(): Promise<number> {
       return 0;
     }
 
-    let applied = 0;
     const touchedProviders = new Set<number>();
-    const publishedIds: number[] = [];
-    const invalidIds: number[] = [];
+    const publishedIds: ClaimedEvent["id"][] = [];
+    const invalidIds: ClaimedEvent["id"][] = [];
+    const candidates = new Map<
+      number,
+      { eventId: string; providerId: number; occurredAt: string; payload: ClaimedEvent["payload"] }
+    >();
 
-    // Bucket deltas aggregated in JS, then one upsert per distinct (provider, minute).
-    type BucketKey = string;
+    // Aggregate contributions once per (provider, minute) before the bulk upsert.
     const bucketDeltas = new Map<
-      BucketKey,
+      string,
       {
         providerId: number;
         bucketStartIso: string;
@@ -304,22 +313,44 @@ export async function processBatch(): Promise<number> {
       const payload = asPayload(row.payload);
       const requestId = Number(payload.request_id);
       const providerId = Number(payload.provider_id);
-      const outcome = String(payload.outcome || "excluded");
       const occurredAt = payload.occurred_at;
       if (!Number.isFinite(requestId) || !Number.isFinite(providerId) || !occurredAt) {
         invalidIds.push(row.id);
         continue;
       }
+      // Claims arrive in outbox order: keep only the first valid event for each request.
+      if (!candidates.has(requestId)) {
+        candidates.set(requestId, { eventId: row.event_id, providerId, occurredAt, payload });
+      }
+      publishedIds.push(row.id);
+    }
 
-      const inserted = await tx.execute(sql`
+    let applied = 0;
+    if (candidates.size > 0) {
+      const markerValues = sql.join(
+        Array.from(
+          candidates,
+          ([requestId, { eventId }]) => sql`(${requestId}::bigint, ${eventId}::uuid)`
+        ),
+        sql`, `
+      );
+      // Order unique-key acquisition across workers even when their outbox orders differ.
+      const inserted = await tx.execute<{ request_id: string }>(sql`
         INSERT INTO proj_applied_requests (request_id, event_id)
-        VALUES (${requestId}, ${row.event_id}::uuid)
+        SELECT request_id, event_id
+        FROM (VALUES ${markerValues}) AS candidates(request_id, event_id)
+        ORDER BY request_id
         ON CONFLICT (request_id) DO NOTHING
         RETURNING request_id
       `);
-      const isFresh = Array.from(inserted as Iterable<unknown>).length > 0;
+      const freshRequestIds = new Set<number>();
+      for (const { request_id } of inserted) freshRequestIds.add(Number(request_id));
+      applied = freshRequestIds.size;
 
-      if (isFresh) {
+      for (const [requestId, { providerId, occurredAt, payload }] of candidates) {
+        if (!freshRequestIds.has(requestId)) continue;
+
+        const outcome = String(payload.outcome || "excluded");
         const durationMs =
           payload.duration_ms === null || payload.duration_ms === undefined
             ? null
@@ -375,18 +406,27 @@ export async function processBatch(): Promise<number> {
           });
         }
         touchedProviders.add(providerId);
-        applied += 1;
       }
-
-      publishedIds.push(row.id);
     }
 
     // Upsert buckets in (provider_id, bucket_start) order so concurrent workers take locks consistently.
-    const sortedDeltas = Array.from(bucketDeltas.values()).sort((a, b) => {
-      if (a.providerId !== b.providerId) return a.providerId - b.providerId;
-      return a.bucketStartIso < b.bucketStartIso ? -1 : a.bucketStartIso > b.bucketStartIso ? 1 : 0;
-    });
-    for (const delta of sortedDeltas) {
+    if (bucketDeltas.size > 0) {
+      const bucketValues = sql.join(
+        Array.from(
+          bucketDeltas.values(),
+          (delta) => sql`(
+          ${delta.providerId}::integer,
+          ${delta.bucketStartIso}::timestamptz,
+          ${delta.successCnt}::integer,
+          ${delta.failureCnt}::integer,
+          ${delta.excludedCnt}::integer,
+          ${delta.latencyCnt}::integer,
+          ${delta.latencySum}::bigint,
+          ${delta.lastRequestAtIso}::timestamptz
+        )`
+        ),
+        sql`, `
+      );
       await tx.execute(sql`
         INSERT INTO avail_bucket_1m AS b (
           provider_id,
@@ -397,16 +437,13 @@ export async function processBatch(): Promise<number> {
           latency_cnt,
           latency_sum_ms,
           last_request_at
-        ) VALUES (
-          ${delta.providerId},
-          ${delta.bucketStartIso}::timestamptz,
-          ${delta.successCnt},
-          ${delta.failureCnt},
-          ${delta.excludedCnt},
-          ${delta.latencyCnt},
-          ${delta.latencySum},
-          ${delta.lastRequestAtIso}::timestamptz
         )
+        SELECT *
+        FROM (VALUES ${bucketValues}) AS deltas(
+          provider_id, bucket_start, success_cnt, failure_cnt, excluded_cnt, latency_cnt,
+          latency_sum_ms, last_request_at
+        )
+        ORDER BY provider_id, bucket_start
         ON CONFLICT (provider_id, bucket_start) DO UPDATE SET
           success_cnt = b.success_cnt + EXCLUDED.success_cnt,
           failure_cnt = b.failure_cnt + EXCLUDED.failure_cnt,
@@ -421,34 +458,32 @@ export async function processBatch(): Promise<number> {
     }
 
     if (publishedIds.length > 0) {
-      const sortedPublishedIds = [...publishedIds].sort((a, b) => a - b);
       await tx.execute(sql`
         UPDATE outbox_events
         SET published_at = now(),
             attempts = attempts + 1,
             last_error = NULL
         WHERE id IN (${sql.join(
-          sortedPublishedIds.map((id) => sql`${id}`),
+          publishedIds.map((id) => sql`${id}`),
           sql`, `
         )})
       `);
     }
 
     if (invalidIds.length > 0) {
-      const sortedInvalidIds = [...invalidIds].sort((a, b) => a - b);
       await tx.execute(sql`
         UPDATE outbox_events
         SET published_at = now(),
             attempts = attempts + 1,
             last_error = 'invalid payload'
         WHERE id IN (${sql.join(
-          sortedInvalidIds.map((id) => sql`${id}`),
+          invalidIds.map((id) => sql`${id}`),
           sql`, `
         )})
       `);
     }
 
-    await recomputeAvailCurrent(tx as unknown as typeof db, Array.from(touchedProviders));
+    await recomputeAvailCurrent(tx, touchedProviders);
 
     return applied;
   });
@@ -462,6 +497,13 @@ async function runCycle(): Promise<void> {
   let current!: Promise<void>;
   current = (async () => {
     try {
+      // Idle ticks use an existence check eligible for the partial outbox index. The claim
+      // still decides ownership; a concurrent consumer can take the row before we get there.
+      const [pending] = await db.execute<{ pending: boolean }>(sql`
+        SELECT EXISTS (SELECT 1 FROM outbox_events WHERE published_at IS NULL) AS pending
+      `);
+      if (!pending.pending) return;
+
       let total = 0;
       for (let i = 0; i < 20; i++) {
         if (s.stopRequested) break;
