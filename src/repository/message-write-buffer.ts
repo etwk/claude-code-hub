@@ -1218,6 +1218,9 @@ function getBuffer(): MessageRequestWriteBuffer | null {
 }
 
 export function enqueueMessageRequestUpdate(id: number, patch: MessageRequestUpdatePatch): void {
+  if (patch.costUsd !== undefined) {
+    throw new Error("message_request cost updates require a commit acknowledgement");
+  }
   // 只在 async 模式下启用队列，避免额外内存/定时器开销
   if (getEnvConfig().MESSAGE_REQUEST_WRITE_MODE !== "async") {
     return;

@@ -118,10 +118,14 @@ run("message write buffer PostgreSQL recovery", { concurrent: false }, () => {
   test("settles a mixed durable batch only after PostgreSQL commits", async () => {
     const ordinaryId = await createRequest("mixed-ordinary");
     const durableId = await createRequest("mixed-durable");
+    const metadataId = await createRequest("mixed-no-ledger-change");
+    const [before] = await lockClient`SELECT ctid::text AS version FROM usage_ledger
+                                     WHERE request_id = ${metadataId}`;
 
     const operations = await lockClient.begin(async (transaction) => {
       await transaction`SELECT id FROM message_request WHERE id = ${durableId} FOR UPDATE`;
       writeBuffer.enqueueMessageRequestUpdate(ordinaryId, { durationMs: 450 });
+      writeBuffer.enqueueMessageRequestUpdate(metadataId, { specialSettings: [] });
       const durable = writeBuffer.enqueueMessageRequestUpdateDurably(durableId, {
         durationMs: 900,
         statusCode: 200,
@@ -150,6 +154,19 @@ run("message write buffer PostgreSQL recovery", { concurrent: false }, () => {
       durationMs: 900,
       statusCode: 200,
       costUsd: "0.375000000000000",
+    });
+    await expectRequest(metadataId, { specialSettings: [] });
+    const [after] = await lockClient`SELECT ctid::text AS version FROM usage_ledger
+                                    WHERE request_id = ${metadataId}`;
+    expect(after?.version).toBe(before?.version);
+    const [{ ledger, hourly }] = await lockClient`
+      SELECT l.cost_usd::text AS ledger, h.cost_usd::text AS hourly
+      FROM usage_ledger l JOIN usage_cost_hourly h ON h.scope = 'key' AND h.owner = l.key
+      WHERE l.request_id = ${durableId}
+    `;
+    expect({ ledger, hourly }).toEqual({
+      ledger: "0.375000000000000",
+      hourly: "0.375000000000000",
     });
     await messageRepository.updateMessageRequestDetailsIfUnfinalized(durableId, {
       durationMs: 1_800,

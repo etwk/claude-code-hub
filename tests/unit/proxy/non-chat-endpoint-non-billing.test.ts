@@ -11,10 +11,6 @@ const backfillSource = readFileSync(
   resolve(process.cwd(), "src/lib/ledger-backfill/service.ts"),
   "utf-8"
 );
-const triggerSqlSource = readFileSync(
-  resolve(process.cwd(), "src/lib/ledger-backfill/trigger.sql"),
-  "utf-8"
-);
 const nonBillingMigrationFile = readdirSync(resolve(process.cwd(), "drizzle")).find((file) =>
   /_equal_selene\.sql$/.test(file)
 );
@@ -58,10 +54,6 @@ describe("non-chat endpoint non-billing parity", () => {
     expect(backfillSource).toContain("/v1/responses/compact");
     expect(backfillSource).toContain("REGEXP_REPLACE");
     expect(backfillSource).toContain("actual_response_model");
-    expect(triggerSqlSource).toContain("/v1/messages/count_tokens");
-    expect(triggerSqlSource).toContain("/v1/responses/compact");
-    expect(triggerSqlSource).toContain("REGEXP_REPLACE");
-    expect(triggerSqlSource).toContain("actual_response_model");
     expect(migrationSource).toContain("CREATE OR REPLACE FUNCTION fn_upsert_usage_ledger()");
     expect(migrationSource).toContain("/v1/messages/count_tokens");
     expect(migrationSource).toContain("/v1/responses/compact");
