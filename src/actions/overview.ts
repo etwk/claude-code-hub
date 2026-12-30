@@ -48,9 +48,8 @@ export async function getOverviewData(): Promise<ActionResult<OverviewData>> {
       };
     }
 
-    const settings = await getSystemSettings();
     const isAdmin = session.user.role === "admin";
-    const canViewGlobalData = isAdmin || settings.allowGlobalUsageView;
+    const canViewGlobalData = isAdmin || (await getSystemSettings()).allowGlobalUsageView;
 
     // 根据权限决定查询范围
     const userId = canViewGlobalData ? undefined : session.user.id;

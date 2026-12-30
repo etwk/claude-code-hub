@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { pinModelPricingProviderAsManual, upsertSingleModelPrice } from "@/actions/model-prices";
+import {
+  hasPriceTable,
+  pinModelPricingProviderAsManual,
+  upsertSingleModelPrice,
+} from "@/actions/model-prices";
+import { hasAnyPriceRecords } from "@/repository/model-price";
 import type { ModelPrice, ModelPriceData } from "@/types/model-price";
 
 // Mock dependencies
@@ -109,6 +114,19 @@ describe("Model Price Actions", () => {
     // Default: admin session
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
     findAllLatestPricesMock.mockResolvedValue([]);
+  });
+
+  it("does not redirect admins to setup when prices exist but the full catalog is unavailable", async () => {
+    vi.mocked(hasAnyPriceRecords).mockResolvedValueOnce(true);
+    findAllLatestPricesMock.mockRejectedValue(new Error("catalog query timed out"));
+    expect(await hasPriceTable()).toBe(true);
+    expect(findAllLatestPricesMock).not.toHaveBeenCalled();
+  });
+
+  it("still requires setup for an empty table or a failed existence check", async () => {
+    expect(await hasPriceTable()).toBe(false);
+    vi.mocked(hasAnyPriceRecords).mockRejectedValueOnce(new Error("unavailable"));
+    expect(await hasPriceTable()).toBe(false);
   });
 
   describe("getAvailableModelCatalog", () => {
