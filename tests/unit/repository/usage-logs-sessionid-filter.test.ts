@@ -1,8 +1,45 @@
-import { describe, expect, test, vi } from "vitest";
-import { PgDialect } from "drizzle-orm/pg-core";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { drizzle } from "drizzle-orm/postgres-js";
+import type { Sql } from "postgres";
+import { describe, expect, test, vi } from "vitest";
 import { buildUsageLogConditions } from "@/repository/_shared/usage-log-filters";
+import type { UsageLogFilters } from "@/repository/usage-logs";
+
+const exportFilters = {
+  userId: 5,
+  keyId: 7,
+  providerId: 9,
+  sessionId: "  client-session  ",
+  startTime: Date.UTC(2026, 2, 1),
+  endTime: Date.UTC(2026, 2, 2),
+  excludeStatusCode200: true,
+  model: "claude",
+  actualResponseModelMismatch: true,
+  replayFilter: "non-replay",
+} satisfies UsageLogFilters;
+
+async function captureExportCountSql(ledgerOnly: boolean) {
+  vi.resetModules();
+  const unsafe = vi.fn((_statement: string, _params: unknown[]) => ({
+    values: async (): Promise<unknown[][]> => [],
+  }));
+  const db = drizzle({ options: { parsers: {}, serializers: {} }, unsafe } as unknown as Sql);
+  vi.doMock("@/drizzle/db", () => ({ db }));
+  vi.doMock("@/lib/ledger-fallback", () => ({ isLedgerOnlyMode: async () => ledgerOnly }));
+  // Load after installing this case's SQL capture and ledger mode mocks.
+  const repository = await import("@/repository/usage-logs");
+  return {
+    repository,
+    queries: unsafe.mock.calls,
+    respondOnce: (rows: unknown[][]) => unsafe.mockReturnValueOnce({ values: async () => rows }),
+  };
+}
+
+function queryWithoutSelect([statement, params]: [string, unknown[]]) {
+  return { sql: statement.replace(/^select .*? from /s, "from "), params };
+}
 
 function sqlToString(sqlObj: unknown): string {
   const visited = new Set<unknown>();
@@ -58,6 +95,75 @@ function createThenableQuery<T>(result: T, whereArgs?: unknown[]) {
 
   return query;
 }
+
+describe("Usage logs export count", () => {
+  test("matches the pagination total's predicates and joins without fetching a row or totals", async () => {
+    const { repository, queries, respondOnce } = await captureExportCountSql(false);
+    const filters = {
+      ...exportFilters,
+      statusCode: 429,
+      endpoint: " /V1/MESSAGES/ ",
+      minRetryCount: 1,
+    };
+    // The pagination total includes warmup; its request summary excludes it.
+    respondOnce([[11, 8, "2.5", 1, 2, 3, 4, 5, 6]]);
+    const withDetails = await repository.findUsageLogsWithDetails(filters);
+    expect(withDetails.total).toBe(11);
+    expect(withDetails.summary.totalRequests).toBe(8);
+    expect(withDetails.summary.totalCost).toBe(2.5);
+    expect(queries[0][0]).toContain("sum(");
+    expect(queries[1][0]).toContain("limit");
+
+    respondOnce([[11]]);
+    expect(await repository.countUsageLogsForExport(filters)).toBe(withDetails.total);
+    expect(queries).toHaveLength(3);
+    expect(queries[2][0]).toMatch(/^select count\(\*\)::double precision from "message_request"/);
+    expect(queryWithoutSelect(queries[2])).toEqual(queryWithoutSelect(queries[0]));
+  });
+
+  test.each([
+    { source: "usage_ledger", ledgerOnly: true, filters: exportFilters, count: 13 },
+    {
+      source: "message_request",
+      ledgerOnly: false,
+      filters: { ...exportFilters, endpoint: " /V1/MESSAGES/COUNT_TOKENS/ " },
+      count: 0,
+    },
+    {
+      source: "usage_ledger",
+      ledgerOnly: false,
+      filters: { ...exportFilters, keyId: undefined, minRetryCount: 2 },
+      count: 13,
+    },
+  ])(
+    "preserves fallback filter and count parity in $source (ledger-only: $ledgerOnly)",
+    async ({ source, ledgerOnly, filters, count }) => {
+      const { repository, queries, respondOnce } = await captureExportCountSql(ledgerOnly);
+      respondOnce([[count, source === "usage_ledger" ? "2.5" : "0", 1, 2, 3, 4, 1, 2]]);
+      const stats = await repository.findUsageLogsStats(filters);
+      expect(stats.totalTokens).toBe(10);
+      expect(queries[0][0]).toContain("sum(");
+
+      respondOnce([[0]]);
+      respondOnce([[count]]);
+      expect(await repository.countUsageLogsForExport(filters)).toBe(stats.totalRequests);
+      expect(queries).toHaveLength(3);
+      expect(queries[1][0]).toMatch(/^select count\(\*\)::double precision from "message_request"/);
+      expect(queries[2][0]).toMatch(
+        new RegExp(`^select count\\(\\*\\)::double precision from "${source}"`)
+      );
+      expect(queryWithoutSelect(queries[2])).toEqual(queryWithoutSelect(queries[0]));
+    }
+  );
+
+  test("a retry filter cannot count ledger-only records", async () => {
+    const { repository, queries, respondOnce } = await captureExportCountSql(true);
+    respondOnce([[0]]);
+    expect(await repository.countUsageLogsForExport({ minRetryCount: 1 })).toBe(0);
+    expect(queries).toHaveLength(1);
+    expect(queries[0][0]).toMatch(/^select count\(\*\)::double precision from "message_request"/);
+  });
+});
 
 describe("Usage logs sessionId filter", () => {
   test("readonly key hydration queries both backing stores even when one page is empty", () => {

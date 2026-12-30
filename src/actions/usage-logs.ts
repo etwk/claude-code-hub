@@ -15,6 +15,7 @@ import { assembleUsageLogsXlsx, buildDetailRowXml } from "@/lib/usage-logs/expor
 import { isProviderFinalized } from "@/lib/utils/provider-display";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import {
+  countUsageLogsForExport,
   findUsageLogSessionIdSuggestions,
   findUsageLogsBatch,
   findUsageLogsStats,
@@ -205,11 +206,7 @@ async function buildUsageLogsExport(
     if (onProgress) {
       // Only a multi-page background export needs an estimated denominator.
       if (!cursor && batch.hasMore) {
-        const initial = await findUsageLogsWithDetails(
-          { ...filters, page: 1, pageSize: 1 },
-          { includeSourceSessionIds: false }
-        );
-        estimatedTotalRows = initial.total || (await findUsageLogsStats(filters)).totalRequests;
+        estimatedTotalRows = await countUsageLogsForExport(filters);
       }
       const progress = buildUsageLogsExportProgress(
         processedRows,
