@@ -11,7 +11,8 @@ const dsn = process.env.DSN ?? process.env.DATABASE_URL;
 const run = describe.skipIf(!dsn);
 const schemaName = `it_availability_${randomUUID().replaceAll("-", "")}`;
 const originalDsn = process.env.DSN;
-const HOUR_MS = 60 * 60 * 1000;
+const MINUTE_MS = 60 * 1000;
+const HOUR_MS = 60 * MINUTE_MS;
 const RANGE_DAYS = 100;
 
 type HistoricalRequest = {
@@ -22,14 +23,102 @@ type HistoricalRequest = {
 };
 
 type EventRow = { requestId: number; eventId: string; published: boolean };
+type PendingEvent = {
+  event_type: string;
+  aggregate_type: string;
+  aggregate_id: number;
+  occurred_at: string;
+  payload: string;
+};
 
-run("availability projection bootstrap (PostgreSQL)", { concurrent: false }, () => {
+run("availability projection (PostgreSQL)", { concurrent: false }, () => {
   let admin: Sql;
   let client: Sql;
   let database: PostgresJsDatabase;
   let worker: typeof ProjectionWorker;
   let schemaCreated = false;
   let nowMs: number;
+  let recordedStatements: string[] | undefined;
+
+  function atMinute(minutesAgo: number, seconds = 0): Date {
+    return new Date(
+      Math.floor(nowMs / MINUTE_MS) * MINUTE_MS - minutesAgo * MINUTE_MS + seconds * 1000
+    );
+  }
+
+  function projectionEvent(
+    requestId: number,
+    occurredAt: Date,
+    overrides: Record<string, unknown> = {}
+  ): PendingEvent {
+    const occurred = occurredAt.toISOString();
+    return {
+      event_type: "request_finalized",
+      aggregate_type: "message_request",
+      aggregate_id: requestId,
+      occurred_at: occurred,
+      payload: JSON.stringify({
+        request_id: requestId,
+        provider_id: 7,
+        occurred_at: occurred,
+        outcome: "success",
+        duration_ms: 10,
+        ...overrides,
+      }),
+    };
+  }
+
+  async function enqueue(rows: PendingEvent[]): Promise<void> {
+    await client`INSERT INTO outbox_events ${client(rows)}`;
+  }
+
+  async function outboxAccounting() {
+    return await client`
+      SELECT published_at IS NOT NULL AS published, attempts, last_error
+      FROM outbox_events ORDER BY id
+    `;
+  }
+
+  async function waitForLock(statement: string): Promise<void> {
+    await expect
+      .poll(
+        async () => {
+          const [row] = await admin<{ n: number }[]>`
+        SELECT count(*)::int AS n FROM pg_stat_activity
+        WHERE application_name = ${schemaName} AND wait_event_type = 'Lock'
+          AND query LIKE ${`%${statement}%`}
+      `;
+          return row.n;
+        },
+        { timeout: 2500 }
+      )
+      .toBe(1);
+  }
+
+  async function overlapAtCurrentRecompute(secondWaitsOn: string): Promise<number[]> {
+    await client`INSERT INTO avail_current (provider_id) VALUES (7)`;
+    const consumers: Promise<number>[] = [];
+    function startConsumer() {
+      const result = worker.processBatch();
+      // Attach a rejection handler while the test waits for lock acquisition; Promise.all below
+      // still propagates a failure from the original promise.
+      void result.catch(() => {});
+      consumers.push(result);
+    }
+    try {
+      await client.begin(async (gate) => {
+        // Force two real SKIP LOCKED claims to overlap while the first batch is uncommitted.
+        await gate`SELECT provider_id FROM avail_current WHERE provider_id = 7 FOR UPDATE`;
+        startConsumer();
+        await waitForLock("INSERT INTO avail_current");
+        startConsumer();
+        await waitForLock(secondWaitsOn);
+      });
+      return await Promise.all(consumers);
+    } finally {
+      await Promise.allSettled(consumers);
+    }
+  }
 
   function resetScheduler(): void {
     Reflect.deleteProperty(globalThis, "__CCH_AVAIL_PROJ_WORKER__");
@@ -91,9 +180,10 @@ run("availability projection bootstrap (PostgreSQL)", { concurrent: false }, () 
     await admin`CREATE SCHEMA ${admin(schemaName)}`;
     schemaCreated = true;
     client = postgres(dsn, {
-      max: 1,
+      max: 3,
       connect_timeout: 5,
-      connection: { search_path: schemaName, application_name: "cch-availability-regression" },
+      connection: { search_path: schemaName, application_name: schemaName },
+      debug: (_connection, query) => recordedStatements?.push(query.trim()),
     });
     database = drizzle(client);
     process.env.DSN = dsn;
@@ -286,6 +376,203 @@ run("availability projection bootstrap (PostgreSQL)", { concurrent: false }, () 
     } finally {
       await client`ALTER TABLE outbox_events DROP CONSTRAINT IF EXISTS availability_chunk_failure`;
     }
+  });
+
+  test("counts only the first valid event per new request and publishes all claims", async () => {
+    await client`INSERT INTO proj_applied_requests (request_id, event_id) VALUES (5, gen_random_uuid())`;
+    await enqueue([
+      projectionEvent(1, atMinute(2, 1), { provider_id: "bad" }),
+      projectionEvent(1, atMinute(2, 30), { duration_ms: "12.9" }),
+      projectionEvent(1, atMinute(1), { provider_id: 8, outcome: "failure" }),
+      projectionEvent(2, atMinute(2, 45), { outcome: "failure", duration_ms: 7 }),
+      projectionEvent(3, atMinute(2, 20), { outcome: "excluded", duration_ms: 500 }),
+      projectionEvent(4, atMinute(2, 25), { duration_ms: "not a duration" }),
+      projectionEvent(5, atMinute(1)),
+    ]);
+    await client`UPDATE outbox_events SET attempts = 2, last_error = 'old error'`;
+    const [winner] = await client`SELECT event_id FROM outbox_events WHERE id = 2`;
+
+    expect(await worker.processBatch()).toBe(4);
+    expect(await client`SELECT event_id FROM proj_applied_requests WHERE request_id = 1`).toEqual([
+      winner,
+    ]);
+    expect(await outboxAccounting()).toEqual([
+      { published: true, attempts: 3, last_error: "invalid payload" },
+      ...Array.from({ length: 6 }, () => ({ published: true, attempts: 3, last_error: null })),
+    ]);
+
+    // The conflict path must increment the existing bucket without regressing its latest timestamp.
+    await enqueue([projectionEvent(6, atMinute(2, 5), { duration_ms: null })]);
+    expect(await worker.processBatch()).toBe(1);
+    expect(
+      (
+        await client`
+        SELECT provider_id, bucket_start, success_cnt, failure_cnt, excluded_cnt, latency_cnt,
+               latency_sum_ms::int AS latency_sum_ms, last_request_at FROM avail_bucket_1m
+      `
+      ).map((row) => ({
+        ...row,
+        bucket_start: new Date(row.bucket_start),
+        last_request_at: new Date(row.last_request_at),
+      }))
+    ).toEqual([
+      {
+        provider_id: 7,
+        bucket_start: atMinute(2),
+        success_cnt: 3,
+        failure_cnt: 1,
+        excluded_cnt: 1,
+        latency_cnt: 2,
+        latency_sum_ms: 19,
+        last_request_at: atMinute(2, 45),
+      },
+    ]);
+    expect(
+      (
+        await client`
+        SELECT state, availability, request_count, last_request_at FROM avail_current WHERE provider_id = 7
+      `
+      ).map((row) => ({ ...row, last_request_at: new Date(row.last_request_at) }))
+    ).toEqual([
+      {
+        state: "yellow",
+        availability: 0.75,
+        request_count: 4,
+        last_request_at: atMinute(2, 45),
+      },
+    ]);
+  });
+
+  test("overlapping consumers publish a shared request without applying it twice", async () => {
+    const { BATCH } = worker.__test__;
+    await enqueue([
+      ...Array.from({ length: BATCH }, (_, index) => projectionEvent(index + 1, atMinute(2))),
+      projectionEvent(1, atMinute(1), { provider_id: 8, outcome: "failure" }),
+      projectionEvent(BATCH + 1, atMinute(1)),
+    ]);
+    expect(await overlapAtCurrentRecompute("INSERT INTO proj_applied_requests")).toEqual([
+      BATCH,
+      1,
+    ]);
+    expect(
+      await client`SELECT provider_id, success_cnt, failure_cnt FROM avail_bucket_1m ORDER BY bucket_start`
+    ).toEqual([
+      { provider_id: 7, success_cnt: BATCH, failure_cnt: 0 },
+      { provider_id: 7, success_cnt: 1, failure_cnt: 0 },
+    ]);
+    expect(
+      (await outboxAccounting()).filter((row) => row.published && row.attempts === 1)
+    ).toHaveLength(BATCH + 2);
+    expect(await client`SELECT request_count FROM avail_current WHERE provider_id = 7`).toEqual([
+      { request_count: BATCH + 1 },
+    ]);
+  });
+
+  test("concurrent disjoint buckets for one provider recompute current from both commits", async () => {
+    const { BATCH } = worker.__test__;
+    await enqueue([
+      ...Array.from({ length: BATCH }, (_, index) => projectionEvent(index + 1, atMinute(2))),
+      projectionEvent(BATCH + 1, atMinute(1), { outcome: "failure" }),
+    ]);
+    expect(await overlapAtCurrentRecompute("SELECT pg_advisory_xact_lock")).toEqual([BATCH, 1]);
+    expect(
+      (await client`SELECT request_count, availability, last_request_at FROM avail_current`).map(
+        (row) => ({ ...row, last_request_at: new Date(row.last_request_at) })
+      )
+    ).toEqual([
+      { request_count: BATCH + 1, availability: BATCH / (BATCH + 1), last_request_at: atMinute(1) },
+    ]);
+  });
+
+  test("rolls back markers, buckets and publication when current recompute fails, then replays on restart", async () => {
+    await enqueue([
+      projectionEvent(1, atMinute(2)),
+      projectionEvent(2, atMinute(1), { provider_id: "invalid" }),
+    ]);
+    await client`ALTER TABLE avail_current ADD CONSTRAINT availability_current_failure CHECK (request_count = 0)`;
+    try {
+      await expect(worker.processBatch()).rejects.toMatchObject({
+        cause: { code: "23514", constraint_name: "availability_current_failure" },
+      });
+      expect(await outboxAccounting()).toEqual([
+        { published: false, attempts: 0, last_error: null },
+        { published: false, attempts: 0, last_error: null },
+      ]);
+      expect(await client`SELECT request_id FROM proj_applied_requests`).toEqual([]);
+      expect(await client`SELECT provider_id FROM avail_bucket_1m`).toEqual([]);
+      expect(await client`SELECT provider_id FROM avail_current`).toEqual([]);
+    } finally {
+      await client`ALTER TABLE avail_current DROP CONSTRAINT availability_current_failure`;
+    }
+
+    worker = await reloadWorker();
+    expect(await worker.processBatch()).toBe(1);
+    expect(await worker.processBatch()).toBe(0);
+    expect(await outboxAccounting()).toEqual([
+      { published: true, attempts: 1, last_error: null },
+      { published: true, attempts: 1, last_error: "invalid payload" },
+    ]);
+    expect(await client`SELECT success_cnt FROM avail_bucket_1m`).toEqual([{ success_cnt: 1 }]);
+    expect(await client`SELECT request_count FROM avail_current`).toEqual([{ request_count: 1 }]);
+  });
+
+  test("a full batch with distinct buckets uses seven statements and acquires buckets in key order", async () => {
+    await client.unsafe(`
+      CREATE TABLE bucket_visit (visit_id bigserial, provider_id integer, bucket_start timestamptz);
+      CREATE FUNCTION log_bucket_visit() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        INSERT INTO bucket_visit (provider_id, bucket_start) VALUES (NEW.provider_id, NEW.bucket_start);
+        RETURN NEW;
+      END;
+      $$;
+      CREATE TRIGGER log_bucket_visit BEFORE INSERT ON avail_bucket_1m
+        FOR EACH ROW EXECUTE FUNCTION log_bucket_visit();
+    `);
+    try {
+      const { BATCH } = worker.__test__;
+      const rows = Array.from({ length: BATCH }, (_, index) => ({
+        provider_id: 100 - Math.floor(index / 30),
+        bucket_start: atMinute(3 + (index % 30)),
+      }));
+      await enqueue(
+        rows.map((row, index) => projectionEvent(BATCH - index, row.bucket_start, row))
+      );
+      const statements: string[] = [];
+      recordedStatements = statements;
+      expect(await worker.processBatch()).toBe(BATCH);
+      recordedStatements = undefined;
+      // The old loops issued one marker and bucket statement per key (604 statements here).
+      const batchStatements = statements.filter((query) => !/^(begin|commit)\b/i.test(query));
+      expect(batchStatements).toHaveLength(7);
+      expect(
+        (await client`SELECT provider_id, bucket_start FROM bucket_visit ORDER BY visit_id`).map(
+          (row) => ({ ...row, bucket_start: new Date(row.bucket_start) })
+        )
+      ).toEqual(rows.reverse());
+    } finally {
+      recordedStatements = undefined;
+      await client.unsafe(`
+        DROP TRIGGER log_bucket_visit ON avail_bucket_1m;
+        DROP FUNCTION log_bucket_visit();
+        DROP TABLE bucket_visit;
+      `);
+    }
+  });
+
+  test("an idle startup and timer tick probe Postgres without beginning a transaction", async () => {
+    await client`INSERT INTO projection_meta (key) VALUES ('backfill_done')`;
+    const statements: string[] = [];
+    recordedStatements = statements;
+    worker.startAvailabilityProjectionWorker();
+    try {
+      await expect
+        .poll(() => statements.filter((query) => query.startsWith("SELECT EXISTS")).length)
+        .toBeGreaterThanOrEqual(2);
+    } finally {
+      await worker.stopAvailabilityProjectionWorker();
+      recordedStatements = undefined;
+    }
+    expect(statements.some((query) => /^begin\b/i.test(query))).toBe(false);
   });
 
   test("live finalization still emits and applies update and insert events around bootstrap", async () => {
