@@ -55,10 +55,15 @@ export default async function UsageDocLayout({
   return (
     <RouteMessages
       locale={locale}
-      select={({ usage, customs, dashboard, settings }) =>
+      select={
         session
-          ? { usage, customs, dashboard: { nav: dashboard.nav }, settings: { nav: settings.nav } }
-          : { usage }
+          ? ({ usage, customs, dashboard, settings }) => ({
+              usage,
+              customs,
+              dashboard: { nav: dashboard.nav },
+              settings: { nav: settings.nav },
+            })
+          : ({ usage }) => ({ usage })
       }
     >
       <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
