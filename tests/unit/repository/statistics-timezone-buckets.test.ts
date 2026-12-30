@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { db } from "@/drizzle/db";
+import {
+  getKeyStatisticsFromDB,
+  getMixedStatisticsFromDB,
+  getUserStatisticsFromDB,
+} from "@/repository/statistics";
 
 vi.mock("@/drizzle/db", () => ({
   db: {
@@ -25,8 +30,6 @@ describe("statistics timezone buckets", () => {
         },
       ]);
 
-    const { getUserStatisticsFromDB } = await import("@/repository/statistics");
-
     const rows = await getUserStatisticsFromDB("7days", "Asia/Shanghai");
 
     expect(rows).toHaveLength(1);
@@ -43,7 +46,6 @@ describe("statistics timezone buckets", () => {
         { user_id: 1, user_name: "Bob", bucket, api_calls: "2", total_cost: "3.90" },
         { user_id: 2, user_name: "Alice", bucket: null, api_calls: "0", total_cost: "0" },
       ]);
-    const { getUserStatisticsFromDB } = await import("@/repository/statistics");
     const rows = await getUserStatisticsFromDB("today", "UTC");
     expect(rows.map((row) => [row.user_name, row.api_calls, row.total_cost])).toEqual([
       ["Alice", 0, 0],
@@ -55,20 +57,24 @@ describe("statistics timezone buckets", () => {
 
   it.each(["keys", "mixed"])("keeps zero-usage keys isolated in %s mode", async (mode) => {
     const bucket = "2026-05-01 00:00:00";
+    const inactiveKey = { key_id: 4, key_name: "unused", bucket: null };
     vi.mocked(db.execute)
       .mockResolvedValueOnce([{ bucket }])
-      .mockResolvedValueOnce([{ key_id: 4, key_name: "unused", bucket: null }]);
-    const { getKeyStatisticsFromDB, getMixedStatisticsFromDB } = await import(
-      "@/repository/statistics"
-    );
+      .mockResolvedValueOnce(
+        mode === "mixed"
+          ? [inactiveKey, { key_id: null, bucket, api_calls: "7", total_cost: "2.10" }]
+          : [inactiveKey]
+      );
     if (mode === "mixed") {
-      vi.mocked(db.execute).mockResolvedValueOnce([{ bucket, api_calls: "7", total_cost: "2.10" }]);
+      const { ownKeys, othersAggregate } = await getMixedStatisticsFromDB(2, "today", "UTC");
+      expect(ownKeys).toMatchObject([
+        { key_id: 4, key_name: "unused", api_calls: 0, total_cost: 0 },
+      ]);
+      expect(othersAggregate).toMatchObject([{ user_id: -1, api_calls: 7, total_cost: "2.10" }]);
+    } else {
+      const rows = await getKeyStatisticsFromDB(2, "today", "UTC");
+      expect(rows).toMatchObject([{ key_id: 4, key_name: "unused", api_calls: 0, total_cost: 0 }]);
     }
-    const ownKeys =
-      mode === "mixed"
-        ? (await getMixedStatisticsFromDB(2, "today", "UTC")).ownKeys
-        : await getKeyStatisticsFromDB(2, "today", "UTC");
-    expect(ownKeys).toMatchObject([{ key_id: 4, key_name: "unused", api_calls: 0, total_cost: 0 }]);
   });
 
   it("keeps thisMonth buckets when postgres returns a short timezone offset", async () => {
@@ -83,8 +89,6 @@ describe("statistics timezone buckets", () => {
           total_cost: "2.50",
         },
       ]);
-
-    const { getUserStatisticsFromDB } = await import("@/repository/statistics");
 
     const rows = await getUserStatisticsFromDB("thisMonth", "Asia/Shanghai");
 

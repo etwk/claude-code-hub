@@ -1,6 +1,7 @@
 "use server";
 
 import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
 import { db } from "@/drizzle/db";
 import { providers, usageLedger, users } from "@/drizzle/schema";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
@@ -404,6 +405,22 @@ function buildUserFilterCondition(userFilters?: UserLeaderboardFilters) {
   return tagFilterCondition ?? groupFilterCondition;
 }
 
+/** Totals and model rows share filters and one snapshot. GROUPING distinguishes
+ * the total from an actual null/blank model without dropping the latter. */
+function leaderboardGrouping(owner: AnyPgColumn, name: AnyPgColumn, source?: BillingModelSource) {
+  const model = source ? sql<string | null>`NULLIF(TRIM(${leaderboardModel(source)}), '')` : null;
+  return {
+    model,
+    fields: {
+      model: model ?? sql<null>`NULL`,
+      isModel: model ? sql<boolean>`GROUPING(${model}) = 0` : sql<boolean>`false`,
+    },
+    groupBy: model
+      ? [sql`GROUPING SETS ((${owner}, ${name}), (${owner}, ${name}, ${model}))`]
+      : [owner, name],
+  };
+}
+
 async function findLeaderboardWithTimezone(
   period: LeaderboardPeriod,
   timezone: string,
@@ -421,8 +438,11 @@ async function findLeaderboardWithTimezone(
     whereConditions.push(userFilterCondition);
   }
 
+  const source = includeModelStats ? (await getSystemSettings()).billingModelSource : undefined;
+  const grouping = leaderboardGrouping(usageLedger.userId, users.name, source);
   const rankings = await db
     .select({
+      ...grouping.fields,
       userId: usageLedger.userId,
       userName: users.name,
       totalRequests: sql<number>`count(*)::double precision`,
@@ -440,51 +460,24 @@ async function findLeaderboardWithTimezone(
     .from(usageLedger)
     .innerJoin(users, and(sql`${usageLedger.userId} = ${users.id}`, isNull(users.deletedAt)))
     .where(and(...whereConditions))
-    .groupBy(usageLedger.userId, users.name)
+    .groupBy(...grouping.groupBy)
     .orderBy(desc(sql`COALESCE(sum(${usageLedger.costUsd}), 0)`));
 
-  const baseEntries: LeaderboardEntry[] = rankings.map((entry) => ({
-    userId: entry.userId,
-    userName: entry.userName,
-    totalRequests: entry.totalRequests,
-    totalCost: parseFloat(entry.totalCost),
-    totalTokens: entry.totalTokens,
-  }));
+  const baseEntries: LeaderboardEntry[] = rankings
+    .filter((row) => !row.isModel)
+    .map((entry) => ({
+      userId: entry.userId,
+      userName: entry.userName,
+      totalRequests: entry.totalRequests,
+      totalCost: parseFloat(entry.totalCost),
+      totalTokens: entry.totalTokens,
+    }));
 
   if (!includeModelStats) return baseEntries;
 
-  const systemSettings = await getSystemSettings();
-  const billingModelSource = systemSettings.billingModelSource;
-  const rawModelField =
-    billingModelSource === "original"
-      ? sql<string>`COALESCE(${usageLedger.originalModel}, ${usageLedger.model})`
-      : sql<string>`COALESCE(${usageLedger.model}, ${usageLedger.originalModel})`;
-  const modelField = sql<string | null>`NULLIF(TRIM(${rawModelField}), '')`;
-
-  const modelRows = await db
-    .select({
-      userId: usageLedger.userId,
-      model: modelField,
-      totalRequests: sql<number>`count(*)::double precision`,
-      totalCost: sql<string>`COALESCE(sum(${usageLedger.costUsd}), 0)`,
-      totalTokens: sql<number>`COALESCE(
-        sum(
-          ${usageLedger.inputTokens} +
-          ${usageLedger.outputTokens} +
-          COALESCE(${usageLedger.cacheCreationInputTokens}, 0) +
-          COALESCE(${usageLedger.cacheReadInputTokens}, 0)
-        )::double precision,
-        0::double precision
-      )`,
-    })
-    .from(usageLedger)
-    .innerJoin(users, and(sql`${usageLedger.userId} = ${users.id}`, isNull(users.deletedAt)))
-    .where(and(...whereConditions))
-    .groupBy(usageLedger.userId, modelField)
-    .orderBy(desc(sql`COALESCE(sum(${usageLedger.costUsd}), 0)`));
-
   const modelStatsByUser = new Map<number, UserModelStat[]>();
-  for (const row of modelRows) {
+  for (const row of rankings) {
+    if (!row.isModel) continue;
     const stats = modelStatsByUser.get(row.userId) ?? [];
     stats.push({
       model: row.model,
@@ -755,8 +748,17 @@ async function findProviderLeaderboardWithTimezone(
     avgCostPerMillionTokens: totalTokens > 0 ? (totalCost * 1_000_000) / totalTokens : null,
   });
 
+  const billingModelSource = includeModelStats
+    ? (await getSystemSettings()).billingModelSource
+    : undefined;
+  const grouping = leaderboardGrouping(
+    usageLedger.finalProviderId,
+    providers.name,
+    billingModelSource
+  );
   const rankings = await db
     .select({
+      ...grouping.fields,
       providerId: usageLedger.finalProviderId,
       providerName: providers.name,
       totalRequests: totalRequestsExpr,
@@ -774,74 +776,46 @@ async function findProviderLeaderboardWithTimezone(
     .where(
       and(...whereConditions.filter((c): c is NonNullable<(typeof whereConditions)[number]> => !!c))
     )
-    .groupBy(usageLedger.finalProviderId, providers.name)
-    .orderBy(desc(sql`COALESCE(sum(${usageLedger.costUsd}), 0)`));
+    .groupBy(...grouping.groupBy)
+    .orderBy(desc(totalCostExpr), ...(grouping.model ? [desc(sql`count(*)`)] : []));
 
   // F3b 缓存系数合并（只加列不改序：用量榜保持 cost DESC）
   const cacheCoefficients = await getProviderCacheCoefficients(
     resolveLeaderboardWindow(period, timezone, dateRange)
   );
 
-  const baseEntries: ProviderLeaderboardEntry[] = rankings.map((entry) => {
-    const totalCost = parseFloat(entry.totalCost);
-    const totalRequests = entry.totalRequests;
-    const totalTokens = entry.totalTokens;
-    const avgCosts = computeAvgCosts(totalCost, totalRequests, totalTokens);
-    return {
-      providerId: entry.providerId,
-      providerName: entry.providerName,
-      totalRequests,
-      totalCost,
-      totalTokens,
-      successRate: clampRatio01Nullable(entry.successRate),
-      avgTtftMs: entry.avgTtftMs ?? 0,
-      avgTokensPerSecond: entry.avgTokensPerSecond ?? 0,
-      cacheCoefficientBp: cacheCoefficients.get(entry.providerId)?.coefficientBp ?? null,
-      ...avgCosts,
-    };
-  });
+  const baseEntries: ProviderLeaderboardEntry[] = rankings
+    .filter((row) => !row.isModel)
+    .map((entry) => {
+      const totalCost = parseFloat(entry.totalCost);
+      const totalRequests = entry.totalRequests;
+      const totalTokens = entry.totalTokens;
+      const avgCosts = computeAvgCosts(totalCost, totalRequests, totalTokens);
+      return {
+        providerId: entry.providerId,
+        providerName: entry.providerName,
+        totalRequests,
+        totalCost,
+        totalTokens,
+        successRate: clampRatio01Nullable(entry.successRate),
+        avgTtftMs: entry.avgTtftMs ?? 0,
+        avgTokensPerSecond: entry.avgTokensPerSecond ?? 0,
+        cacheCoefficientBp: cacheCoefficients.get(entry.providerId)?.coefficientBp ?? null,
+        ...avgCosts,
+      };
+    });
 
-  if (!includeModelStats) return baseEntries;
+  if (!billingModelSource) return baseEntries;
 
-  // Model breakdown per provider
-  const systemSettings = await getSystemSettings();
-  const billingModelSource = systemSettings.billingModelSource;
-  const modelCacheCoefficientsPromise =
+  const modelCacheCoefficients =
     billingModelSource === "redirected"
-      ? getProviderModelCacheCoefficients(resolveLeaderboardWindow(period, timezone, dateRange))
-      : Promise.resolve(new Map());
-  const rawModelField =
-    billingModelSource === "original"
-      ? sql<string>`COALESCE(${usageLedger.originalModel}, ${usageLedger.model})`
-      : sql<string>`COALESCE(${usageLedger.model}, ${usageLedger.originalModel})`;
-  const modelField = sql<string>`NULLIF(TRIM(${rawModelField}), '')`;
-
-  const modelRows = await db
-    .select({
-      providerId: usageLedger.finalProviderId,
-      model: modelField,
-      totalRequests: totalRequestsExpr,
-      totalCost: totalCostExpr,
-      totalTokens: totalTokensExpr,
-      successRate: successRateExpr,
-      avgTtftMs: avgTtftMsExpr,
-      avgTokensPerSecond: avgTokensPerSecondExpr,
-    })
-    .from(usageLedger)
-    .innerJoin(
-      providers,
-      and(sql`${usageLedger.finalProviderId} = ${providers.id}`, isNull(providers.deletedAt))
-    )
-    .where(
-      and(...whereConditions.filter((c): c is NonNullable<(typeof whereConditions)[number]> => !!c))
-    )
-    .groupBy(usageLedger.finalProviderId, modelField)
-    .orderBy(desc(sql`COALESCE(sum(${usageLedger.costUsd}), 0)`), desc(sql`count(*)`));
-  const modelCacheCoefficients = (await modelCacheCoefficientsPromise) ?? new Map();
-
+      ? await getProviderModelCacheCoefficients(
+          resolveLeaderboardWindow(period, timezone, dateRange)
+        )
+      : undefined;
   const modelStatsByProvider = new Map<number, ModelProviderStat[]>();
-  for (const row of modelRows) {
-    if (!row.model) continue;
+  for (const row of rankings) {
+    if (!row.isModel || !row.model) continue;
     const totalCost = parseFloat(row.totalCost);
     const totalRequests = row.totalRequests;
     const totalTokens = row.totalTokens;
@@ -867,7 +841,7 @@ async function findProviderLeaderboardWithTimezone(
         : {}),
       cacheCoefficientBp:
         billingModelSource === "redirected"
-          ? (modelCacheCoefficients.get(row.providerId)?.get(modelCacheKey)?.coefficientBp ?? null)
+          ? (modelCacheCoefficients?.get(row.providerId)?.get(modelCacheKey)?.coefficientBp ?? null)
           : null,
       ...avgCosts,
     });
@@ -920,8 +894,15 @@ async function findProviderCacheHitRateLeaderboardWithTimezone(
     providerType ? eq(providers.providerType, providerType) : undefined,
   ];
 
+  const { billingModelSource } = await getSystemSettings();
+  const grouping = leaderboardGrouping(
+    usageLedger.finalProviderId,
+    providers.name,
+    billingModelSource
+  );
   const rankings = await db
     .select({
+      ...grouping.fields,
       providerId: usageLedger.finalProviderId,
       providerName: providers.name,
       totalRequests: sql<number>`count(*)::double precision`,
@@ -939,7 +920,7 @@ async function findProviderCacheHitRateLeaderboardWithTimezone(
     .where(
       and(...whereConditions.filter((c): c is NonNullable<(typeof whereConditions)[number]> => !!c))
     )
-    .groupBy(usageLedger.finalProviderId, providers.name)
+    .groupBy(...grouping.groupBy)
     .orderBy(desc(cacheHitRateExpr), desc(sql`count(*)`));
 
   // F3b 缓存系数合并（合并后做最终排序）
@@ -947,51 +928,16 @@ async function findProviderCacheHitRateLeaderboardWithTimezone(
     resolveLeaderboardWindow(period, timezone, dateRange)
   );
 
-  // Model-level cache hit breakdown per provider
-  const systemSettings = await getSystemSettings();
-  const billingModelSource = systemSettings.billingModelSource;
-  const modelCacheCoefficientsPromise =
+  const modelCacheCoefficients =
     billingModelSource === "redirected"
-      ? getProviderModelCacheCoefficients(resolveLeaderboardWindow(period, timezone, dateRange))
-      : Promise.resolve(new Map());
-  const rawModelField =
-    billingModelSource === "original"
-      ? sql<string>`COALESCE(${usageLedger.originalModel}, ${usageLedger.model})`
-      : sql<string>`COALESCE(${usageLedger.model}, ${usageLedger.originalModel})`;
-  const modelField = sql<string>`NULLIF(TRIM(${rawModelField}), '')`;
+      ? await getProviderModelCacheCoefficients(
+          resolveLeaderboardWindow(period, timezone, dateRange)
+        )
+      : undefined;
 
-  const modelTotalInput = sql<number>`COALESCE(sum(${totalInputTokensExpr})::double precision, 0::double precision)`;
-  const modelCacheRead = sql<number>`COALESCE(sum(COALESCE(${usageLedger.cacheReadInputTokens}, 0))::double precision, 0::double precision)`;
-  const modelCacheHitRate = sql<number>`COALESCE(
-    ${modelCacheRead} / NULLIF(${modelTotalInput}, 0::double precision),
-    0::double precision
-  )`;
-
-  const modelRows = await db
-    .select({
-      providerId: usageLedger.finalProviderId,
-      model: modelField,
-      totalRequests: sql<number>`count(*)::double precision`,
-      cacheReadTokens: modelCacheRead,
-      totalInputTokens: modelTotalInput,
-      cacheHitRate: modelCacheHitRate,
-    })
-    .from(usageLedger)
-    .innerJoin(
-      providers,
-      and(sql`${usageLedger.finalProviderId} = ${providers.id}`, isNull(providers.deletedAt))
-    )
-    .where(
-      and(...whereConditions.filter((c): c is NonNullable<(typeof whereConditions)[number]> => !!c))
-    )
-    .groupBy(usageLedger.finalProviderId, modelField)
-    .orderBy(desc(modelCacheHitRate), desc(sql`count(*)`));
-  const modelCacheCoefficients = (await modelCacheCoefficientsPromise) ?? new Map();
-
-  // Group model stats by providerId
   const modelStatsByProvider = new Map<number, ModelCacheHitStat[]>();
-  for (const row of modelRows) {
-    if (!row.model) continue;
+  for (const row of rankings) {
+    if (!row.isModel || !row.model) continue;
     const stats = modelStatsByProvider.get(row.providerId) ?? [];
     const modelCacheKey = row.model.trim();
     stats.push({
@@ -1002,25 +948,27 @@ async function findProviderCacheHitRateLeaderboardWithTimezone(
       cacheHitRate: clampRatio01(row.cacheHitRate),
       cacheCoefficientBp:
         billingModelSource === "redirected"
-          ? (modelCacheCoefficients.get(row.providerId)?.get(modelCacheKey)?.coefficientBp ?? null)
+          ? (modelCacheCoefficients?.get(row.providerId)?.get(modelCacheKey)?.coefficientBp ?? null)
           : null,
     });
     modelStatsByProvider.set(row.providerId, stats);
   }
 
-  const entries: ProviderCacheHitRateLeaderboardEntry[] = rankings.map((entry) => ({
-    providerId: entry.providerId,
-    providerName: entry.providerName,
-    totalRequests: entry.totalRequests,
-    totalCost: parseFloat(entry.totalCost),
-    cacheReadTokens: entry.cacheReadTokens,
-    cacheCreationCost: parseFloat(entry.cacheCreationCost),
-    totalInputTokens: entry.totalInputTokens,
-    totalTokens: entry.totalInputTokens, // deprecated, for backward compatibility
-    cacheHitRate: clampRatio01(entry.cacheHitRate),
-    cacheCoefficientBp: cacheCoefficients.get(entry.providerId)?.coefficientBp ?? null,
-    modelStats: modelStatsByProvider.get(entry.providerId) ?? [],
-  }));
+  const entries: ProviderCacheHitRateLeaderboardEntry[] = rankings
+    .filter((row) => !row.isModel)
+    .map((entry) => ({
+      providerId: entry.providerId,
+      providerName: entry.providerName,
+      totalRequests: entry.totalRequests,
+      totalCost: parseFloat(entry.totalCost),
+      cacheReadTokens: entry.cacheReadTokens,
+      cacheCreationCost: parseFloat(entry.cacheCreationCost),
+      totalInputTokens: entry.totalInputTokens,
+      totalTokens: entry.totalInputTokens, // deprecated, for backward compatibility
+      cacheHitRate: clampRatio01(entry.cacheHitRate),
+      cacheCoefficientBp: cacheCoefficients.get(entry.providerId)?.coefficientBp ?? null,
+      modelStats: modelStatsByProvider.get(entry.providerId) ?? [],
+    }));
 
   // 默认排序：缓存系数 DESC（无数据排最后），并列再按缓存命中率 DESC
   entries.sort((a, b) => {
@@ -1076,8 +1024,11 @@ async function findUserCacheHitRateLeaderboardWithTimezone(
     whereConditions.push(userFilterCondition);
   }
 
+  const source = includeModelStats ? (await getSystemSettings()).billingModelSource : undefined;
+  const grouping = leaderboardGrouping(usageLedger.userId, users.name, source);
   const rankings = await db
     .select({
+      ...grouping.fields,
       userId: usageLedger.userId,
       userName: users.name,
       totalRequests: sql<number>`count(*)::double precision`,
@@ -1090,55 +1041,34 @@ async function findUserCacheHitRateLeaderboardWithTimezone(
     .from(usageLedger)
     .innerJoin(users, and(sql`${usageLedger.userId} = ${users.id}`, isNull(users.deletedAt)))
     .where(and(...whereConditions))
-    .groupBy(usageLedger.userId, users.name)
-    .orderBy(desc(cacheHitRateExpr), desc(sql`count(*)`), asc(users.name), asc(usageLedger.userId));
+    .groupBy(...grouping.groupBy)
+    .orderBy(
+      desc(cacheHitRateExpr),
+      desc(sql`count(*)`),
+      asc(users.name),
+      asc(usageLedger.userId),
+      ...(grouping.model ? [asc(grouping.model)] : [])
+    );
 
-  const baseEntries: UserCacheHitRateLeaderboardEntry[] = rankings.map((entry) => ({
-    userId: entry.userId,
-    userName: entry.userName,
-    totalRequests: entry.totalRequests,
-    totalCost: parseFloat(entry.totalCost),
-    cacheReadTokens: entry.cacheReadTokens,
-    cacheCreationCost: parseFloat(entry.cacheCreationCost),
-    totalInputTokens: entry.totalInputTokens,
-    totalTokens: entry.totalInputTokens,
-    cacheHitRate: clampRatio01(entry.cacheHitRate),
-  }));
+  const baseEntries: UserCacheHitRateLeaderboardEntry[] = rankings
+    .filter((row) => !row.isModel)
+    .map((entry) => ({
+      userId: entry.userId,
+      userName: entry.userName,
+      totalRequests: entry.totalRequests,
+      totalCost: parseFloat(entry.totalCost),
+      cacheReadTokens: entry.cacheReadTokens,
+      cacheCreationCost: parseFloat(entry.cacheCreationCost),
+      totalInputTokens: entry.totalInputTokens,
+      totalTokens: entry.totalInputTokens,
+      cacheHitRate: clampRatio01(entry.cacheHitRate),
+    }));
 
   if (!includeModelStats) return baseEntries;
 
-  const systemSettings = await getSystemSettings();
-  const billingModelSource = systemSettings.billingModelSource;
-  const rawModelField =
-    billingModelSource === "original"
-      ? sql<string>`COALESCE(${usageLedger.originalModel}, ${usageLedger.model})`
-      : sql<string>`COALESCE(${usageLedger.model}, ${usageLedger.originalModel})`;
-  const modelField = sql<string | null>`NULLIF(TRIM(${rawModelField}), '')`;
-
-  const modelTotalInput = sql<number>`COALESCE(sum(${totalInputTokensExpr})::double precision, 0::double precision)`;
-  const modelCacheRead = sql<number>`COALESCE(sum(COALESCE(${usageLedger.cacheReadInputTokens}, 0))::double precision, 0::double precision)`;
-  const modelCacheHitRate = sql<number>`COALESCE(
-    ${modelCacheRead} / NULLIF(${modelTotalInput}, 0::double precision),
-    0::double precision
-  )`;
-
-  const modelRows = await db
-    .select({
-      userId: usageLedger.userId,
-      model: modelField,
-      totalRequests: sql<number>`count(*)::double precision`,
-      cacheReadTokens: modelCacheRead,
-      totalInputTokens: modelTotalInput,
-      cacheHitRate: modelCacheHitRate,
-    })
-    .from(usageLedger)
-    .innerJoin(users, and(sql`${usageLedger.userId} = ${users.id}`, isNull(users.deletedAt)))
-    .where(and(...whereConditions))
-    .groupBy(usageLedger.userId, modelField)
-    .orderBy(desc(modelCacheHitRate), desc(sql`count(*)`), asc(modelField));
-
   const modelStatsByUser = new Map<number, UserCacheHitModelStat[]>();
-  for (const row of modelRows) {
+  for (const row of rankings) {
+    if (!row.isModel) continue;
     const stats = modelStatsByUser.get(row.userId) ?? [];
     stats.push({
       model: row.model,

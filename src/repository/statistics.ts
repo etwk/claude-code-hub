@@ -306,21 +306,23 @@ export async function getUserStatisticsFromDB(
   const timezone = timezoneOverride ?? (await resolveSystemTimezone());
   const { startTs, endTs, bucketExpr } = getTimeRangeSqlConfig(timeRange, timezone);
 
+  // Aggregate before joining names, so the join processes user/bucket groups
+  // rather than historical requests. Drive the result from users for zero-fill.
   const statsQuery = sql`
-    SELECT
-      u.id AS user_id,
-      u.name AS user_name,
-      ${bucketExpr} AS bucket,
-      COUNT(usage_ledger.id) AS api_calls,
-      COALESCE(SUM(usage_ledger.cost_usd), 0) AS total_cost
+    SELECT u.id AS user_id, u.name AS user_name, totals.bucket,
+           totals.api_calls, totals.total_cost
     FROM users u
-    LEFT JOIN usage_ledger ON u.id = usage_ledger.user_id
-      AND usage_ledger.created_at >= ${startTs}
-      AND usage_ledger.created_at < ${endTs}
-      AND ${LEDGER_BILLING_CONDITION}
+    LEFT JOIN (
+      SELECT usage_ledger.user_id, ${bucketExpr} AS bucket, COUNT(*) AS api_calls,
+             COALESCE(SUM(usage_ledger.cost_usd), 0) AS total_cost
+      FROM usage_ledger
+      WHERE usage_ledger.created_at >= ${startTs}
+        AND usage_ledger.created_at < ${endTs}
+        AND ${LEDGER_BILLING_CONDITION}
+      GROUP BY usage_ledger.user_id, bucket
+    ) totals ON totals.user_id = u.id
     WHERE u.deleted_at IS NULL
-    GROUP BY u.id, u.name, bucket
-    ORDER BY bucket ASC, u.name ASC
+    ORDER BY totals.bucket ASC, u.name ASC
   `;
 
   const [buckets, statsResult] = await Promise.all([
@@ -417,53 +419,43 @@ export async function getMixedStatisticsFromDB(
   const timezone = timezoneOverride ?? (await resolveSystemTimezone());
   const { startTs, endTs, bucketExpr } = getTimeRangeSqlConfig(timeRange, timezone);
 
-  const ownKeysQuery = sql`
-    SELECT
-      k.id AS key_id,
-      k.name AS key_name,
-      ${bucketExpr} AS bucket,
-      COUNT(usage_ledger.id) AS api_calls,
-      COALESCE(SUM(usage_ledger.cost_usd), 0) AS total_cost
+  // Other users share one group per bucket, regardless of key or current user
+  // metadata. Our own revoked/unknown keys must not leak into that group.
+  const statsQuery = sql`
+    WITH totals AS (
+      SELECT CASE WHEN usage_ledger.user_id = ${userId} THEN usage_ledger.key END AS own_key,
+             ${bucketExpr} AS bucket, COUNT(*) AS api_calls,
+             COALESCE(SUM(usage_ledger.cost_usd), 0) AS total_cost
+      FROM usage_ledger
+      WHERE usage_ledger.created_at >= ${startTs}
+        AND usage_ledger.created_at < ${endTs}
+        AND ${LEDGER_BILLING_CONDITION}
+      GROUP BY 1, 2
+    )
+    SELECT k.id AS key_id, k.name AS key_name, totals.bucket, totals.api_calls, totals.total_cost
     FROM keys k
-    LEFT JOIN usage_ledger ON usage_ledger.key = k.key
-      AND usage_ledger.user_id = ${userId}
-      AND usage_ledger.created_at >= ${startTs}
-      AND usage_ledger.created_at < ${endTs}
-      AND ${LEDGER_BILLING_CONDITION}
-    WHERE k.user_id = ${userId}
-      AND k.deleted_at IS NULL
-    GROUP BY k.id, k.name, bucket
-    ORDER BY bucket ASC, k.name ASC
+    LEFT JOIN totals ON totals.own_key = k.key
+    WHERE k.user_id = ${userId} AND k.deleted_at IS NULL
+    UNION ALL
+    SELECT NULL, NULL, bucket, api_calls, total_cost FROM totals WHERE own_key IS NULL
+    ORDER BY bucket ASC, key_name ASC
   `;
 
-  const othersQuery = sql`
-    SELECT
-      ${bucketExpr} AS bucket,
-      COUNT(usage_ledger.id) AS api_calls,
-      COALESCE(SUM(usage_ledger.cost_usd), 0) AS total_cost
-    FROM usage_ledger
-    WHERE usage_ledger.user_id <> ${userId}
-      AND usage_ledger.created_at >= ${startTs}
-      AND usage_ledger.created_at < ${endTs}
-      AND ${LEDGER_BILLING_CONDITION}
-    GROUP BY bucket
-    ORDER BY bucket ASC
-  `;
-
-  const [buckets, ownKeysResult, othersResult] = await Promise.all([
+  const [buckets, statsResult] = await Promise.all([
     getTimeBuckets(timeRange, timezone),
-    db.execute(ownKeysQuery),
-    db.execute(othersQuery),
+    db.execute<KeyBucketStatsRow | (MixedOthersBucketStatsRow & { key_id: null })>(statsQuery),
   ]);
+  const ownKeys: KeyBucketStatsRow[] = [];
+  const others: MixedOthersBucketStatsRow[] = [];
+  for (const row of statsResult) {
+    if (row.key_id === null) others.push(row);
+    else ownKeys.push(row);
+  }
 
   return {
-    ownKeys: zeroFillKeyStats(
-      Array.from(ownKeysResult) as KeyBucketStatsRow[],
-      buckets,
-      timezone
-    ) as unknown as DatabaseKeyStatRow[],
+    ownKeys: zeroFillKeyStats(ownKeys, buckets, timezone) as unknown as DatabaseKeyStatRow[],
     othersAggregate: zeroFillMixedOthersStats(
-      Array.from(othersResult) as MixedOthersBucketStatsRow[],
+      others,
       buckets,
       timezone
     ) as unknown as DatabaseStatRow[],

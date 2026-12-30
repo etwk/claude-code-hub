@@ -102,83 +102,60 @@ export async function getOverviewMetricsWithComparison(
   const yesterdayEndLocal = sql`(${yesterdayStartLocal} + (${nowLocal} - ${todayStartLocal}))`;
   const yesterdayEnd = sql`(${yesterdayEndLocal} AT TIME ZONE ${timezone})`;
 
-  // 用户过滤条件
-  const userCondition = userId ? eq(usageLedger.userId, userId) : undefined;
+  const filter = and(LEDGER_BILLING_CONDITION, userId ? eq(usageLedger.userId, userId) : undefined);
 
-  // 并行查询今日数据、昨日同时段数据、最近1分钟数据
-  const [todayResult, yesterdayResult, rpmResult] = await Promise.all([
-    // 今日数据（从今日 00:00 到现在）
-    db
-      .select({
-        requestCount: count(),
-        totalCost: sum(usageLedger.costUsd),
-        avgDuration: avg(usageLedger.durationMs),
-        errorCount: sql<number>`count(*) FILTER (WHERE NOT ${usageLedger.isSuccess})`,
-      })
-      .from(usageLedger)
-      .where(
-        and(
-          LEDGER_BILLING_CONDITION,
-          userCondition,
-          gte(usageLedger.createdAt, todayStart),
-          lt(usageLedger.createdAt, tomorrowStart)
-        )
-      ),
-
-    // 昨日同时段数据（昨日 00:00 到昨日的当前时刻）
-    db
-      .select({
-        requestCount: count(),
-        totalCost: sum(usageLedger.costUsd),
-        avgDuration: avg(usageLedger.durationMs),
-      })
-      .from(usageLedger)
-      .where(
-        and(
-          LEDGER_BILLING_CONDITION,
-          userCondition,
-          gte(usageLedger.createdAt, yesterdayStart),
-          lt(usageLedger.createdAt, yesterdayEnd)
-        )
-      ),
-
-    // 最近1分钟请求数 (RPM)
-    db
-      .select({
-        requestCount: count(),
-      })
-      .from(usageLedger)
-      .where(
-        and(
-          LEDGER_BILLING_CONDITION,
-          userCondition,
-          gte(usageLedger.createdAt, sql`CURRENT_TIMESTAMP - INTERVAL '1 minute'`)
-        )
-      ),
-  ]);
-
-  const today = todayResult[0];
-  const yesterday = yesterdayResult[0];
-  const rpm = rpmResult[0];
+  // Keep the ranges independently indexable: yesterday's remaining hours are not
+  // part of either comparison period, and RPM has no upper bound. One statement
+  // shares the clock and the ledger snapshot across all three metrics.
+  const [row] = await db.execute<{
+    today_requests: string;
+    today_cost: string | null;
+    today_duration: string | null;
+    today_errors: string;
+    yesterday_requests: string;
+    yesterday_cost: string | null;
+    yesterday_duration: string | null;
+    recent_minute_requests: string;
+  }>(sql`
+    SELECT today.*, yesterday.*, rpm.*
+    FROM (
+      SELECT count(*) AS today_requests, sum(${usageLedger.costUsd}) AS today_cost,
+             avg(${usageLedger.durationMs}) AS today_duration,
+             count(*) FILTER (WHERE NOT ${usageLedger.isSuccess}) AS today_errors
+      FROM ${usageLedger}
+      WHERE ${filter} AND ${usageLedger.createdAt} >= ${todayStart}
+                      AND ${usageLedger.createdAt} < ${tomorrowStart}
+    ) today
+    CROSS JOIN (
+      SELECT count(*) AS yesterday_requests, sum(${usageLedger.costUsd}) AS yesterday_cost,
+             avg(${usageLedger.durationMs}) AS yesterday_duration
+      FROM ${usageLedger}
+      WHERE ${filter} AND ${usageLedger.createdAt} >= ${yesterdayStart}
+                      AND ${usageLedger.createdAt} < ${yesterdayEnd}
+    ) yesterday
+    CROSS JOIN (
+      SELECT count(*) AS recent_minute_requests
+      FROM ${usageLedger}
+      WHERE ${filter} AND ${usageLedger.createdAt} >= CURRENT_TIMESTAMP - INTERVAL '1 minute'
+    ) rpm
+  `);
 
   // 处理今日数据
-  const todayCostDecimal = toCostDecimal(today.totalCost) ?? new Decimal(0);
+  const todayCostDecimal = toCostDecimal(row.today_cost) ?? new Decimal(0);
   const todayCost = todayCostDecimal.toDecimalPlaces(6).toNumber();
-  const todayAvgResponseTime = today.avgDuration ? Math.round(Number(today.avgDuration)) : 0;
-  const todayRequestCount = Number(today.requestCount || 0);
-  const todayErrorCount = Number(today.errorCount || 0);
+  const todayAvgResponseTime = Math.round(Number(row.today_duration ?? 0));
+  const todayRequestCount = Number(row.today_requests);
+  const todayErrorCount = Number(row.today_errors);
   const todayErrorRate =
     todayRequestCount > 0
       ? parseFloat(((todayErrorCount / todayRequestCount) * 100).toFixed(2))
       : 0;
 
   // 处理昨日同时段数据
-  const yesterdayCostDecimal = toCostDecimal(yesterday.totalCost) ?? new Decimal(0);
+  const yesterdayCostDecimal = toCostDecimal(row.yesterday_cost) ?? new Decimal(0);
   const yesterdaySamePeriodCost = yesterdayCostDecimal.toDecimalPlaces(6).toNumber();
-  const yesterdaySamePeriodAvgResponseTime = yesterday.avgDuration
-    ? Math.round(Number(yesterday.avgDuration))
-    : 0;
-  const yesterdaySamePeriodRequests = Number(yesterday.requestCount || 0);
+  const yesterdaySamePeriodAvgResponseTime = Math.round(Number(row.yesterday_duration ?? 0));
+  const yesterdaySamePeriodRequests = Number(row.yesterday_requests);
 
   return {
     todayRequests: todayRequestCount,
@@ -188,6 +165,6 @@ export async function getOverviewMetricsWithComparison(
     yesterdaySamePeriodRequests,
     yesterdaySamePeriodCost,
     yesterdaySamePeriodAvgResponseTime,
-    recentMinuteRequests: Number(rpm.requestCount || 0),
+    recentMinuteRequests: Number(row.recent_minute_requests),
   };
 }

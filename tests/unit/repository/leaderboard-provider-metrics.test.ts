@@ -9,12 +9,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * - ProviderCacheHitRateLeaderboardEntry.modelStats: nested model-level breakdown
  */
 
-const createChainMock = (resolvedData: unknown[]) => ({
+const createChainMock = (resolvedData: unknown[], models: Record<string, unknown>[] = []) => ({
   from: vi.fn().mockReturnThis(),
   innerJoin: vi.fn().mockReturnThis(),
   where: vi.fn().mockReturnThis(),
   groupBy: vi.fn().mockReturnThis(),
-  orderBy: vi.fn().mockResolvedValue(resolvedData),
+  orderBy: vi
+    .fn()
+    .mockResolvedValue([...resolvedData, ...models.map((row) => ({ ...row, isModel: true }))]),
 });
 
 // Track select calls to return different chains for different queries
@@ -288,70 +290,72 @@ describe("Provider Leaderboard Model Breakdown", () => {
 
   it("includes modelStats when includeModelStats=true and excludes empty model names", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "provider-a",
-          totalRequests: 100,
-          totalCost: "10.0",
-          totalTokens: 1000,
-          successRate: 0.9,
-          avgTtftMs: 200,
-          avgTokensPerSecond: 50,
-        },
-        {
-          providerId: 2,
-          providerName: "provider-b",
-          totalRequests: 50,
-          totalCost: "5.0",
-          totalTokens: 500,
-          successRate: 0.8,
-          avgTtftMs: 300,
-          avgTokensPerSecond: 40,
-        },
-      ]),
-      createChainMock([
-        {
-          providerId: 1,
-          model: "model-a",
-          totalRequests: 60,
-          totalCost: "6.0",
-          totalTokens: 600,
-          successRate: 0.95,
-          avgTtftMs: 120,
-          avgTokensPerSecond: 55,
-        },
-        {
-          providerId: 1,
-          model: "model-b",
-          totalRequests: 40,
-          totalCost: "4.0",
-          totalTokens: 400,
-          successRate: 0.85,
-          avgTtftMs: 180,
-          avgTokensPerSecond: 45,
-        },
-        {
-          providerId: 2,
-          model: "",
-          totalRequests: 1,
-          totalCost: "0.1",
-          totalTokens: 10,
-          successRate: 0,
-          avgTtftMs: 0,
-          avgTokensPerSecond: 0,
-        },
-        {
-          providerId: 2,
-          model: "model-c",
-          totalRequests: 50,
-          totalCost: "5.0",
-          totalTokens: 500,
-          successRate: 0.8,
-          avgTtftMs: 300,
-          avgTokensPerSecond: 40,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "provider-a",
+            totalRequests: 100,
+            totalCost: "10.0",
+            totalTokens: 1000,
+            successRate: 0.9,
+            avgTtftMs: 200,
+            avgTokensPerSecond: 50,
+          },
+          {
+            providerId: 2,
+            providerName: "provider-b",
+            totalRequests: 50,
+            totalCost: "5.0",
+            totalTokens: 500,
+            successRate: 0.8,
+            avgTtftMs: 300,
+            avgTokensPerSecond: 40,
+          },
+        ],
+        [
+          {
+            providerId: 1,
+            model: "model-a",
+            totalRequests: 60,
+            totalCost: "6.0",
+            totalTokens: 600,
+            successRate: 0.95,
+            avgTtftMs: 120,
+            avgTokensPerSecond: 55,
+          },
+          {
+            providerId: 1,
+            model: "model-b",
+            totalRequests: 40,
+            totalCost: "4.0",
+            totalTokens: 400,
+            successRate: 0.85,
+            avgTtftMs: 180,
+            avgTokensPerSecond: 45,
+          },
+          {
+            providerId: 2,
+            model: "",
+            totalRequests: 1,
+            totalCost: "0.1",
+            totalTokens: 10,
+            successRate: 0,
+            avgTtftMs: 0,
+            avgTokensPerSecond: 0,
+          },
+          {
+            providerId: 2,
+            model: "model-c",
+            totalRequests: 50,
+            totalCost: "5.0",
+            totalTokens: 500,
+            successRate: 0.8,
+            avgTtftMs: 300,
+            avgTokensPerSecond: 40,
+          },
+        ]
+      ),
     ];
 
     const { findDailyProviderLeaderboard } = await import("@/repository/leaderboard");
@@ -376,30 +380,32 @@ describe("Provider Leaderboard Model Breakdown", () => {
 
   it("keeps redirected model successRate and joins the model cache coefficient", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "provider-a",
-          totalRequests: 10,
-          totalCost: "1.0",
-          totalTokens: 100,
-          successRate: 0.9,
-          avgTtftMs: 100,
-          avgTokensPerSecond: 10,
-        },
-      ]),
-      createChainMock([
-        {
-          providerId: 1,
-          model: "redirected-model",
-          totalRequests: 10,
-          totalCost: "1.0",
-          totalTokens: 100,
-          successRate: 0.9,
-          avgTtftMs: 100,
-          avgTokensPerSecond: 10,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "provider-a",
+            totalRequests: 10,
+            totalCost: "1.0",
+            totalTokens: 100,
+            successRate: 0.9,
+            avgTtftMs: 100,
+            avgTokensPerSecond: 10,
+          },
+        ],
+        [
+          {
+            providerId: 1,
+            model: "redirected-model",
+            totalRequests: 10,
+            totalCost: "1.0",
+            totalTokens: 100,
+            successRate: 0.9,
+            avgTtftMs: 100,
+            avgTokensPerSecond: 10,
+          },
+        ]
+      ),
     ];
     mocks.getProviderModelCacheCoefficients.mockResolvedValue(
       new Map([
@@ -450,36 +456,38 @@ describe("Provider Cache Hit Rate Model Breakdown", () => {
 
   it("includes modelStats field on cache-hit leaderboard entries", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "cache-provider",
-          totalRequests: 50,
-          totalCost: "2.5",
-          cacheReadTokens: 10000,
-          cacheCreationCost: "1.0",
-          totalInputTokens: 20000,
-          cacheHitRate: 0.5,
-        },
-      ]),
-      createChainMock([
-        {
-          providerId: 1,
-          model: "claude-3-opus",
-          totalRequests: 30,
-          cacheReadTokens: 8000,
-          totalInputTokens: 15000,
-          cacheHitRate: 0.53,
-        },
-        {
-          providerId: 1,
-          model: "claude-3-sonnet",
-          totalRequests: 20,
-          cacheReadTokens: 2000,
-          totalInputTokens: 5000,
-          cacheHitRate: 0.4,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "cache-provider",
+            totalRequests: 50,
+            totalCost: "2.5",
+            cacheReadTokens: 10000,
+            cacheCreationCost: "1.0",
+            totalInputTokens: 20000,
+            cacheHitRate: 0.5,
+          },
+        ],
+        [
+          {
+            providerId: 1,
+            model: "claude-3-opus",
+            totalRequests: 30,
+            cacheReadTokens: 8000,
+            totalInputTokens: 15000,
+            cacheHitRate: 0.53,
+          },
+          {
+            providerId: 1,
+            model: "claude-3-sonnet",
+            totalRequests: 20,
+            cacheReadTokens: 2000,
+            totalInputTokens: 5000,
+            cacheHitRate: 0.4,
+          },
+        ]
+      ),
     ];
 
     const { findDailyProviderCacheHitRateLeaderboard } = await import("@/repository/leaderboard");
@@ -495,28 +503,30 @@ describe("Provider Cache Hit Rate Model Breakdown", () => {
 
   it("matches cache coefficients with a normalized model key", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "cache-provider",
-          totalRequests: 10,
-          totalCost: "1.0",
-          cacheReadTokens: 500,
-          cacheCreationCost: "0.2",
-          totalInputTokens: 1000,
-          cacheHitRate: 0.5,
-        },
-      ]),
-      createChainMock([
-        {
-          providerId: 1,
-          model: "  claude-3-opus  ",
-          totalRequests: 10,
-          cacheReadTokens: 500,
-          totalInputTokens: 1000,
-          cacheHitRate: 0.5,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "cache-provider",
+            totalRequests: 10,
+            totalCost: "1.0",
+            cacheReadTokens: 500,
+            cacheCreationCost: "0.2",
+            totalInputTokens: 1000,
+            cacheHitRate: 0.5,
+          },
+        ],
+        [
+          {
+            providerId: 1,
+            model: "  claude-3-opus  ",
+            totalRequests: 10,
+            cacheReadTokens: 500,
+            totalInputTokens: 1000,
+            cacheHitRate: 0.5,
+          },
+        ]
+      ),
     ];
     mocks.getProviderModelCacheCoefficients.mockResolvedValue(
       new Map([
@@ -545,29 +555,31 @@ describe("Provider Cache Hit Rate Model Breakdown", () => {
 
   it("falls back to cacheHitRate descending when no provider has a cache coefficient", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "high-cache",
-          totalRequests: 50,
-          totalCost: "2.5",
-          cacheReadTokens: 15000,
-          cacheCreationCost: "1.0",
-          totalInputTokens: 20000,
-          cacheHitRate: 0.75,
-        },
-        {
-          providerId: 2,
-          providerName: "low-cache",
-          totalRequests: 30,
-          totalCost: "1.0",
-          cacheReadTokens: 2000,
-          cacheCreationCost: "0.5",
-          totalInputTokens: 10000,
-          cacheHitRate: 0.2,
-        },
-      ]),
-      createChainMock([]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "high-cache",
+            totalRequests: 50,
+            totalCost: "2.5",
+            cacheReadTokens: 15000,
+            cacheCreationCost: "1.0",
+            totalInputTokens: 20000,
+            cacheHitRate: 0.75,
+          },
+          {
+            providerId: 2,
+            providerName: "low-cache",
+            totalRequests: 30,
+            totalCost: "1.0",
+            cacheReadTokens: 2000,
+            cacheCreationCost: "0.5",
+            totalInputTokens: 10000,
+            cacheHitRate: 0.2,
+          },
+        ],
+        []
+      ),
     ];
 
     const { findDailyProviderCacheHitRateLeaderboard } = await import("@/repository/leaderboard");
@@ -581,44 +593,46 @@ describe("Provider Cache Hit Rate Model Breakdown", () => {
 
   it("model breakdown excludes empty model names and has deterministic order", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "provider-a",
-          totalRequests: 50,
-          totalCost: "2.5",
-          cacheReadTokens: 10000,
-          cacheCreationCost: "1.0",
-          totalInputTokens: 20000,
-          cacheHitRate: 0.5,
-        },
-      ]),
-      createChainMock([
-        {
-          providerId: 1,
-          model: "claude-3-opus",
-          totalRequests: 30,
-          cacheReadTokens: 8000,
-          totalInputTokens: 15000,
-          cacheHitRate: 0.53,
-        },
-        {
-          providerId: 1,
-          model: "",
-          totalRequests: 5,
-          cacheReadTokens: 100,
-          totalInputTokens: 500,
-          cacheHitRate: 0.2,
-        },
-        {
-          providerId: 1,
-          model: "claude-3-sonnet",
-          totalRequests: 15,
-          cacheReadTokens: 1900,
-          totalInputTokens: 4500,
-          cacheHitRate: 0.42,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "provider-a",
+            totalRequests: 50,
+            totalCost: "2.5",
+            cacheReadTokens: 10000,
+            cacheCreationCost: "1.0",
+            totalInputTokens: 20000,
+            cacheHitRate: 0.5,
+          },
+        ],
+        [
+          {
+            providerId: 1,
+            model: "claude-3-opus",
+            totalRequests: 30,
+            cacheReadTokens: 8000,
+            totalInputTokens: 15000,
+            cacheHitRate: 0.53,
+          },
+          {
+            providerId: 1,
+            model: "",
+            totalRequests: 5,
+            cacheReadTokens: 100,
+            totalInputTokens: 500,
+            cacheHitRate: 0.2,
+          },
+          {
+            providerId: 1,
+            model: "claude-3-sonnet",
+            totalRequests: 15,
+            cacheReadTokens: 1900,
+            totalInputTokens: 4500,
+            cacheHitRate: 0.42,
+          },
+        ]
+      ),
     ];
 
     const { findDailyProviderCacheHitRateLeaderboard } = await import("@/repository/leaderboard");
@@ -640,19 +654,21 @@ describe("Provider Cache Hit Rate Model Breakdown", () => {
 
   it("preserves all existing provider-level fields unchanged", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "full-provider",
-          totalRequests: 50,
-          totalCost: "2.5",
-          cacheReadTokens: 10000,
-          cacheCreationCost: "1.0",
-          totalInputTokens: 20000,
-          cacheHitRate: 0.5,
-        },
-      ]),
-      createChainMock([]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "full-provider",
+            totalRequests: 50,
+            totalCost: "2.5",
+            cacheReadTokens: 10000,
+            cacheCreationCost: "1.0",
+            totalInputTokens: 20000,
+            cacheHitRate: 0.5,
+          },
+        ],
+        []
+      ),
     ];
 
     const { findDailyProviderCacheHitRateLeaderboard } = await import("@/repository/leaderboard");
@@ -673,54 +689,56 @@ describe("Provider Cache Hit Rate Model Breakdown", () => {
 
   it("groups model stats correctly across multiple providers", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          providerId: 1,
-          providerName: "provider-alpha",
-          totalRequests: 50,
-          totalCost: "2.5",
-          cacheReadTokens: 10000,
-          cacheCreationCost: "1.0",
-          totalInputTokens: 20000,
-          cacheHitRate: 0.5,
-        },
-        {
-          providerId: 2,
-          providerName: "provider-beta",
-          totalRequests: 30,
-          totalCost: "1.0",
-          cacheReadTokens: 5000,
-          cacheCreationCost: "0.5",
-          totalInputTokens: 10000,
-          cacheHitRate: 0.5,
-        },
-      ]),
-      createChainMock([
-        {
-          providerId: 1,
-          model: "model-a",
-          totalRequests: 30,
-          cacheReadTokens: 6000,
-          totalInputTokens: 12000,
-          cacheHitRate: 0.5,
-        },
-        {
-          providerId: 1,
-          model: "model-b",
-          totalRequests: 20,
-          cacheReadTokens: 4000,
-          totalInputTokens: 8000,
-          cacheHitRate: 0.5,
-        },
-        {
-          providerId: 2,
-          model: "model-c",
-          totalRequests: 30,
-          cacheReadTokens: 5000,
-          totalInputTokens: 10000,
-          cacheHitRate: 0.5,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            providerId: 1,
+            providerName: "provider-alpha",
+            totalRequests: 50,
+            totalCost: "2.5",
+            cacheReadTokens: 10000,
+            cacheCreationCost: "1.0",
+            totalInputTokens: 20000,
+            cacheHitRate: 0.5,
+          },
+          {
+            providerId: 2,
+            providerName: "provider-beta",
+            totalRequests: 30,
+            totalCost: "1.0",
+            cacheReadTokens: 5000,
+            cacheCreationCost: "0.5",
+            totalInputTokens: 10000,
+            cacheHitRate: 0.5,
+          },
+        ],
+        [
+          {
+            providerId: 1,
+            model: "model-a",
+            totalRequests: 30,
+            cacheReadTokens: 6000,
+            totalInputTokens: 12000,
+            cacheHitRate: 0.5,
+          },
+          {
+            providerId: 1,
+            model: "model-b",
+            totalRequests: 20,
+            cacheReadTokens: 4000,
+            totalInputTokens: 8000,
+            cacheHitRate: 0.5,
+          },
+          {
+            providerId: 2,
+            model: "model-c",
+            totalRequests: 30,
+            cacheReadTokens: 5000,
+            totalInputTokens: 10000,
+            cacheHitRate: 0.5,
+          },
+        ]
+      ),
     ];
 
     const { findDailyProviderCacheHitRateLeaderboard } = await import("@/repository/leaderboard");
@@ -809,12 +827,14 @@ describe("Provider Leaderboard Cache Coefficient", () => {
 
   it("cache hit leaderboard sorts by coefficientBp descending with nulls last", async () => {
     chainMocks = [
-      createChainMock([
-        cacheRow(1, "high-hit-no-coefficient", 0.9),
-        cacheRow(2, "low-hit-high-coefficient", 0.3),
-        cacheRow(3, "mid-hit-low-coefficient", 0.6),
-      ]),
-      createChainMock([]),
+      createChainMock(
+        [
+          cacheRow(1, "high-hit-no-coefficient", 0.9),
+          cacheRow(2, "low-hit-high-coefficient", 0.3),
+          cacheRow(3, "mid-hit-low-coefficient", 0.6),
+        ],
+        []
+      ),
     ];
     mocks.getProviderCacheCoefficients.mockResolvedValue(
       coefficientMap([
@@ -832,10 +852,7 @@ describe("Provider Leaderboard Cache Coefficient", () => {
   });
 
   it("cache hit leaderboard breaks coefficient ties by cacheHitRate descending", async () => {
-    chainMocks = [
-      createChainMock([cacheRow(1, "low-hit", 0.2), cacheRow(2, "high-hit", 0.8)]),
-      createChainMock([]),
-    ];
+    chainMocks = [createChainMock([cacheRow(1, "low-hit", 0.2), cacheRow(2, "high-hit", 0.8)])];
     mocks.getProviderCacheCoefficients.mockResolvedValue(
       coefficientMap([
         { providerId: 1, coefficientBp: 5000 },
