@@ -1,5 +1,11 @@
 import type { ReactNode } from "react";
 import { beforeEach, describe, expect, test, vi } from "vitest";
+import BigScreenLayout, {
+  generateMetadata as generateBigScreenMetadata,
+} from "@/app/[locale]/internal/dashboard/big-screen/layout";
+import UsageDocLayout, {
+  generateMetadata as generateUsageDocMetadata,
+} from "@/app/[locale]/usage-doc/layout";
 
 const authMocks = vi.hoisted(() => ({
   getSession: vi.fn(async () => null),
@@ -51,9 +57,7 @@ describe("Next.js async params compatibility", () => {
   });
 
   test("usage-doc generateMetadata awaits params before reading locale", async () => {
-    const { generateMetadata } = await import("@/app/[locale]/usage-doc/layout");
-
-    const metadata = await generateMetadata({
+    const metadata = await generateUsageDocMetadata({
       params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
     });
 
@@ -64,17 +68,15 @@ describe("Next.js async params compatibility", () => {
   });
 
   test("UsageDocLayout awaits params before reading locale (session/no-session branches)", async () => {
-    const UsageDocLayoutModule = await import("@/app/[locale]/usage-doc/layout");
-
     authMocks.getSession.mockResolvedValueOnce(null);
-    const noSession = await UsageDocLayoutModule.default({
+    const noSession = await UsageDocLayout({
       children: <div />,
       params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
     });
     expect(noSession).toBeTruthy();
 
     authMocks.getSession.mockResolvedValueOnce({} as never);
-    const hasSession = await UsageDocLayoutModule.default({
+    const hasSession = await UsageDocLayout({
       children: <div />,
       params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
     });
@@ -82,11 +84,7 @@ describe("Next.js async params compatibility", () => {
   });
 
   test("big-screen generateMetadata awaits params before reading locale", async () => {
-    const BigScreenLayoutModule = await import(
-      "@/app/[locale]/internal/dashboard/big-screen/layout"
-    );
-
-    const metadata = await BigScreenLayoutModule.generateMetadata({
+    const metadata = await generateBigScreenMetadata({
       params: makeAsyncParams("en") as unknown as Promise<{ locale: string }>,
     });
 
@@ -95,7 +93,10 @@ describe("Next.js async params compatibility", () => {
       description: "bigScreen.pageDescription.en",
     });
 
-    const element = BigScreenLayoutModule.default({ children: <div /> });
+    const element = await BigScreenLayout({
+      children: <div />,
+      params: makeAsyncParams("en"),
+    });
     expect(element).toBeTruthy();
   });
 });

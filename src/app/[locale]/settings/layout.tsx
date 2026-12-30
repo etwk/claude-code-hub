@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { RouteMessages } from "@/i18n/route-messages";
 import { redirect } from "@/i18n/routing";
 
 import { getSession } from "@/lib/auth";
@@ -31,27 +32,21 @@ export default async function SettingsLayout({
   const translatedNavItems = await getTranslatedNavItems(locale);
 
   return (
-    <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
-      <DashboardHeader session={session} locale={locale} />
-      <main className="mx-auto w-full max-w-7xl px-4 py-6 md:px-6 md:py-8 pb-24 md:pb-8">
-        <div className="space-y-6">
-          {/* Desktop: Grid layout with sidebar */}
+    <RouteMessages locale={locale}>
+      <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
+        <DashboardHeader session={session} locale={locale} />
+        <main className="mx-auto w-full max-w-7xl px-4 py-6 md:px-6 md:py-8 pb-24 md:pb-8">
           <div className="lg:grid lg:gap-6 lg:grid-cols-[220px_1fr]">
-            {/* Desktop sidebar */}
-            <aside className="hidden lg:block lg:sticky lg:top-24 lg:self-start">
+            {/* One nav instance: sidebar in the grid, tabs above content, or fixed bottom bar. */}
+            <div className="min-w-0 md:sticky md:top-16 md:z-10 lg:top-24 lg:z-auto lg:self-start">
               <SettingsNav items={translatedNavItems} />
-            </aside>
-            {/* Content area */}
+            </div>
             <div className="min-w-0 space-y-6">
-              {/* Tablet: Horizontal nav shown above content */}
-              <div className="lg:hidden">
-                <SettingsNav items={translatedNavItems} />
-              </div>
               <PageTransition>{children}</PageTransition>
             </div>
           </div>
-        </div>
-      </main>
-    </div>
+        </main>
+      </div>
+    </RouteMessages>
   );
 }

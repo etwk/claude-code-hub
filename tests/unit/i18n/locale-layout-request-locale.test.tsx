@@ -1,9 +1,15 @@
+import type { AbstractIntlMessages } from "next-intl";
 import type { ReactElement, ReactNode } from "react";
 import { describe, expect, test, vi } from "vitest";
+import RootLayout from "@/app/[locale]/layout";
 
 const nextIntlMocks = vi.hoisted(() => ({
   provider: vi.fn(({ children }: { children: ReactNode }) => children),
-  getMessages: vi.fn(async () => ({ dashboard: { nav: { dashboard: "Dashboard" } } })),
+  getMessages: vi.fn(async () => ({
+    common: { theme: "Theme" },
+    errors: { INTERNAL_ERROR: "Try again later" },
+    dashboard: { nav: { dashboard: "Dashboard" } },
+  })),
   setRequestLocale: vi.fn(),
 }));
 
@@ -16,11 +22,11 @@ vi.mock("next-intl/server", () => ({
   setRequestLocale: nextIntlMocks.setRequestLocale,
 }));
 
-vi.mock("next/headers", () => ({
-  headers: vi.fn(async () => ({
-    get: vi.fn(() => null),
-  })),
+const requestHeaders = vi.hoisted(() => ({
+  headers: vi.fn(async () => new Headers()),
 }));
+
+vi.mock("next/headers", () => requestHeaders);
 
 vi.mock("next/navigation", () => ({
   notFound: vi.fn(() => {
@@ -42,7 +48,7 @@ vi.mock("@/lib/layout-site-metadata", () => ({
 }));
 
 vi.mock("@/lib/public-status/layout-metadata", () => ({
-  resolveLayoutTimeZone: vi.fn(async () => "UTC"),
+  resolveLayoutTimeZone: vi.fn(async () => "Asia/Tokyo"),
   resolveSiteMetadataSource: vi.fn(async () => null),
 }));
 
@@ -58,7 +64,9 @@ vi.mock("@/app/providers", () => ({
 
 vi.mock("@/app/globals.css", () => ({}));
 
-function findProviderElement(node: ReactNode): ReactElement | null {
+type ProviderElement = ReactElement<{ children?: ReactNode; messages?: AbstractIntlMessages }>;
+
+function findProviderElement(node: ReactNode): ProviderElement | null {
   if (!node || typeof node !== "object") {
     return null;
   }
@@ -67,7 +75,7 @@ function findProviderElement(node: ReactNode): ReactElement | null {
     return null;
   }
 
-  const element = node as ReactElement<{ children?: ReactNode }>;
+  const element = node as ProviderElement;
 
   if (element.type === nextIntlMocks.provider) {
     return element;
@@ -87,8 +95,6 @@ function findProviderElement(node: ReactNode): ReactElement | null {
 
 describe("locale root layout", () => {
   test("pins next-intl request locale and provider locale to the route segment", async () => {
-    const { default: RootLayout } = await import("@/app/[locale]/layout");
-
     const tree = await RootLayout({
       children: <main />,
       params: Promise.resolve({ locale: "en" }),
@@ -101,6 +107,33 @@ describe("locale root layout", () => {
     expect.soft(provider?.props).toMatchObject({
       locale: "en",
       timeZone: "UTC",
+      now: expect.any(Date),
     });
+    expect(provider?.props.messages).toEqual({
+      common: { theme: "Theme" },
+      errors: { INTERNAL_ERROR: "Try again later" },
+    });
+  });
+
+  test("keeps the public status time zone and shared messages without serializing status labels twice", async () => {
+    requestHeaders.headers.mockResolvedValueOnce(new Headers({ "x-cch-public-status": "1" }));
+    const tree = await RootLayout({
+      children: <main />,
+      params: Promise.resolve({ locale: "ja" }),
+    });
+
+    expect(findProviderElement(tree)?.props).toMatchObject({
+      locale: "ja",
+      timeZone: "Asia/Tokyo",
+      messages: { common: { theme: "Theme" }, errors: { INTERNAL_ERROR: "Try again later" } },
+    });
+  });
+
+  test("rejects an unsupported route locale without loading messages", async () => {
+    nextIntlMocks.getMessages.mockClear();
+    await expect(
+      RootLayout({ children: <main />, params: Promise.resolve({ locale: "de" }) })
+    ).rejects.toThrow("notFound");
+    expect(nextIntlMocks.getMessages).not.toHaveBeenCalled();
   });
 });

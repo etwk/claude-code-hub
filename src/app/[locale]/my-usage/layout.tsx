@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { RouteMessages } from "@/i18n/route-messages";
 import { redirect } from "@/i18n/routing";
 import { getSession } from "@/lib/auth";
 
@@ -20,9 +21,20 @@ export default async function MyUsageLayout({
     return redirect({ href: "/dashboard", locale });
   }
 
+  // My Usage also renders the dashboard log table and its lazy detail dialogs.
   return (
-    <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
-      <main className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6">{children}</main>
-    </div>
+    <RouteMessages
+      locale={locale}
+      select={({ myUsage, dashboard, ipDetails, "provider-chain": providerChain }) => ({
+        myUsage,
+        dashboard,
+        ipDetails,
+        "provider-chain": providerChain,
+      })}
+    >
+      <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
+        <main className="mx-auto w-full max-w-4xl px-4 py-6 sm:px-6">{children}</main>
+      </div>
+    </RouteMessages>
   );
 }

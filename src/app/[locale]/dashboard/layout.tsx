@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { RouteMessages } from "@/i18n/route-messages";
 import { redirect } from "@/i18n/routing";
 
 import { getSession } from "@/lib/auth";
@@ -27,10 +28,12 @@ export default async function DashboardLayout({
   }
 
   return (
-    <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
-      <DashboardHeader session={session} locale={locale} />
-      <DashboardMain>{children}</DashboardMain>
-      <WebhookMigrationDialog />
-    </div>
+    <RouteMessages locale={locale}>
+      <div className="min-h-[var(--cch-viewport-height,100vh)] bg-background">
+        <DashboardHeader session={session} locale={locale} />
+        <DashboardMain>{children}</DashboardMain>
+        <WebhookMigrationDialog />
+      </div>
+    </RouteMessages>
   );
 }
