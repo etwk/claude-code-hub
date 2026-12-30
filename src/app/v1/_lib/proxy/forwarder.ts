@@ -1,6 +1,5 @@
 import { STATUS_CODES } from "node:http";
-import type { Readable } from "node:stream";
-import { Duplex, pipeline as streamPipeline } from "node:stream";
+import { Duplex, Readable, pipeline as streamPipeline } from "node:stream";
 import {
   createBrotliDecompress,
   createGunzip,
@@ -154,6 +153,7 @@ import { nodeStreamToWebStreamSafe } from "./node-stream-to-web";
 import { ensureOpenAIChatStreamUsageOption } from "./openai-chat-usage-options";
 import {
   cloneOpenAIImageRequestMetadata,
+  getOpenAIImageMultipartSummary,
   sanitizeGenerationsRequestForProvider,
   serializeOpenAIImageMultipartRequest,
   syncOpenAIImageMultipartFromLogicalBody,
@@ -162,7 +162,11 @@ import {
 import { ProxyProviderRequestFilter } from "./provider-request-filter";
 import { ProxyProviderResolver } from "./provider-selector";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
-import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
+import {
+  isFileDownloadResponse,
+  isJsonResponseContentType,
+  isMalformedJsonResponseBody,
+} from "./response-content-type";
 import {
   finalizeHedgeLoserBilling,
   isCodexResponsesStreamRequest,
@@ -378,6 +382,13 @@ function decodeRequestBodyAsJson(body: BodyInit | undefined): Record<string, unk
   } catch {
     return null;
   }
+}
+
+function getOutgoingBodySize(body: BodyInit | undefined): number | undefined {
+  if (body === undefined) return 0;
+  if (typeof body === "string") return Buffer.byteLength(body);
+  if (body instanceof Blob) return body.size;
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return body.byteLength;
 }
 
 const OUTBOUND_TRANSPORT_HEADER_BLACKLIST = [
@@ -2166,7 +2177,8 @@ export class ProxyForwarder {
           // ========== 空响应检测（仅非流式）==========
           const contentType = response.headers.get("content-type") || "";
           const normalizedContentType = contentType.toLowerCase();
-          if (isAudioSpeechEndpointPath(requestPath) && isSpeechAudio(session, response)) {
+          const speechAudio = isSpeechAudio(session, response);
+          if (speechAudio) {
             // Only binary synthesis is supported. Never forward a successful speech
             // body to generic text/SSE processing, even with an unusual audio MIME.
             if (
@@ -2180,7 +2192,9 @@ export class ProxyForwarder {
             if (!response.body || response.headers.get("content-length")?.trim() === "0") {
               throw new EmptyResponseError(currentProvider.id, currentProvider.name, "empty_body");
             }
-            session.speechAttempt = {
+          }
+          if (speechAudio || isFileDownloadResponse(session.method, requestPath, response)) {
+            session.binaryResponseAttempt = {
               ...endpointAudit,
               attemptNumber: attemptCount,
               retry: totalProvidersAttempted !== 1 || attemptCount !== 1,
@@ -3925,16 +3939,26 @@ export class ProxyForwarder {
             throw new ProxyError(validation.message ?? "Invalid request.", 400);
           }
 
-          const serializedMultipart =
-            await serializeOpenAIImageMultipartRequest(imageRequestMetadata);
+          const serializedMultipart = serializeOpenAIImageMultipartRequest(
+            imageRequestMetadata,
+            session.request.buffer
+          );
           requestBody = serializedMultipart.body;
-          session.forwardedRequestBody = retainForwardedBody ? serializedMultipart.summary : null;
-          isStreaming = serializedMultipart.isStreaming;
+          session.forwardedRequestBody = retainForwardedBody
+            ? getOpenAIImageMultipartSummary(imageRequestMetadata)
+            : null;
+          isStreaming =
+            imageRequestMetadata.parts.find(
+              (part) => part.kind === "text" && part.name === "stream"
+            )?.value === "true";
 
-          if (serializedMultipart.contentType) {
-            processedHeaders.set("content-type", serializedMultipart.contentType);
-          } else {
-            processedHeaders.delete("content-type");
+          processedHeaders.set("content-type", serializedMultipart.contentType);
+          processedHeaders.set("content-length", String(serializedMultipart.byteLength));
+          processedHeaders.delete("transfer-encoding");
+          if (requestBody !== session.request.buffer) {
+            for (const header of ["content-md5", "content-digest", "repr-digest", "digest"]) {
+              processedHeaders.delete(header);
+            }
           }
 
           if (process.env.NODE_ENV === "development") {
@@ -4369,7 +4393,9 @@ export class ProxyForwarder {
           // request-filter transformations. Falling back to
           // session.request.message would skip those rewrites and could leak
           // private fields or cause the upstream to reject the request.
-          const requestBodyJson = decodeRequestBodyAsJson(requestBody);
+          const requestBodyJson = session.isOpenAIImageMultipartRequest()
+            ? null
+            : decodeRequestBodyAsJson(requestBody);
 
           if (requestBodyJson) {
             onUpstreamDispatch?.();
@@ -4878,7 +4904,7 @@ export class ProxyForwarder {
             // 请求上下文
             method: session.method,
             hasBody: !!requestBody,
-            bodySize: requestBody ? JSON.stringify(requestBody).length : 0,
+            bodySize: getOutgoingBodySize(requestBody),
           });
 
           cleanupCombinedSignal();
@@ -4917,7 +4943,7 @@ export class ProxyForwarder {
           // 请求上下文
           method: session.method,
           hasBody: !!requestBody,
-          bodySize: requestBody ? JSON.stringify(requestBody).length : 0,
+          bodySize: getOutgoingBodySize(requestBody),
         });
 
         cleanupCombinedSignal();
@@ -4938,8 +4964,12 @@ export class ProxyForwarder {
         throw await ProxyError.fromUpstreamResponse(
           response,
           { id: provider.id, name: provider.name },
-          // Validation errors from speech providers can echo reference audio.
-          isAudioSpeech ? { omitBody: true } : undefined
+          // These providers may return raw media or echo the upload in an error.
+          isAudioSpeech ||
+            session.isOpenAIImageMultipartRequest() ||
+            isFileDownloadResponse(session.method, requestPath, response)
+            ? { omitBody: true }
+            : undefined
         );
       } finally {
         clearScheduledResponseTimeout();
@@ -9841,8 +9871,10 @@ export class ProxyForwarder {
     // ⭐ 显式配置超时：确保使用自定义 dispatcher（如 SOCKS 代理）时也能正确应用超时
     const toUndiciBody = (
       body: BodyInit | null | undefined
-    ): string | Uint8Array | Buffer | null | undefined => {
+    ): string | Uint8Array | Readable | null | undefined => {
       if (body == null || typeof body === "string") return body;
+      // Each transport attempt gets a fresh stream over the same immutable parts.
+      if (body instanceof Blob) return Readable.fromWeb(body.stream());
       if (body instanceof Uint8Array) return body;
       if (Buffer.isBuffer(body)) return body;
       if (body instanceof ArrayBuffer) return new Uint8Array(body);

@@ -83,7 +83,11 @@ import {
   createReplaySpoolIfOwner,
   releaseReplayOwnership,
 } from "./replay/replay-spool";
-import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
+import {
+  isFileDownloadResponse,
+  isJsonResponseContentType,
+  isMalformedJsonResponseBody,
+} from "./response-content-type";
 import type { ProxySession } from "./session";
 import {
   consumeDeferredStreamingFinalization,
@@ -2876,13 +2880,13 @@ export function isSpeechAudio(session: ProxySession, response: Response): boolea
   );
 }
 
-function finalizeSpeechAttempt(
+function finalizeBinaryAttempt(
   session: ProxySession,
   provider: Provider,
   status: number,
   error?: Error
 ) {
-  const attempt = session.speechAttempt;
+  const attempt = session.binaryResponseAttempt;
   const cancelled = status === 499;
   session.addProviderToChain(provider, {
     endpointId: attempt?.endpointId,
@@ -2950,7 +2954,13 @@ function speechUsage(input: unknown): UsageMetrics | null {
 export class ProxyResponseHandler {
   static async dispatch(session: ProxySession, response: Response): Promise<Response> {
     if (isSpeechAudio(session, response)) {
-      return ProxyResponseHandler.handleNonStream(session, response, true);
+      return ProxyResponseHandler.handleNonStream(session, response, "speech");
+    }
+    if (
+      response.ok &&
+      isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
+    ) {
+      return ProxyResponseHandler.handleNonStream(session, response, "download");
     }
     const snapshotSession = session as ProxySession & {
       detailSnapshotResponseBeforeSource?: Response | null;
@@ -3009,8 +3019,10 @@ export class ProxyResponseHandler {
   private static async handleNonStream(
     session: ProxySession,
     response: Response,
-    speechAudio = false
+    binary: "speech" | "download" | null = null
   ): Promise<Response> {
+    const speechAudio = binary === "speech";
+    const download = binary === "download";
     const messageContext = session.messageContext;
     const provider = session.provider;
     const discoveryLeaseLifecycle = startDiscoveryLeaseLifecycle(session);
@@ -3063,7 +3075,7 @@ export class ProxyResponseHandler {
     };
 
     // --- GEMINI HANDLING ---
-    if (provider.providerType === "gemini" || provider.providerType === "gemini-cli") {
+    if (!binary && (provider.providerType === "gemini" || provider.providerType === "gemini-cli")) {
       // 判断是否需要透传（客户端和提供商格式都必须是 Gemini）
       const isGeminiPassthrough =
         (session.originalFormat === "gemini" || session.originalFormat === "gemini-cli") &&
@@ -3423,16 +3435,16 @@ export class ProxyResponseHandler {
       }
     }
 
-    const responseForLog = speechAudio ? null : response.clone();
+    const responseForLog = binary ? null : response.clone();
 
-    if (responseTransformFailed || speechAudio) {
+    if (responseTransformFailed || binary) {
       await abortReplayOwnership(
         session,
-        speechAudio ? "binary_speech" : "non_stream_transform_error"
+        binary ? `binary_${binary}` : "non_stream_transform_error"
       );
     }
     const replaySpool =
-      responseTransformFailed || speechAudio ? null : createBufferedReplaySpool(finalResponse);
+      responseTransformFailed || binary ? null : createBufferedReplaySpool(finalResponse);
     let replayCompletionScheduled = false;
 
     // 使用 AsyncTaskManager 管理后台处理任务
@@ -3448,37 +3460,63 @@ export class ProxyResponseHandler {
       abortController.abort();
     });
 
-    // Keep only the measurement while the client consumes audio. The shared pump
-    // applies backpressure and reports a terminal result even on cancellation.
-    const speechMetrics =
-      speechAudio && response.ok ? speechUsage(session.request.message.input) : null;
-    let receivedAudio = false;
-    let speechCancelled = false;
-    const audioPump =
-      speechAudio && response.body
+    // No tee: stats and billing observe only the terminal result and speech measurement.
+    const speechMetrics = speechAudio ? speechUsage(session.request.message.input) : null;
+    const binaryRuntime = session as ProxySession & {
+      pauseResponseTimeout?: () => void;
+      resumeResponseTimeout?: () => void;
+      responseController?: AbortController;
+    };
+    let receivedBytes = false;
+    let binaryCancelled = false;
+    const binaryPump =
+      binary && response.body
         ? createDemandDrivenResponsePump({
             source: response.body,
-            onChunk: () => AsyncTaskManager.touch(taskId),
+            onReadStart: download ? binaryRuntime.resumeResponseTimeout : undefined,
+            onChunk: (chunk) => {
+              AsyncTaskManager.touch(taskId);
+              if (download) {
+                // The provider budget runs while we wait for upstream, not downstream demand.
+                binaryRuntime.pauseResponseTimeout?.();
+                if (chunk.byteLength) session.recordFirstByte(Date.now());
+              }
+            },
             onDelivery: (chunk) => {
-              if (chunk.byteLength) receivedAudio = true;
+              if (chunk.byteLength) receivedBytes = true;
             },
             onDeliveryTimeout: () => {
-              speechCancelled = true;
+              binaryCancelled = true;
             },
             onClientCancel: () => {
-              speechCancelled = true;
+              binaryCancelled = true;
               abortController.abort();
             },
           })
         : null;
-    let cleanupAudio: (() => void) | undefined;
-    if (audioPump) {
-      finalResponse = new Response(audioPump.stream, response);
-      cleanupAudio = bindClientAbortListener(abortController.signal, () => {
-        const reason = abortController.signal.reason;
-        audioPump.errorClient(reason);
-        audioPump.cancelSource(reason);
+    let cleanupBinary: (() => void) | undefined;
+    let cleanupDownloadTimeout: (() => void) | undefined;
+    if (binaryPump) {
+      const headers = new Headers(response.headers);
+      headers.delete("transfer-encoding");
+      finalResponse = new Response(binaryPump.stream, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
       });
+      cleanupBinary = bindClientAbortListener(abortController.signal, () => {
+        binaryPump.abort(abortController.signal.reason);
+      });
+      const timeoutSignal = binaryRuntime.responseController?.signal;
+      if (download && timeoutSignal) {
+        cleanupDownloadTimeout = bindClientAbortListener(timeoutSignal, () => {
+          const reason =
+            session.clientAbortSignal?.aborted || binaryCancelled
+              ? new Error("Client disconnected")
+              : new Error("File download response timed out");
+          binaryPump.abort(reason);
+        });
+      }
     }
 
     const runProcessingTask = async () => {
@@ -3571,10 +3609,7 @@ export class ProxyResponseHandler {
 
       try {
         // 检查客户端是否断开
-        if (
-          !speechAudio &&
-          (session.clientAbortSignal?.aborted || abortController.signal.aborted)
-        ) {
+        if (!binary && (session.clientAbortSignal?.aborted || abortController.signal.aborted)) {
           logger.info("ResponseHandler: Non-stream task cancelled (client disconnected)", {
             taskId,
             providerId: provider.id,
@@ -3594,12 +3629,12 @@ export class ProxyResponseHandler {
           return;
         }
 
-        const audioResult = audioPump ? await audioPump.completion : null;
+        const binaryResult = binaryPump ? await binaryPump.completion : null;
         const responseText = responseForLog
           ? await readResponseTextWithTaskActivity(responseForLog, taskId)
           : "";
         const clientVisibleResponseText = finalResponseBodyForSnapshot ?? responseText;
-        const body = speechAudio ? null : new ResponseBodyEvidence(responseText);
+        const body = binary ? null : new ResponseBodyEvidence(responseText);
 
         // ⭐ 响应体读取完成：清除响应超时定时器
         const sessionWithCleanup = session as typeof session & {
@@ -3608,13 +3643,28 @@ export class ProxyResponseHandler {
         if (sessionWithCleanup.clearResponseTimeout) {
           sessionWithCleanup.clearResponseTimeout();
         }
-        if (speechAudio && (!audioResult?.streamEndedNormally || !receivedAudio)) {
-          const cancelled = speechCancelled || session.clientAbortSignal?.aborted;
-          const status = cancelled ? 499 : statusCode >= 400 ? statusCode : 502;
-          const error = audioResult?.error ?? new Error("Empty audio response");
+        if (
+          binary &&
+          ((binaryResult && !binaryResult.streamEndedNormally) ||
+            (speechAudio && !receivedBytes) ||
+            (!binaryResult && session.clientAbortSignal?.aborted))
+        ) {
+          const cancelled = binaryCancelled || session.clientAbortSignal?.aborted;
+          const status = cancelled ? 499 : 502;
+          const downloadTimeout =
+            binaryRuntime.responseController?.signal.aborted && !abortController.signal.aborted;
+          const error = download
+            ? new Error(
+                cancelled
+                  ? "Client disconnected"
+                  : downloadTimeout
+                    ? "File download response timed out"
+                    : "File download interrupted"
+              )
+            : (binaryResult?.error ?? new Error("Empty audio response"));
           // A client that has already received speech owes the input charge even
           // when it stops playback. A prefetched chunk alone is not delivery.
-          if (cancelled && receivedAudio && speechMetrics && messageContext) {
+          if (cancelled && receivedBytes && speechMetrics && messageContext) {
             const billing = sessionBillingInputs(session, provider, false);
             const cost = await updateRequestCostFromUsage(
               messageContext.id,
@@ -3630,12 +3680,13 @@ export class ProxyResponseHandler {
           await finalizeNonStreamAbort({
             statusCode: status,
             error,
-            postTerminalSideEffects: finalizeSpeechAttempt(session, provider, status, error),
+            postTerminalSideEffects: finalizeBinaryAttempt(session, provider, status, error),
           });
           return;
         }
-        const postTerminalSideEffects: Array<() => Promise<void>> =
-          speechAudio && response.ok ? finalizeSpeechAttempt(session, provider, statusCode) : [];
+        const postTerminalSideEffects: Array<() => Promise<void>> = binary
+          ? finalizeBinaryAttempt(session, provider, statusCode)
+          : [];
         if (replaySpool && body) {
           const replayMalformedJson = isMalformedJsonResponseBody(
             finalResponse.headers.get("content-type"),
@@ -3735,24 +3786,24 @@ export class ProxyResponseHandler {
         }
 
         // 存储响应体到 Redis（5分钟过期）
-        if (!speechAudio && session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
-          const beforeBody = (await consumeBeforeResponseBodySnapshot(session)) ?? responseText;
-          void SessionManager.storeSessionResponseBodySet(
-            session.sessionId,
-            {
-              legacy: responseText,
-              before: beforeBody,
-              after: clientVisibleResponseText,
-            },
-            session.requestSequence,
-            getSessionRequestOwnerKeyId(session)
-          ).catch((err) => {
-            logger.error("[ResponseHandler] Failed to store response body set:", err);
-          });
-
-          // after 快照复用本任务已经读取到的响应文本，避免再启动一个未受
-          // AsyncTaskManager 管理的 clone().text() 读取分支。
-          persistNonStreamAfterSnapshot(finalResponse);
+        if (session.sessionId && session.shouldPersistSessionDebugArtifacts()) {
+          if (!binary) {
+            const beforeBody = (await consumeBeforeResponseBodySnapshot(session)) ?? responseText;
+            void SessionManager.storeSessionResponseBodySet(
+              session.sessionId,
+              {
+                legacy: responseText,
+                before: beforeBody,
+                after: clientVisibleResponseText,
+              },
+              session.requestSequence,
+              getSessionRequestOwnerKeyId(session)
+            ).catch((err) => {
+              logger.error("[ResponseHandler] Failed to store response body set:", err);
+            });
+          }
+          // File transfers retain headers and status only; never snapshot their bytes.
+          if (!speechAudio) persistNonStreamAfterSnapshot(finalResponse);
         }
 
         if (billableUsageMetrics && messageContext) {
@@ -4088,7 +4139,8 @@ export class ProxyResponseHandler {
         if (replaySpool && !replaySpool.isTerminal && !replayCompletionScheduled) {
           await replaySpool.abort("non_stream_finalize_error");
         }
-        cleanupAudio?.();
+        cleanupBinary?.();
+        cleanupDownloadTimeout?.();
         cleanupTaskAbortBinding();
         cleanupClientAbortListener();
         await finalizeNonStreamDiscoveryResources(session, discoveryLeaseLifecycle);

@@ -84,6 +84,7 @@ import {
   isOpenAIImageMultipartRequest,
   type OpenAIImageRequestMetadata,
   parseOpenAIImageMultipartMetadata,
+  rememberOriginalOpenAIImageMultipart,
 } from "./openai-image-compat";
 import type { ReplayIdentity } from "./replay/replay-identity";
 import type { SystemOneMultipartMetadata } from "./systemone-compat";
@@ -206,8 +207,8 @@ export class ProxySession {
 
   // Actual serialized request body sent to upstream (after all preprocessing).
   forwardedRequestBody: string | null = null;
-  // Binary audio is not successful until the response pump observes a nonempty EOF.
-  speechAttempt?: {
+  // Opaque transfers settle the provider attempt only after the response pump ends.
+  binaryResponseAttempt?: {
     endpointId: number | null;
     endpointUrl: string;
     attemptNumber: number;
@@ -219,6 +220,7 @@ export class ProxySession {
   dropRequestBodyAfterForcedMemoryRelease(): void {
     this.request.buffer = undefined;
     this.request.audioMultipart = undefined;
+    this.request.imageRequestMetadata = undefined;
     this.routingBaseline = undefined;
     this.providerRetryRectifiers = undefined;
     this.request.message = {};
@@ -2089,24 +2091,35 @@ async function parseRequestBody(
   }
 
   if (getOpenAIImageEndpoint(pathname) && isOpenAIImageMultipartContentType(contentType)) {
-    // 图片 multipart 请求保留 sidecar metadata，并为过滤/敏感词提供文本字段视图。
-    // multipart 请求体不会被 content-encoding 压缩，按原始字节透传。
-    imageRequestMetadata = await parseOpenAIImageMultipartMetadata(
-      new Request(c.req.url, {
-        method,
-        headers: c.req.raw.headers,
-        body: new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(new Uint8Array(rawBodyBuffer));
-            controller.close();
-          },
-        }),
-        duplex: "half",
-      } as RequestInit),
-      pathname,
-      contentType,
-      true
-    );
+    const encoding = c.req.header("content-encoding")?.trim().toLowerCase();
+    if (encoding && encoding !== "identity") {
+      throw new ProxyError("Compressed image multipart requests are not supported", 400);
+    }
+    // Keep an ordered parts sidecar for validation/filters without replacing the input bytes.
+    try {
+      imageRequestMetadata = await parseOpenAIImageMultipartMetadata(
+        new Request(c.req.url, {
+          method,
+          headers: c.req.raw.headers,
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(rawBodyBuffer));
+              controller.close();
+            },
+          }),
+          duplex: "half",
+        } as RequestInit),
+        pathname,
+        contentType,
+        true
+      );
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error;
+      throw new ProxyError("Invalid image multipart request", 400);
+    }
+    if (imageRequestMetadata) {
+      rememberOriginalOpenAIImageMultipart(imageRequestMetadata, rawBodyBuffer);
+    }
     requestMessage = buildOpenAIImageLogicalBody(imageRequestMetadata);
     requestBodyLog = imageRequestMetadata
       ? getOpenAIImageMultipartSummary(imageRequestMetadata)

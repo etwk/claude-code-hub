@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Provider } from "@/types/provider";
 
 export type OpenAIImageEndpoint = "generations" | "edits" | "variations";
@@ -712,7 +713,7 @@ async function validateVariationImageFile(file: File): Promise<OpenAIImageValida
     return fail("Invalid request: /images/variations requires the image file to be less than 4MB.");
   }
 
-  const buffer = await file.arrayBuffer();
+  const buffer = await file.slice(0, 24).arrayBuffer();
   const pngSize = getPngSize(new Uint8Array(buffer));
   if (!pngSize) {
     return fail("Invalid request: /images/variations requires a valid PNG file.");
@@ -996,14 +997,16 @@ export function buildOpenAIImageLogicalBody(
     grouped.set(part.name, existing);
   }
 
-  const logicalBody: Record<string, unknown> = {};
-  for (const [name, values] of grouped.entries()) {
-    logicalBody[name] = values.length === 1 ? coerceMultipartLogicalValue(name, values[0]) : values;
-  }
+  const logicalBody: Record<string, unknown> = Object.fromEntries(
+    Array.from(grouped, ([name, values]) => [
+      name,
+      values.length === 1 ? coerceMultipartLogicalValue(name, values[0]) : values,
+    ])
+  );
 
   for (const part of metadata.parts) {
     if (part.kind !== "file" || PRIMARY_IMAGE_FILE_FIELDS.has(part.name)) continue;
-    if (!(part.name in logicalBody)) {
+    if (!Object.hasOwn(logicalBody, part.name) && !part.name.startsWith("_")) {
       logicalBody[part.name] = "[file]";
     }
   }
@@ -1025,34 +1028,52 @@ export function syncOpenAIImageMultipartFromLogicalBody(
   metadata: OpenAIImageRequestMetadata,
   logicalBody: Record<string, unknown>
 ): void {
-  const fileParts = metadata.parts.filter((part): part is MultipartFilePart => {
-    if (part.kind !== "file") return false;
-    if (part.name.startsWith("_")) return false;
-    if (PRIMARY_IMAGE_FILE_FIELDS.has(part.name)) return true;
-    return Object.hasOwn(logicalBody, part.name);
-  });
-  const filePartNames = new Set(fileParts.map((part) => part.name));
-  const nextTextParts: MultipartTextPart[] = [];
+  const textNames = new Set<string>();
+  const fileNames = new Set<string>();
+  for (const part of metadata.parts) {
+    (part.kind === "text" ? textNames : fileNames).add(part.name);
+  }
 
-  for (const [key, value] of Object.entries(logicalBody)) {
-    if (value === undefined || value === null) continue;
-    if (filePartNames.has(key)) continue;
+  const replacements = new Map<
+    string,
+    { values: Array<string | number | boolean>; index: number }
+  >();
+  for (const [name, value] of Object.entries(logicalBody)) {
+    if (name.startsWith("_")) continue;
+    // The logical view exposes auxiliary file-only fields using a sentinel, not a text part.
+    if (value === "[file]" && fileNames.has(name) && !textNames.has(name)) continue;
+    const values = (Array.isArray(value) ? value : [value]).filter(
+      (item) => typeof item === "string" || typeof item === "number" || typeof item === "boolean"
+    );
+    if (values.length) replacements.set(name, { values, index: 0 });
+  }
 
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        if (typeof item === "string" || typeof item === "number" || typeof item === "boolean") {
-          nextTextParts.push({ name: key, kind: "text", value: String(item) });
-        }
+  const parts: OpenAIImageMultipartPart[] = [];
+  for (const part of metadata.parts) {
+    if (part.kind === "file") {
+      if (
+        !part.name.startsWith("_") &&
+        (PRIMARY_IMAGE_FILE_FIELDS.has(part.name) || Object.hasOwn(logicalBody, part.name))
+      ) {
+        parts.push(part);
       }
       continue;
     }
-
-    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-      nextTextParts.push({ name: key, kind: "text", value: String(value) });
+    const replacement = replacements.get(part.name);
+    if (!replacement || replacement.index >= replacement.values.length) continue;
+    const value = replacement.values[replacement.index++];
+    parts.push(
+      value === part.value || value === coerceMultipartLogicalValue(part.name, part.value)
+        ? part
+        : { ...part, value: String(value) }
+    );
+  }
+  for (const [name, { values, index }] of replacements) {
+    for (let i = index; i < values.length; i++) {
+      parts.push({ name, kind: "text", value: String(values[i]) });
     }
   }
-
-  metadata.parts = [...nextTextParts, ...fileParts];
+  metadata.parts = parts;
   metadata.model = parseString(logicalBody.model) ?? null;
 }
 
@@ -1072,28 +1093,87 @@ export function cloneOpenAIImageRequestMetadata(
   };
 }
 
-export async function serializeOpenAIImageMultipartRequest(metadata: OpenAIImageRequestMetadata) {
-  const formData = new FormData();
-  for (const part of metadata.parts) {
-    if (part.kind === "text") {
-      formData.append(part.name, part.value);
-      continue;
-    }
+type MultipartWireBody = { body: ArrayBuffer | Blob; contentType: string; byteLength: number };
 
-    formData.append(part.name, part.value, part.value.name);
+type MultipartWireSnapshot = {
+  parts: ReadonlyArray<OpenAIImageMultipartPart>;
+  wire: MultipartWireBody;
+};
+
+// The original input lease owns the buffer. Keep at most one rewritten wire description
+// per request, keyed by that input, so it survives fresh attempt metadata but not the request.
+const multipartWireCache = new WeakMap<
+  ArrayBuffer,
+  { original: MultipartWireSnapshot; rewritten?: MultipartWireSnapshot }
+>();
+
+export function rememberOriginalOpenAIImageMultipart(
+  metadata: OpenAIImageRequestMetadata,
+  body: ArrayBuffer
+): void {
+  if (!metadata.contentType) return;
+  multipartWireCache.set(body, {
+    original: {
+      parts: metadata.parts.map((part) => ({ ...part })),
+      wire: { body, contentType: metadata.contentType, byteLength: body.byteLength },
+    },
+  });
+}
+
+function sameMultipartParts(
+  original: ReadonlyArray<OpenAIImageMultipartPart>,
+  effective: ReadonlyArray<OpenAIImageMultipartPart>
+): boolean {
+  return (
+    original.length === effective.length &&
+    original.every((part, i) => {
+      const next = effective[i];
+      return part.name === next.name && part.kind === next.kind && part.value === next.value;
+    })
+  );
+}
+
+const normalizeFormLineEndings = (value: string) => value.replace(/\r?\n|\r/g, "\r\n");
+const escapeFormDisposition = (value: string) =>
+  value.replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/"/g, "%22");
+
+export function serializeOpenAIImageMultipartRequest(
+  metadata: OpenAIImageRequestMetadata,
+  originalBody?: ArrayBuffer
+): MultipartWireBody {
+  const cache = originalBody ? multipartWireCache.get(originalBody) : undefined;
+  if (cache && sameMultipartParts(cache.original.parts, metadata.parts)) return cache.original.wire;
+  if (cache?.rewritten && sameMultipartParts(cache.rewritten.parts, metadata.parts)) {
+    return cache.rewritten.wire;
   }
 
-  const request = new Request("https://proxy.invalid/upload", {
-    method: "POST",
-    body: formData,
-  });
-
-  return {
-    body: await request.arrayBuffer(),
-    contentType: request.headers.get("content-type"),
-    summary: getOpenAIImageMultipartSummary(metadata),
-    isStreaming: parseBoolean(firstTextPart(metadata, "stream")) === true,
+  const boundary = `cch-${randomUUID()}`;
+  const chunks: BlobPart[] = [];
+  for (const part of metadata.parts) {
+    const name = escapeFormDisposition(normalizeFormLineEndings(part.name));
+    const prefix = `--${boundary}\r\nContent-Disposition: form-data; name="${name}"`;
+    if (part.kind === "text") {
+      chunks.push(`${prefix}\r\n\r\n${normalizeFormLineEndings(part.value)}\r\n`);
+    } else {
+      const filename = escapeFormDisposition(part.value.name);
+      const type = part.value.type || "application/octet-stream";
+      chunks.push(
+        `${prefix}; filename="${filename}"\r\nContent-Type: ${type}\r\n\r\n`,
+        part.value,
+        "\r\n"
+      );
+    }
+  }
+  chunks.push(`--${boundary}--\r\n`);
+  // Blob composition references immutable File parts; it does not flatten the upload.
+  const body = new Blob(chunks);
+  const wire = {
+    body,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    byteLength: body.size,
   };
+  if (cache) cache.rewritten = { parts: metadata.parts.map((part) => ({ ...part })), wire };
+  return wire;
 }
 
 export function sanitizeGenerationsRequestForProvider(
