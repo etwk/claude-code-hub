@@ -1,13 +1,12 @@
+import type Redis from "ioredis";
 import { getRedisClient } from "@/lib/redis";
 import { readCurrentInternalPublicStatusConfigSnapshot } from "./config-snapshot";
+import { enqueuePublicStatusHint } from "./pending-hints";
 import { buildPublicStatusManifestKey, buildPublicStatusRebuildHintKey } from "./redis-contract";
 
-const REBUILD_HINT_TTL_SECONDS = 60 * 5;
-
-interface RedisHintWriter {
+interface RedisHintWriter extends Pick<Redis, "eval"> {
   get(key: string): Promise<string | null> | string | null;
   pttl?(key: string): Promise<number> | number;
-  set(key: string, value: string, mode: "EX", seconds: number): Promise<unknown> | unknown;
   set(key: string, value: string, mode: "PX", milliseconds: number): Promise<unknown> | unknown;
   set(key: string, value: string): Promise<unknown> | unknown;
   status?: string;
@@ -58,26 +57,18 @@ export async function schedulePublicStatusRebuild(input: {
     intervalMinutes: input.intervalMinutes,
     rangeHours: input.rangeHours,
   });
-  const existingHintTtlMs = typeof redis.pttl === "function" ? Number(await redis.pttl(key)) : -1;
-  if (Number.isFinite(existingHintTtlMs) && existingHintTtlMs > 0) {
-    return {
-      accepted: true,
-      rebuildState: "rebuilding",
-      key,
-    };
-  }
-
-  await redis.set(
+  const queued = await enqueuePublicStatusHint(
+    redis,
     key,
     JSON.stringify({
       reason: input.reason,
       requestedAt: new Date().toISOString(),
       intervalMinutes: input.intervalMinutes,
       rangeHours: input.rangeHours,
-    }),
-    "EX",
-    REBUILD_HINT_TTL_SECONDS
+    })
   );
+  if (queued === "unsupported") return { accepted: false, rebuildState: "rebuilding" };
+  if (queued === "pending") return { accepted: true, rebuildState: "rebuilding", key };
 
   const configSnapshot = await readCurrentInternalPublicStatusConfigSnapshot({
     redis,

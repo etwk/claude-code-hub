@@ -19,6 +19,7 @@ export default createTestRunnerConfig({
     "tests/integration/message-write-buffer-recovery-postgres.test.ts",
     "tests/integration/availability-projection-postgres.test.ts",
     "tests/integration/proxy-hedge-lifecycle.test.ts",
+    "tests/integration/public-status/rebuild-lifecycle.test.ts",
   ],
   api: {
     host: process.env.VITEST_API_HOST || "127.0.0.1",

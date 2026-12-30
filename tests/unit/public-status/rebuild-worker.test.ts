@@ -597,31 +597,10 @@ describe("public-status rebuild worker", () => {
     });
   });
 
-  it("writes rebuild hints with ttl and reason payload", async () => {
+  it("does not rewrite manifests while an existing hint is still live", async () => {
     const mod = await importRebuildHintsModule();
 
-    await mod.schedulePublicStatusRebuild({
-      intervalMinutes: 15,
-      rangeHours: 48,
-      reason: "manifest-missing",
-    });
-
-    const hintKey = buildPublicStatusRebuildHintKey({
-      intervalMinutes: 15,
-      rangeHours: 48,
-    });
-    expect(mockRedisSet).toHaveBeenCalledWith(
-      hintKey,
-      expect.stringContaining("manifest-missing"),
-      "EX",
-      300
-    );
-  });
-
-  it("does not rewrite rebuild hints while an existing hint is still live", async () => {
-    const mod = await importRebuildHintsModule();
-
-    mockRedisPttl.mockResolvedValueOnce(120_000);
+    mockRedisEval.mockResolvedValueOnce(0);
 
     await expect(
       mod.schedulePublicStatusRebuild({
@@ -661,10 +640,7 @@ describe("public-status rebuild worker", () => {
           rebuildState: "idle",
         })
       );
-    mockRedisPttl
-      .mockResolvedValueOnce(-1)
-      .mockResolvedValueOnce(2_592_000_000)
-      .mockResolvedValueOnce(-1);
+    mockRedisPttl.mockResolvedValueOnce(2_592_000_000).mockResolvedValueOnce(-1);
 
     await mod.schedulePublicStatusRebuild({
       intervalMinutes: 5,
