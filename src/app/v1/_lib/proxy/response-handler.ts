@@ -35,6 +35,7 @@ import {
 import { COST_SCALE, Decimal } from "@/lib/utils/currency";
 import { isNonBillingEndpoint } from "@/lib/utils/performance-formatter";
 import { hasValidPriceData } from "@/lib/utils/price-data";
+import type { ResolvedPricing } from "@/lib/utils/pricing-resolution";
 import { isSSEText, parseSSEData } from "@/lib/utils/sse";
 import {
   detectUpstreamErrorFromSseOrJsonText,
@@ -84,7 +85,7 @@ import {
   releaseReplayOwnership,
 } from "./replay/replay-spool";
 import { isJsonResponseContentType, isMalformedJsonResponseBody } from "./response-content-type";
-import type { ProxySession } from "./session";
+import type { PricingModelOverride, ProxySession } from "./session";
 import {
   consumeDeferredStreamingFinalization,
   type DeferredStreamingBindingHeartbeat,
@@ -1219,7 +1220,7 @@ function cleanResponseHeaders(headers: Headers): Headers {
 
 function ensurePricingResolutionSpecialSetting(
   session: ProxySession,
-  resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>>
+  resolvedPricing: ResolvedPricing
 ): void {
   if (!resolvedPricing) return;
 
@@ -1765,8 +1766,9 @@ export async function resolveBillableUsageMetricsForCost(
   provider: Provider | null,
   usageMetrics: UsageMetrics | null,
   statusCode: number,
-  responseBody?: string | ResponseBodyEvidence | null
-): Promise<UsageMetrics | null> {
+  responseBody?: string | ResponseBodyEvidence | null,
+  modelOverride?: PricingModelOverride
+): Promise<{ usage: UsageMetrics; perRequestPricing?: ResolvedPricing } | null> {
   if (isNonBillingUsageEndpoint(session)) {
     return null;
   }
@@ -1809,7 +1811,7 @@ export async function resolveBillableUsageMetricsForCost(
       redirectedModel: session.getCurrentModel(),
     });
 
-    return usageMetrics;
+    return { usage: usageMetrics };
   }
 
   if (responseBody != null) {
@@ -1830,12 +1832,14 @@ export async function resolveBillableUsageMetricsForCost(
   }
 
   if (usageMetrics) {
-    return usageMetrics;
+    return { usage: usageMetrics };
   }
 
-  let resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>>;
+  let resolvedPricing: ResolvedPricing | null;
   try {
-    resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+    resolvedPricing = modelOverride
+      ? await session.getResolvedPricingByBillingSource(provider, modelOverride)
+      : await session.getResolvedPricingByBillingSource(provider);
   } catch (error) {
     logger.error("[CostCalculation] Failed to resolve per-request pricing, skipping billing", {
       error: error instanceof Error ? error.message : String(error),
@@ -1851,7 +1855,7 @@ export async function resolveBillableUsageMetricsForCost(
 
   // 成功响应可能没有 token usage（例如 OpenAI Images），但本地价格表仍可配置按次价格。
   // 这里用显式零 token sentinel 只承载 input_cost_per_request，不新增按图、按 token 等语义。
-  return { input_tokens: 0, output_tokens: 0 };
+  return { usage: { input_tokens: 0, output_tokens: 0 }, perRequestPricing: resolvedPricing };
 }
 
 type FinalizeDeferredStreamingResult = {
@@ -3688,13 +3692,14 @@ export class ProxyResponseHandler {
         // 关键：必须在 normalizeUsageWithSwap 之后再快照 billable 视图，
         // 否则 updateRequestCostFromUsage / trackCostToRedis 会用未归一化的旧值，
         // 导致缓存 TTL swap、bucket 归一化等场景下的账单与限流统计错位。
-        const billableUsageMetrics = await resolveBillableUsageMetricsForCost(
+        const billable = await resolveBillableUsageMetricsForCost(
           session,
           provider,
           usageMetrics,
           statusCode,
           body
         );
+        const billableUsageMetrics = billable?.usage ?? null;
 
         if (billableUsageMetrics) {
           maybeSetCodexContext1m(session, provider, billableUsageMetrics.input_tokens);
@@ -3755,14 +3760,18 @@ export class ProxyResponseHandler {
           persistNonStreamAfterSnapshot(finalResponse);
         }
 
+        let recordedPricing: ResolvedPricing | null | undefined;
         if (billableUsageMetrics && messageContext) {
           const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
           const costUpdateResult = await updateRequestCostFromUsage(
             messageContext.id,
             session,
             billableUsageMetrics,
-            billing
+            billing,
+            false,
+            billable?.perRequestPricing
           );
+          recordedPricing = costUpdateResult.resolvedPricing;
           if (costUpdateResult.longContextPricingApplied) {
             ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
           }
@@ -3781,7 +3790,11 @@ export class ProxyResponseHandler {
         if (billableUsageMetrics) {
           try {
             if (session.request.model) {
-              const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+              const resolvedPricing =
+                recordedPricing === undefined
+                  ? (billable?.perRequestPricing ??
+                    (await session.getResolvedPricingByBillingSource(provider)))
+                  : recordedPricing;
               if (resolvedPricing) {
                 ensurePricingResolutionSpecialSetting(session, resolvedPricing);
                 const longContextPricing =
@@ -5391,7 +5404,7 @@ export class ProxyResponseHandler {
           }
         }
 
-        const billableUsageForCost = await awaitFinalization(
+        const billable = await awaitFinalization(
           resolveBillableUsageMetricsForCost(
             session,
             provider,
@@ -5400,6 +5413,7 @@ export class ProxyResponseHandler {
             body
           )
         );
+        const billableUsageForCost = billable?.usage ?? null;
 
         const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
         const costUpdateResult = await awaitFinalization(
@@ -5413,7 +5427,8 @@ export class ProxyResponseHandler {
             // an alternative can still be mid-launch when the initial provider commits, so
             // isHedgeWinner may read false even though a loser will bill — using it would
             // let the winner's replacement clobber that loser's additive write.
-            finalized.billHedgeLosers
+            finalized.billHedgeLosers,
+            billable?.perRequestPricing
           )
         );
         if (costUpdateResult.longContextPricingApplied) {
@@ -5435,9 +5450,7 @@ export class ProxyResponseHandler {
         if (billableUsageForCost) {
           try {
             if (session.request.model) {
-              const resolvedPricing = await awaitFinalization(
-                session.getResolvedPricingByBillingSource(provider)
-              );
+              const { resolvedPricing } = costUpdateResult;
               if (resolvedPricing) {
                 ensurePricingResolutionSpecialSetting(session, resolvedPricing);
                 const longContextPricing =
@@ -7023,10 +7036,11 @@ async function updateRequestCostFromUsage(
   // replacement (cost_usd = winnerCost + SUM(hedge_losers[].costUsd)) so it coexists
   // with losers' concurrent additive writes without clobbering or double-counting.
   // Used for hedge-path winners when billHedgeLosers is on.
-  winnerLoserAware: boolean = false
+  winnerLoserAware: boolean = false,
+  perRequestPricing?: ResolvedPricing
 ): Promise<{
   costUsd: string | null;
-  resolvedPricing: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>> | null;
+  resolvedPricing: ResolvedPricing | null;
   longContextPricing: ResolvedLongContextPricing | null;
   longContextPricingApplied: boolean;
 }> {
@@ -7072,7 +7086,8 @@ async function updateRequestCostFromUsage(
   }
 
   try {
-    const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+    const resolvedPricing =
+      perRequestPricing ?? (await session.getResolvedPricingByBillingSource(provider));
 
     if (!resolvedPricing?.priceData || !hasValidPriceData(resolvedPricing.priceData)) {
       logger.warn("[CostCalculation] No price data found, skipping billing", {
@@ -7288,26 +7303,27 @@ export async function finalizeHedgeLoserBilling(params: {
     }
 
     // Same billable gate as the winner: status-code / fake-200 / non-billing checks.
-    const billableUsage = await resolveBillableUsageMetricsForCost(
+    const modelOverride = billingContext
+      ? {
+          originalModel: billingContext.originalModel,
+          redirectedModel: billingContext.redirectedModel,
+        }
+      : undefined;
+    const billable = await resolveBillableUsageMetricsForCost(
       loserSession,
       provider,
       usageForCost,
       upstreamStatusCode,
-      body
+      body,
+      modelOverride
     );
-    if (!billableUsage) {
+    if (!billable) {
       return null;
     }
-
-    const resolvedPricing = await loserSession.getResolvedPricingByBillingSource(
-      provider,
-      billingContext
-        ? {
-            originalModel: billingContext.originalModel,
-            redirectedModel: billingContext.redirectedModel,
-          }
-        : undefined
-    );
+    const billableUsage = billable.usage;
+    const resolvedPricing =
+      billable.perRequestPricing ??
+      (await loserSession.getResolvedPricingByBillingSource(provider, modelOverride));
     if (!resolvedPricing?.priceData || !hasValidPriceData(resolvedPricing.priceData)) {
       return null;
     }
@@ -7452,7 +7468,7 @@ export async function finalizeRequestStats(
   }
   const priorityServiceTierApplied = codexPriorityBillingDecision?.effectivePriority ?? false;
   if (!usageMetrics) {
-    const billablePerRequestUsage = await resolveBillableUsageMetricsForCost(
+    const billable = await resolveBillableUsageMetricsForCost(
       session,
       provider,
       null,
@@ -7461,14 +7477,15 @@ export async function finalizeRequestStats(
     );
     let perRequestCostUsd: string | undefined;
 
-    if (billablePerRequestUsage) {
+    if (billable) {
       const billing = sessionBillingInputs(session, provider, priorityServiceTierApplied);
       const costUpdateResult = await updateRequestCostFromUsage(
         messageContext.id,
         session,
-        billablePerRequestUsage,
+        billable.usage,
         billing,
-        winnerLoserAware
+        winnerLoserAware,
+        billable.perRequestPricing
       );
       if (costUpdateResult.resolvedPricing) {
         ensurePricingResolutionSpecialSetting(session, costUpdateResult.resolvedPricing);
@@ -7477,7 +7494,7 @@ export async function finalizeRequestStats(
         ensureLongContextPricingAudit(session, costUpdateResult.longContextPricing);
       }
 
-      await trackCostToRedis(session, billablePerRequestUsage, billing, {
+      await trackCostToRedis(session, billable.usage, billing, {
         resolvedPricing: costUpdateResult.resolvedPricing,
         longContextPricing: costUpdateResult.longContextPricing,
       });
@@ -7567,12 +7584,9 @@ export async function finalizeRequestStats(
     let costUsdStr: string | undefined;
     try {
       if (billableNormalizedUsage && session.request.model) {
-        const resolvedPricing = await session.getResolvedPricingByBillingSource(provider);
+        const { resolvedPricing, longContextPricing } = costUpdateResult;
         if (resolvedPricing) {
           ensurePricingResolutionSpecialSetting(session, resolvedPricing);
-          const longContextPricing =
-            matchLongContextPricing(billableNormalizedUsage, resolvedPricing.priceData)?.pricing ??
-            null;
           const cost = calculateRequestCost(
             billableNormalizedUsage,
             resolvedPricing.priceData,
@@ -7693,7 +7707,7 @@ async function trackCostToRedis(
   usage: UsageMetrics | null,
   billing: BillingComputeInputs,
   pricingOverrides?: {
-    resolvedPricing?: Awaited<ReturnType<ProxySession["getResolvedPricingByBillingSource"]>> | null;
+    resolvedPricing?: ResolvedPricing | null;
     longContextPricing?: ResolvedLongContextPricing | null;
   },
   eventContext?: CostTrackingEventContext

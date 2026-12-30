@@ -141,7 +141,7 @@ export async function createSignedAdminSessionToken({
 
 export async function verifySignedAdminSessionToken(
   token: string,
-  { adminToken, maxTtlSeconds, now = Date.now() }: VerifySignedAdminSessionTokenOptions
+  { adminToken, maxTtlSeconds, now }: VerifySignedAdminSessionTokenOptions
 ): Promise<boolean> {
   if (!adminToken || token.length > MAX_TOKEN_LENGTH || !isSignedAdminSessionTokenFormat(token)) {
     return false;
@@ -186,7 +186,8 @@ export async function verifySignedAdminSessionToken(
 
   // 当前 TTL 是签发时间起算的有效期上限；降低配置会收紧旧 cookie 的剩余寿命，但不会立即踢掉仍在新窗口内的会话。
   const effectiveExpiresAt = Math.min(payload.exp, payload.iat + maxTtlMs);
-  if (payload.iat > now + CLOCK_SKEW_MS || effectiveExpiresAt <= now) {
+  const checkedAt = now ?? Date.now();
+  if (payload.iat > checkedAt + CLOCK_SKEW_MS || effectiveExpiresAt <= checkedAt) {
     return false;
   }
 

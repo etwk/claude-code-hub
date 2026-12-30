@@ -3,8 +3,8 @@ import { isRawPassthroughEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-pol
 import { V1_ENDPOINT_PATHS } from "@/app/v1/_lib/proxy/endpoint-paths";
 import { invalidateSystemSettingsCache } from "@/lib/config";
 import type { ModelPrice, ModelPriceData } from "@/types/model-price";
-import type { SystemSettings } from "@/types/system-config";
 import type { Provider } from "@/types/provider";
+import type { SystemSettings } from "@/types/system-config";
 
 vi.mock("@/repository/model-price", () => ({
   findLatestPriceByModel: vi.fn(),
@@ -206,7 +206,7 @@ describe("ProxySession provider reuse identity", () => {
   });
 });
 
-describe("ProxySession.getCachedPriceDataByBillingSource", () => {
+describe("ProxySession.getResolvedPricingByBillingSource", () => {
   it("配置 = original 时应优先使用原始模型", async () => {
     const originalPriceData: ModelPriceData = { input_cost_per_token: 1, output_cost_per_token: 2 };
     const redirectedPriceData: ModelPriceData = {
@@ -230,8 +230,8 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
-    expect(result).toEqual(originalPriceData);
+    const result = await session.getResolvedPricingByBillingSource();
+    expect(result?.priceData).toEqual(originalPriceData);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
     expect(findLatestPriceByModel).toHaveBeenCalledWith("original-model");
   });
@@ -259,8 +259,8 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
-    expect(result).toEqual(redirectedPriceData);
+    const result = await session.getResolvedPricingByBillingSource();
+    expect(result?.priceData).toEqual(redirectedPriceData);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
     expect(findLatestPriceByModel).toHaveBeenCalledWith("redirected-model");
   });
@@ -281,8 +281,8 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
-    expect(result).toEqual(redirectedPriceData);
+    const result = await session.getResolvedPricingByBillingSource();
+    expect(result?.priceData).toEqual(redirectedPriceData);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(2);
     expect(findLatestPriceByModel).toHaveBeenNthCalledWith(1, "original-model");
     expect(findLatestPriceByModel).toHaveBeenNthCalledWith(2, "redirected-model");
@@ -304,8 +304,8 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
-    expect(result).toEqual(redirectedPriceData);
+    const result = await session.getResolvedPricingByBillingSource();
+    expect(result?.priceData).toEqual(redirectedPriceData);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(2);
     expect(findLatestPriceByModel).toHaveBeenNthCalledWith(1, "original-model");
     expect(findLatestPriceByModel).toHaveBeenNthCalledWith(2, "redirected-model");
@@ -327,8 +327,8 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
-    expect(result).toEqual(redirectedPriceData);
+    const result = await session.getResolvedPricingByBillingSource();
+    expect(result?.priceData).toEqual(redirectedPriceData);
     expect(getSystemSettings).toHaveBeenCalledTimes(1);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
     expect(findLatestPriceByModel).toHaveBeenCalledWith("redirected-model");
@@ -356,8 +356,8 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
-    expect(result).toEqual(redirectedPriceData);
+    const result = await session.getResolvedPricingByBillingSource();
+    expect(result?.priceData).toEqual(redirectedPriceData);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
     expect(findLatestPriceByModel).toHaveBeenCalledWith("redirected-model");
 
@@ -374,33 +374,41 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "same-model",
     });
 
-    const result = await session.getCachedPriceDataByBillingSource();
+    const result = await session.getResolvedPricingByBillingSource();
     expect(result).toBeNull();
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
     expect(findLatestPriceByModel).toHaveBeenCalledWith("same-model");
   });
 
-  it("并发调用时应只读取一次配置", async () => {
-    const priceData: ModelPriceData = { input_cost_per_token: 1, output_cost_per_token: 2 };
-
-    vi.mocked(getSystemSettings).mockImplementation(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-      return makeSystemSettings("redirected");
+  it("shares concurrent primary and fallback reads, not provider-specific resolution", async () => {
+    vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("redirected"));
+    const fallbackRead = Promise.withResolvers<ModelPrice | null>();
+    const fallbackStarted = Promise.withResolvers<void>();
+    vi.mocked(findLatestPriceByModel).mockImplementation(async (name) => {
+      if (name !== "fallback") return null;
+      fallbackStarted.resolve();
+      return fallbackRead.promise;
     });
-    vi.mocked(findLatestPriceByModel).mockResolvedValue(
-      makePriceRecord("redirected-model", priceData)
+    const session = createSession({ originalModel: "fallback", redirectedModel: "missing" });
+    const resolutions = Promise.all([
+      session.getResolvedPricingByBillingSource({ name: "OpenAI" } as Provider),
+      session.getResolvedPricingByBillingSource({ name: "OpenRouter" } as Provider),
+    ]);
+    await fallbackStarted.promise;
+    fallbackRead.resolve(
+      makePriceRecord("fallback", {
+        pricing: {
+          openai: { input_cost_per_token: 1 },
+          openrouter: { input_cost_per_token: 2 },
+        },
+      })
     );
+    const [openai, openrouter] = await resolutions;
 
-    const session = createSession({
-      originalModel: "original-model",
-      redirectedModel: "redirected-model",
-    });
-
-    const p1 = session.getCachedPriceDataByBillingSource();
-    const p2 = session.getCachedPriceDataByBillingSource();
-    await Promise.all([p1, p2]);
-
+    expect(openai?.priceData.input_cost_per_token).toBe(1);
+    expect(openrouter?.priceData.input_cost_per_token).toBe(2);
     expect(getSystemSettings).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(findLatestPriceByModel).mock.calls).toEqual([["missing"], ["fallback"]]);
   });
 
   it("应缓存配置避免重复读取", async () => {
@@ -416,69 +424,83 @@ describe("ProxySession.getCachedPriceDataByBillingSource", () => {
       redirectedModel: "redirected-model",
     });
 
-    await session.getCachedPriceDataByBillingSource();
-    await session.getCachedPriceDataByBillingSource();
+    await session.getResolvedPricingByBillingSource();
+    await session.getResolvedPricingByBillingSource();
 
     expect(getSystemSettings).toHaveBeenCalledTimes(1);
   });
 
-  it("应缓存价格数据避免重复查询", async () => {
-    const priceData: ModelPriceData = { input_cost_per_token: 1, output_cost_per_token: 2 };
-
+  it("reads again after a miss, an edit, and a deletion in the same attempt", async () => {
     vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("redirected"));
-    vi.mocked(findLatestPriceByModel).mockResolvedValue(
-      makePriceRecord("redirected-model", priceData)
-    );
+    vi.mocked(findLatestPriceByModel)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(makePriceRecord("m", { input_cost_per_token: 1 }))
+      .mockResolvedValueOnce(makePriceRecord("m", { input_cost_per_token: 2 }))
+      .mockResolvedValueOnce(null);
+    const session = createSession({ originalModel: "m", redirectedModel: "m" });
 
-    const session = createSession({
-      originalModel: "original-model",
-      redirectedModel: "redirected-model",
-    });
-
-    await session.getCachedPriceDataByBillingSource();
-    await session.getCachedPriceDataByBillingSource();
-
-    expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
+    await expect(session.getResolvedPricingByBillingSource()).resolves.toBeNull();
+    expect(
+      (await session.getResolvedPricingByBillingSource())?.priceData.input_cost_per_token
+    ).toBe(1);
+    expect(
+      (await session.getResolvedPricingByBillingSource())?.priceData.input_cost_per_token
+    ).toBe(2);
+    await expect(session.getResolvedPricingByBillingSource()).resolves.toBeNull();
+    expect(findLatestPriceByModel).toHaveBeenCalledTimes(4);
   });
 
-  it("应缓存 resolved pricing 避免重复查询", async () => {
-    const redirectedPriceData: ModelPriceData = {
-      mode: "responses",
-      model_family: "gpt",
-      pricing: {
-        openai: {
-          input_cost_per_token: 3,
-          output_cost_per_token: 4,
-        },
-      },
-    };
-
+  it("does not share a pre-edit price read with another request or attempt", async () => {
     vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("redirected"));
-    vi.mocked(findLatestPriceByModel).mockResolvedValue(
-      makePriceRecord("redirected-model", redirectedPriceData)
-    );
+    const old = Promise.withResolvers<ModelPrice | null>();
+    const started = Promise.withResolvers<void>();
+    vi.mocked(findLatestPriceByModel)
+      .mockImplementationOnce(() => {
+        started.resolve();
+        return old.promise;
+      })
+      .mockResolvedValue(makePriceRecord("m", { input_cost_per_token: 2 }));
+    const init = { originalModel: "m", redirectedModel: "m", requestMessage: { model: "m" } };
+    const session = createSession(init);
+    const first = session.getResolvedPricingByBillingSource();
+    await started.promise;
 
-    const session = createSession({
-      originalModel: "original-model",
-      redirectedModel: "redirected-model",
-    });
+    session.beginProviderAttempt();
+    const [retry, independent] = await Promise.all([
+      session.getResolvedPricingByBillingSource(),
+      createSession(init).getResolvedPricingByBillingSource(),
+    ]);
+    old.resolve(makePriceRecord("m", { input_cost_per_token: 1 }));
+    expect(retry?.priceData.input_cost_per_token).toBe(2);
+    expect(independent?.priceData.input_cost_per_token).toBe(2);
+    expect((await first)?.priceData.input_cost_per_token).toBe(1);
+    expect(findLatestPriceByModel).toHaveBeenCalledTimes(3);
+  });
 
-    const provider = {
-      id: 77,
-      name: "ChatGPT",
-      url: "https://chatgpt.com/backend-api/codex",
-      providerType: "codex",
-    } as any;
+  it("does not retain a rejected lookup", async () => {
+    vi.mocked(getSystemSettings).mockResolvedValue(makeSystemSettings("redirected"));
+    vi.mocked(findLatestPriceByModel)
+      .mockRejectedValueOnce(new Error("unavailable"))
+      .mockResolvedValueOnce(makePriceRecord("m", { input_cost_per_token: 1 }));
+    const session = createSession({ originalModel: "m", redirectedModel: "m" });
 
-    await session.getResolvedPricingByBillingSource(provider);
-    await session.getResolvedPricingByBillingSource(provider);
-
+    const failures = await Promise.allSettled([
+      session.getResolvedPricingByBillingSource(),
+      session.getResolvedPricingByBillingSource(),
+    ]);
+    expect(failures).toEqual([
+      { status: "rejected", reason: new Error("unavailable") },
+      { status: "rejected", reason: new Error("unavailable") },
+    ]);
     expect(findLatestPriceByModel).toHaveBeenCalledTimes(1);
+    await expect(session.getResolvedPricingByBillingSource()).resolves.toMatchObject({
+      priceData: { input_cost_per_token: 1 },
+    });
   });
 
   it("无模型时应返回 null", async () => {
     const session = createSession({ redirectedModel: null });
-    const result = await session.getCachedPriceDataByBillingSource();
+    const result = await session.getResolvedPricingByBillingSource();
 
     expect(result).toBeNull();
   });

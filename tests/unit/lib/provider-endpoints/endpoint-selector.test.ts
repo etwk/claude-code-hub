@@ -206,6 +206,48 @@ describe("provider-endpoints: endpoint-selector", () => {
     expect(findAll.mock.calls).toEqual([[1, "claude"]]);
   });
 
+  test("a lookup after disable never joins a pending pre-disable routing read", async () => {
+    vi.resetModules();
+    const disabled = makeEndpoint({ id: 1 });
+    const alternate = makeEndpoint({ id: 2 });
+    const preDisable = Promise.withResolvers<ProviderEndpoint[]>();
+    const findEnabled = vi
+      .fn<() => Promise<ProviderEndpoint[]>>()
+      .mockReturnValueOnce(preDisable.promise)
+      .mockResolvedValue([alternate]);
+    vi.doMock("@/repository", () => ({
+      findEnabledProviderEndpointsByVendorAndType: findEnabled,
+      findProviderEndpointsByVendorAndType: vi.fn(async () => [
+        { ...disabled, isEnabled: false },
+        alternate,
+      ]),
+    }));
+    vi.doMock("@/lib/endpoint-circuit-breaker", () => ({
+      getAllEndpointHealthStatusAsync: vi.fn(async () => ({})),
+    }));
+    vi.doMock("@/lib/config/env.schema", () => ({
+      getEnvConfig: () => ({ ENABLE_ENDPOINT_CIRCUIT_BREAKER: false }),
+    }));
+    const { getPreferredProviderEndpoints, getEndpointFilterStats } = await import(
+      "@/lib/provider-endpoints/endpoint-selector"
+    );
+    const input = { vendorId: 1, providerType: "claude" } as const;
+    const earlier = getPreferredProviderEndpoints(input);
+    const later = getPreferredProviderEndpoints(input);
+    const readsBeforeCompletion = findEnabled.mock.calls.length;
+    preDisable.resolve([disabled, alternate]);
+
+    expect(readsBeforeCompletion).toBe(2);
+    await expect(earlier).resolves.toEqual([disabled, alternate]);
+    await expect(later).resolves.toEqual([alternate]);
+    await expect(getEndpointFilterStats(input)).resolves.toEqual({
+      total: 2,
+      enabled: 1,
+      circuitOpen: 0,
+      available: 1,
+    });
+  });
+
   test("getPreferredProviderEndpoints 过滤后无候选时返回空数组", async () => {
     vi.resetModules();
 

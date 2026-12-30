@@ -106,7 +106,7 @@ describe("resolveBillableUsageMetricsForCost — bill-non-success toggle", () =>
     const usage = { input_tokens: 100, output_tokens: 50 };
     const result = await resolveBillableUsageMetricsForCost(session as any, null, usage, 499);
 
-    expect(result).toEqual(usage);
+    expect(result).toEqual({ usage });
   });
 
   it("charges only reported tokens, never measured units, on incomplete requests", async () => {
@@ -115,7 +115,7 @@ describe("resolveBillableUsageMetricsForCost — bill-non-success toggle", () =>
     // The failed-request path only requires the endpoint and model accessors.
     const session = makeSession() as unknown as ProxySession;
     expect(await resolveBillableUsageMetricsForCost(session, null, usage, 499)).toEqual({
-      input_tokens: 7,
+      usage: { input_tokens: 7 },
     });
     expect(
       await resolveBillableUsageMetricsForCost(session, null, { ocr_pages: 3 }, 502)
@@ -157,7 +157,7 @@ describe("resolveBillableUsageMetricsForCost — bill-non-success toggle", () =>
     };
     const result = await resolveBillableUsageMetricsForCost(session as any, null, usage, 499);
 
-    expect(result).toEqual(usage);
+    expect(result).toEqual({ usage });
   });
 
   it("does NOT bypass fake-200 detector even when toggle is ON (fake-200 only checked for 2xx)", async () => {

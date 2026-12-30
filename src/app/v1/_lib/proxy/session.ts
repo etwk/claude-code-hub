@@ -46,7 +46,7 @@ import { findAllProviders } from "@/repository/provider";
 import type { CacheTtlResolved } from "@/types/cache";
 import type { Key } from "@/types/key";
 import type { ProviderChainItem } from "@/types/message";
-import type { ModelPriceData } from "@/types/model-price";
+import type { ModelPrice } from "@/types/model-price";
 import type { Provider, ProviderType } from "@/types/provider";
 import {
   ROUTING_TRACE_MAX_EVENTS,
@@ -145,6 +145,11 @@ export interface MessageContext {
   user: User;
   key: Key;
   apiKey: string;
+}
+
+export interface PricingModelOverride {
+  originalModel?: string | null;
+  redirectedModel?: string | null;
 }
 
 export interface ProxyRequestPayload {
@@ -320,9 +325,6 @@ export class ProxySession {
   private readonly originalAnthropicThinking: ThinkingConfigValue | null;
   private readonly originalGeminiThinking: ThinkingConfigValue | null;
 
-  // Cached price data (lazy loaded: undefined=not loaded, null=no data)
-  private cachedPriceData?: ModelPriceData | null;
-
   // Cached billing model source config (per-request)
   private cachedBillingModelSource?: BillingModelSource;
 
@@ -348,8 +350,8 @@ export class ProxySession {
   }>;
   private billingSettingsSource?: "live" | "cache" | "default";
 
-  // Resolved pricing cache (per request/provider combination)
-  private resolvedPricingCache = new Map<string, ResolvedPricing | null>();
+  // Only pending repository reads for this provider attempt, keyed by exact lookup name.
+  private pendingModelPrices?: Map<string, Promise<ModelPrice | null>>;
 
   /**
    * 请求级 Provider 快照
@@ -1479,8 +1481,7 @@ export class ProxySession {
       baseline.headers.forEach((value, key) => this.headers.set(key, value));
     }
     this.request.model = this.getRoutingModel();
-    this.cachedPriceData = undefined;
-    this.resolvedPricingCache?.clear();
+    this.invalidatePricingReads();
     this.clearCurrentModelRedirect();
   }
 
@@ -1540,8 +1541,7 @@ export class ProxySession {
     }
     if (this.request.model !== model) {
       this.request.model = model;
-      this.cachedPriceData = undefined;
-      this.resolvedPricingCache?.clear();
+      this.invalidatePricingReads();
     }
   }
 
@@ -1716,16 +1716,20 @@ export class ProxySession {
     return this._lastSelectionContext;
   }
 
-  /**
-   * Get cached price data with lazy loading
-   * Returns null if model not found or no pricing available
-   */
-  async getCachedPriceData(): Promise<ModelPriceData | null> {
-    if (this.cachedPriceData === undefined && this.request.model) {
-      const result = await findLatestPriceByModel(this.request.model);
-      this.cachedPriceData = result?.priceData ?? null;
-    }
-    return this.cachedPriceData ?? null;
+  invalidatePricingReads(): void {
+    this.pendingModelPrices = undefined;
+  }
+
+  private readModelPrice(
+    pending: Map<string, Promise<ModelPrice | null>>,
+    model: string
+  ): Promise<ModelPrice | null> {
+    const existing = pending.get(model);
+    if (existing) return existing.then((price) => price && structuredClone(price));
+
+    const read = findLatestPriceByModel(model).finally(() => pending.delete(model));
+    pending.set(model, read);
+    return read;
   }
 
   async getResolvedPricingByBillingSource(
@@ -1733,8 +1737,8 @@ export class ProxySession {
     // Optional model override. Used by hedge-loser billing for the INITIAL provider's
     // losing attempt, whose session has been overwritten with the WINNER's model by
     // syncWinningAttemptSession — the override carries the loser's own model so it is
-    // priced correctly. The cache key already incorporates these resolved models.
-    modelOverride?: { originalModel?: string | null; redirectedModel?: string | null }
+    // priced correctly.
+    modelOverride?: PricingModelOverride
   ): Promise<ResolvedPricing | null> {
     const originalModel = modelOverride?.originalModel ?? this.getOriginalModel();
     const redirectedModel = modelOverride?.redirectedModel ?? this.request.model;
@@ -1742,6 +1746,10 @@ export class ProxySession {
       return null;
     }
 
+    // Capture the attempt's map before awaiting settings. A retry or model
+    // change replaces it, so late results cannot repopulate the new attempt.
+    const pending = (this.pendingModelPrices ??= new Map());
+    const providerIdentity = provider ?? this.provider;
     if (this.cachedBillingModelSource === undefined) {
       await this.loadBillingSettings();
     }
@@ -1753,25 +1761,11 @@ export class ProxySession {
       });
     }
 
-    const providerIdentity = provider ?? this.provider;
-    const cacheKey = [
-      this.cachedBillingModelSource,
-      originalModel ?? "",
-      redirectedModel ?? "",
-      providerIdentity?.id ?? 0,
-      providerIdentity?.name ?? "",
-      providerIdentity?.url ?? "",
-    ].join("|");
-
-    if (this.resolvedPricingCache.has(cacheKey)) {
-      return this.resolvedPricingCache.get(cacheKey) ?? null;
-    }
-
     const useOriginal = this.cachedBillingModelSource === "original";
     const primaryModel = useOriginal ? originalModel : redirectedModel;
     const fallbackModel = useOriginal ? redirectedModel : originalModel;
 
-    const primaryRecord = primaryModel ? await findLatestPriceByModel(primaryModel) : null;
+    const primaryRecord = primaryModel ? await this.readModelPrice(pending, primaryModel) : null;
     let resolved = resolvePricingForModelRecords({
       provider: providerIdentity,
       primaryModelName: primaryModel,
@@ -1781,7 +1775,7 @@ export class ProxySession {
     });
 
     if (!resolved && fallbackModel && fallbackModel !== primaryModel) {
-      const fallbackRecord = await findLatestPriceByModel(fallbackModel);
+      const fallbackRecord = await this.readModelPrice(pending, fallbackModel);
       resolved = resolvePricingForModelRecords({
         provider: providerIdentity,
         primaryModelName: primaryModel,
@@ -1791,26 +1785,7 @@ export class ProxySession {
       });
     }
 
-    this.resolvedPricingCache.set(cacheKey, resolved ?? null);
-    return resolved ?? null;
-  }
-
-  /**
-   * 根据系统配置的计费模型来源获取价格数据（带缓存）
-   *
-   * billingModelSource:
-   * - "original": 优先使用重定向前模型（getOriginalModel）
-   * - "redirected": 优先使用重定向后模型（request.model）
-   *
-   * Fallback：主模型无价格时尝试备选模型。
-   *
-   * @returns 价格数据；无模型或无价格时返回 null
-   */
-  async getCachedPriceDataByBillingSource(
-    provider?: Provider | null
-  ): Promise<ModelPriceData | null> {
-    const resolved = await this.getResolvedPricingByBillingSource(provider);
-    return resolved?.priceData ?? null;
+    return resolved;
   }
 
   async getCodexPriorityBillingSource(): Promise<CodexPriorityBillingSource> {

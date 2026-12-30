@@ -9290,6 +9290,7 @@ export class ProxyForwarder {
     if (logDescriptor) Object.defineProperty(target.request, "log", logDescriptor);
     target.request.note = source.request.note;
     target.request.model = source.request.model;
+    target.invalidatePricingReads();
     target.request.systemOneMultipart = source.request.systemOneMultipart;
     target.request.audioMultipart = source.request.audioMultipart;
     target.request.imageRequestMetadata = cloneOpenAIImageRequestMetadata(
