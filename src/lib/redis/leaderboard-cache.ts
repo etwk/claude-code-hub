@@ -1,5 +1,4 @@
 import { formatInTimeZone } from "date-fns-tz";
-import { logger } from "@/lib/logger";
 import { resolveSystemTimezone } from "@/lib/utils/timezone";
 import {
   type DateRangeParams,
@@ -37,8 +36,7 @@ import {
   type UserLeaderboardFilters,
 } from "@/repository/leaderboard";
 import type { ProviderType } from "@/types/provider";
-import { getRedisClient } from "./client";
-import { scanPattern } from "./scan-helper";
+import { createRedisReadCache } from "./read-cache";
 
 export type { DateRangeParams, LeaderboardPeriod };
 export type LeaderboardScope =
@@ -70,6 +68,12 @@ export interface LeaderboardFilters {
  * v4: provider model breakdown entries include cacheCoefficientBp
  */
 const CACHE_SHAPE_VERSION = "v4";
+const DAILY_SUMMARY_SCOPE = "leaderboard:summary:daily";
+const cache = createRedisReadCache<LeaderboardData>({
+  name: "leaderboard",
+  ttlSeconds: 60,
+  lockSeconds: 10,
+});
 
 /**
  * 构建缓存键
@@ -258,20 +262,7 @@ async function queryDatabase(
 }
 
 /**
- * 睡眠函数
- */
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * 获取排行榜数据（带 Redis 乐观缓存）
- *
- * 策略：
- * 1. 优先从 Redis 读取缓存（60 秒 TTL）
- * 2. 缓存未命中时，使用分布式锁避免并发查询
- * 3. 未获得锁的请求等待并重试（最多 5 秒）
- * 4. Redis 不可用时降级到直接查询
+ * 获取排行榜数据（60 秒 Redis 缓存与并发请求合并）。
  *
  * @param period - 排行榜周期（daily / weekly / monthly / allTime / custom）
  * @param currencyDisplay - 货币显示单位（影响缓存键）
@@ -286,88 +277,9 @@ export async function getLeaderboardWithCache(
   dateRange?: DateRangeParams,
   filters?: LeaderboardFilters
 ): Promise<LeaderboardData> {
-  const redis = getRedisClient();
-
-  // Redis 不可用，直接查数据库
-  if (!redis) {
-    logger.warn("[LeaderboardCache] Redis not available, fallback to direct query", {
-      period,
-      scope,
-      dateRange,
-      filters,
-    });
-    return await queryDatabase(period, scope, dateRange, filters);
-  }
-
-  // Resolve timezone once per request
   const timezone = await resolveSystemTimezone();
   const cacheKey = buildCacheKey(period, currencyDisplay, timezone, scope, dateRange, filters);
-  const lockKey = `${cacheKey}:lock`;
-
-  try {
-    // 1. 尝试读缓存
-    const cached = await redis.get(cacheKey);
-    if (cached) {
-      logger.debug("[LeaderboardCache] Cache hit", { period, cacheKey });
-      return JSON.parse(cached) as LeaderboardData;
-    }
-
-    // 2. 缓存未命中，尝试获取计算锁（SET NX EX 10 秒）
-    const locked = await redis.set(lockKey, "1", "EX", 10, "NX");
-
-    if (locked === "OK") {
-      // 获得锁，查询数据库
-      logger.debug("[LeaderboardCache] Acquired lock, computing", { period, scope, lockKey });
-
-      const data = await queryDatabase(period, scope, dateRange, filters);
-
-      // 写入缓存（60 秒 TTL）
-      await redis.setex(cacheKey, 60, JSON.stringify(data));
-
-      // 释放锁
-      await redis.del(lockKey);
-
-      logger.info("[LeaderboardCache] Cache updated", {
-        period,
-        scope,
-        dateRange,
-        filters,
-        recordCount: data.length,
-        cacheKey,
-        ttl: 60,
-      });
-
-      return data;
-    } else {
-      // 未获得锁，等待并重试（最多 50 次 × 100ms = 5 秒）
-      logger.debug("[LeaderboardCache] Lock held by another request, retrying", { period, scope });
-
-      for (let i = 0; i < 50; i++) {
-        await sleep(100);
-
-        const retried = await redis.get(cacheKey);
-        if (retried) {
-          logger.debug("[LeaderboardCache] Cache hit after retry", {
-            period,
-            retries: i + 1,
-          });
-          return JSON.parse(retried) as LeaderboardData;
-        }
-      }
-
-      // 超时降级：直接查数据库
-      logger.warn("[LeaderboardCache] Retry timeout, fallback to direct query", { period, scope });
-      return await queryDatabase(period, scope, dateRange, filters);
-    }
-  } catch (error) {
-    // Redis 异常，降级到直接查询
-    logger.error("[LeaderboardCache] Redis error, fallback to direct query", {
-      period,
-      scope,
-      error,
-    });
-    return await queryDatabase(period, scope, dateRange, filters);
-  }
+  return cache.get(cacheKey, () => queryDatabase(period, scope, dateRange, filters), [cacheKey]);
 }
 
 /**
@@ -386,36 +298,21 @@ export async function invalidateLeaderboardCache(
   dateRange?: DateRangeParams,
   filters?: LeaderboardFilters
 ): Promise<void> {
-  const redis = getRedisClient();
-  if (!redis) {
-    return;
-  }
-
-  // Resolve timezone once per request
   const timezone = await resolveSystemTimezone();
   const cacheKey = buildCacheKey(period, currencyDisplay, timezone, scope, dateRange, filters);
-
-  try {
-    await redis.del(cacheKey);
-    logger.info("[LeaderboardCache] Cache invalidated", { period, scope, cacheKey });
-  } catch (error) {
-    logger.error("[LeaderboardCache] Failed to invalidate cache", { period, scope, error });
+  const fences = [cacheKey];
+  if (
+    period === "daily" &&
+    (scope === "user" || scope === "provider" || scope === "model") &&
+    !filters?.providerType &&
+    !filters?.userTags?.length &&
+    !filters?.userGroups?.length
+  ) {
+    fences.push(DAILY_SUMMARY_SCOPE);
   }
+  await cache.invalidate(fences);
 }
 
 export async function invalidateAllLeaderboardCaches(): Promise<void> {
-  const redis = getRedisClient();
-  if (!redis) {
-    return;
-  }
-
-  try {
-    const keys = await scanPattern(redis, "leaderboard:*");
-    if (keys.length > 0) {
-      await redis.del(...keys);
-    }
-    logger.info("[LeaderboardCache] All caches invalidated", { deletedCount: keys.length });
-  } catch (error) {
-    logger.error("[LeaderboardCache] Failed to invalidate all caches", { error });
-  }
+  await cache.invalidate();
 }

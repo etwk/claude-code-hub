@@ -89,6 +89,7 @@ async function loadCache() {
   const mod = await import("@/lib/config/system-settings-cache");
   return {
     getCachedSystemSettings: mod.getCachedSystemSettings,
+    getCachedSystemSettingsOnlyCache: mod.getCachedSystemSettingsOnlyCache,
     isHttp2Enabled: mod.isHttp2Enabled,
     isOpenaiResponsesWebsocketEnabled: mod.isOpenaiResponsesWebsocketEnabled,
     invalidateSystemSettingsCache: mod.invalidateSystemSettingsCache,
@@ -272,31 +273,70 @@ describe("SystemSettingsCache", () => {
     expect(getSystemSettingsMock).toHaveBeenCalledTimes(2);
   });
 
-  test("失效事件后不得让较早发出的查询重新缓存旧设置", async () => {
-    const oldSettings = createSettings({ id: 421, billHedgeLosers: true });
-    const newSettings = createSettings({ id: 422, billHedgeLosers: false });
-    let resolveOldQuery: ((settings: SystemSettings) => void) | undefined;
-    getSystemSettingsMock
-      .mockImplementationOnce(
-        () =>
-          new Promise<SystemSettings>((resolve) => {
-            resolveOldQuery = resolve;
-          })
-      )
-      .mockResolvedValueOnce(newSettings);
-
-    const { getCachedSystemSettings, ensureSystemSettingsCacheSubscription } = await loadCache();
-    await ensureSystemSettingsCacheSubscription();
-
-    const oldResult = getCachedSystemSettings();
+  test("coalesces settings readers on a cold miss and after TTL expiry", async () => {
+    const initial = Promise.withResolvers<SystemSettings>();
+    const refresh = Promise.withResolvers<SystemSettings>();
+    const { getCachedSystemSettings, getCachedSystemSettingsOnlyCache } = await loadCache();
+    getSystemSettingsMock.mockReturnValueOnce(initial.promise).mockReturnValueOnce(refresh.promise);
+    const cold = Promise.all(Array.from({ length: 20 }, () => getCachedSystemSettings()));
     expect(getSystemSettingsMock).toHaveBeenCalledTimes(1);
-    pubsubHarness.callback?.("updated");
-    resolveOldQuery?.(oldSettings);
-    expect(await oldResult).toBe(oldSettings);
+    expect(getCachedSystemSettingsOnlyCache()).toBeNull();
+    const first = createSettings({ id: 420 });
+    initial.resolve(first);
+    await expect(cold).resolves.toEqual(Array(20).fill(first));
 
-    expect(await getCachedSystemSettings()).toBe(newSettings);
+    vi.advanceTimersByTime(60_001);
+    const expired = Promise.all(Array.from({ length: 20 }, () => getCachedSystemSettings()));
     expect(getSystemSettingsMock).toHaveBeenCalledTimes(2);
+    const newer = createSettings({ id: 423 });
+    refresh.resolve(newer);
+    await expect(expired).resolves.toEqual(Array(20).fill(newer));
   });
+
+  test("queries once for a shared fallback and does not cache failed defaults", async () => {
+    const db = Promise.withResolvers<SystemSettings>();
+    const recovered = createSettings({ id: 425 });
+    getSystemSettingsMock.mockReturnValueOnce(db.promise).mockResolvedValueOnce(recovered);
+    const { getCachedSystemSettings, getCachedSystemSettingsOnlyCache } = await loadCache();
+    const first = Promise.all([getCachedSystemSettings(), getCachedSystemSettings()]);
+    db.reject(new Error("DB unavailable"));
+    const results = await first;
+    expect(results.map((settings) => settings.id)).toEqual([0, 0]);
+    expect(getSystemSettingsMock).toHaveBeenCalledTimes(1);
+    expect(getCachedSystemSettingsOnlyCache()).toBeNull();
+    await expect(getCachedSystemSettings()).resolves.toBe(recovered);
+  });
+
+  test.each(["local", "pub/sub"] as const)(
+    "%s invalidation detaches the old query and fences its result and cleanup",
+    async (source) => {
+      const oldSettings = createSettings({ id: 421, billHedgeLosers: true });
+      const newSettings = createSettings({ id: 422, billHedgeLosers: false });
+      const oldQuery = Promise.withResolvers<SystemSettings>();
+      const newQuery = Promise.withResolvers<SystemSettings>();
+      getSystemSettingsMock
+        .mockReturnValueOnce(oldQuery.promise)
+        .mockReturnValueOnce(newQuery.promise);
+
+      const cache = await loadCache();
+      await cache.ensureSystemSettingsCacheSubscription();
+      const oldResult = cache.getCachedSystemSettings();
+      if (source === "local") cache.invalidateSystemSettingsCache();
+      else pubsubHarness.callback?.("updated");
+      const newResult = cache.getCachedSystemSettings();
+      expect(getSystemSettingsMock).toHaveBeenCalledTimes(2);
+      oldQuery.resolve(oldSettings);
+      await expect(oldResult).resolves.toBe(oldSettings);
+      expect(cache.getCachedSystemSettingsOnlyCache()).toBeNull();
+      const joined = cache.getCachedSystemSettings();
+      expect(getSystemSettingsMock).toHaveBeenCalledTimes(2);
+
+      newQuery.resolve(newSettings);
+      await expect(newResult).resolves.toBe(newSettings);
+      await expect(joined).resolves.toBe(newSettings);
+      expect(cache.getCachedSystemSettingsOnlyCache()).toBe(newSettings);
+    }
+  );
 
   test("isHttp2Enabled 应读取缓存并返回 enableHttp2", async () => {
     getSystemSettingsMock.mockResolvedValueOnce(createSettings({ id: 501, enableHttp2: true }));

@@ -32,6 +32,7 @@ const SUBSCRIPTION_RETRY_MS = 60 * 1000;
 let cachedSettings: SystemSettings | null = null;
 let cachedAt: number = 0;
 let cacheVersion = 0;
+let pendingRefresh: Promise<SystemSettings> | null = null;
 let subscriptionInitialized = false;
 let subscriptionInitPromise: Promise<boolean> | null = null;
 let subscriptionNextAttemptAt = 0;
@@ -191,8 +192,20 @@ export async function getCachedSystemSettings(): Promise<SystemSettings> {
     return cachedSettings;
   }
 
+  if (pendingRefresh) return pendingRefresh;
+
+  const refresh = refreshSystemSettings(cacheVersion, now).finally(() => {
+    if (pendingRefresh === refresh) pendingRefresh = null;
+  });
+  pendingRefresh = refresh;
+  return refresh;
+}
+
+async function refreshSystemSettings(
+  expectedVersion: number,
+  now: number
+): Promise<SystemSettings> {
   try {
-    const expectedVersion = cacheVersion;
     // Fetch fresh settings from database
     const settings = await getSystemSettings();
 
@@ -323,6 +336,7 @@ function invalidateSystemSettingsCacheLocal(): void {
   cachedSettings = null;
   cachedAt = 0;
   cacheVersion++;
+  pendingRefresh = null;
   logger.info("[SystemSettingsCache] Cache invalidated");
 }
 
