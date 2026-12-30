@@ -2,6 +2,7 @@ import { strFromU8, unzipSync } from "fflate";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 const getSessionMock = vi.fn();
+const countUsageLogsForExportMock = vi.fn();
 const findUsageLogsWithDetailsMock = vi.fn();
 const findUsageLogsBatchMock = vi.fn();
 const findUsageLogsStatsMock = vi.fn();
@@ -44,6 +45,7 @@ vi.mock("@/lib/redis/redis-kv-store", () => ({
 }));
 
 vi.mock("@/repository/usage-logs", () => ({
+  countUsageLogsForExport: countUsageLogsForExportMock,
   findUsageLogSessionIdSuggestions: vi.fn(async () => []),
   findUsageLogsBatch: findUsageLogsBatchMock,
   findUsageLogsStats: findUsageLogsStatsMock,
@@ -52,20 +54,6 @@ vi.mock("@/repository/usage-logs", () => ({
   getUsedModels: vi.fn(async () => []),
   getUsedStatusCodes: vi.fn(async () => []),
 }));
-
-function summary(totalRequests = 0) {
-  return {
-    totalRequests,
-    totalCost: 0,
-    totalTokens: 0,
-    totalInputTokens: 0,
-    totalOutputTokens: 0,
-    totalCacheCreationTokens: 0,
-    totalCacheReadTokens: 0,
-    totalCacheCreation5mTokens: 0,
-    totalCacheCreation1hTokens: 0,
-  };
-}
 
 function log(overrides: Record<string, unknown> = {}) {
   return {
@@ -99,9 +87,8 @@ describe("Usage logs XLSX export", () => {
     exportStatusStore.clear();
     exportResultStore.clear();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
-    findUsageLogsWithDetailsMock.mockResolvedValue({ logs: [], total: 1, summary: summary(1) });
+    countUsageLogsForExportMock.mockResolvedValue(2);
     findUsageLogsBatchMock.mockResolvedValue({ logs: [], nextCursor: null, hasMore: false });
-    findUsageLogsStatsMock.mockResolvedValue(summary());
   });
 
   afterEach(() => {
@@ -110,11 +97,17 @@ describe("Usage logs XLSX export", () => {
 
   test("async xlsx job completes and downloads a base64 workbook with two sheets", async () => {
     vi.useFakeTimers();
-    findUsageLogsBatchMock.mockResolvedValueOnce({
-      logs: [log({ sessionId: "job-session" })],
-      nextCursor: null,
-      hasMore: false,
-    });
+    findUsageLogsBatchMock
+      .mockResolvedValueOnce({
+        logs: [log({ sessionId: "job-session" })],
+        nextCursor: { createdAt: "2026-03-16T01:00:00.000000Z", id: 2 },
+        hasMore: true,
+      })
+      .mockResolvedValueOnce({
+        logs: [log({ sessionId: "second-page" })],
+        nextCursor: null,
+        hasMore: false,
+      });
 
     const { downloadUsageLogsExport, getUsageLogsExportStatus, startUsageLogsExport } =
       await import("@/actions/usage-logs");
@@ -132,7 +125,13 @@ describe("Usage logs XLSX export", () => {
     await vi.runAllTimersAsync();
 
     const completed = await getUsageLogsExportStatus(jobId);
-    expect(completed.ok && completed.data.status).toBe("completed");
+    expect(completed).toMatchObject({
+      ok: true,
+      data: { status: "completed", processedRows: 2, totalRows: 2, progressPercent: 100 },
+    });
+    expect(countUsageLogsForExportMock).toHaveBeenCalledExactlyOnceWith({});
+    expect(findUsageLogsWithDetailsMock).not.toHaveBeenCalled();
+    expect(findUsageLogsStatsMock).not.toHaveBeenCalled();
 
     const download = await downloadUsageLogsExport(jobId);
     expect(download.ok).toBe(true);
@@ -155,6 +154,7 @@ describe("Usage logs XLSX export", () => {
     expect(sheet1).toContain("Time (Asia/Shanghai)");
     // cost rendered as a numeric cell, normalized
     expect(sheet1).toContain("<v>1.5</v>");
+    expect(sheet1).toContain("second-page");
   });
 
   test("sync export rejects xlsx (async job only)", async () => {

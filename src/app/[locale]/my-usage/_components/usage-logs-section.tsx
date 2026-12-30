@@ -2,7 +2,7 @@
 
 import { ChevronDown, Filter, RefreshCw, ScrollText } from "lucide-react";
 import { useTranslations } from "next-intl";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LogsDateRangePicker } from "@/app/[locale]/dashboard/logs/_components/logs-date-range-picker";
 import {
   type LogsFetchFn,
@@ -63,6 +63,7 @@ export function UsageLogsSection({
   const tDashboard = useTranslations("dashboard");
   const tCommon = useTranslations("common");
   const [isOpen, setIsOpen] = useState(defaultOpen);
+  const hasStartedLoading = useRef(false);
   const [models, setModels] = useState<string[]>([]);
   const [endpoints, setEndpoints] = useState<string[]>([]);
   const [isModelsLoading, setIsModelsLoading] = useState(true);
@@ -73,8 +74,9 @@ export function UsageLogsSection({
   const [billingModelSource, setBillingModelSource] = useState<BillingModelSource>("original");
 
   useEffect(() => {
-    setIsModelsLoading(true);
-    setIsEndpointsLoading(true);
+    if (!isOpen || hasStartedLoading.current) return;
+    // Keep the first load (including in-flight requests) across close/reopen.
+    hasStartedLoading.current = true;
 
     void getMyAvailableModels()
       .then((modelsResult) => {
@@ -98,7 +100,7 @@ export function UsageLogsSection({
         setBillingModelSource(metaResult.data.billingModelSource);
       }
     });
-  }, []);
+  }, [isOpen]);
 
   // Convert date-based filters to VirtualizedLogsTable format (timestamps)
   const tableFilters = useMemo<VirtualizedLogsTableFilters>(() => {

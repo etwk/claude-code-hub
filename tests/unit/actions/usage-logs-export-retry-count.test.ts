@@ -1,9 +1,24 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import {
+  downloadUsageLogsExport,
+  exportUsageLogs,
+  getUsageLogsExportStatus,
+  startUsageLogsExport,
+} from "@/actions/usage-logs";
 
-const getSessionMock = vi.fn();
-const findUsageLogsWithDetailsMock = vi.fn();
-const findUsageLogsBatchMock = vi.fn();
-const findUsageLogsStatsMock = vi.fn();
+const {
+  getSessionMock,
+  countUsageLogsForExportMock,
+  findUsageLogsWithDetailsMock,
+  findUsageLogsBatchMock,
+  findUsageLogsStatsMock,
+} = vi.hoisted(() => ({
+  getSessionMock: vi.fn(),
+  countUsageLogsForExportMock: vi.fn(),
+  findUsageLogsWithDetailsMock: vi.fn(),
+  findUsageLogsBatchMock: vi.fn(),
+  findUsageLogsStatsMock: vi.fn(),
+}));
 const exportStatusStore = new Map<string, unknown>();
 const exportCsvStore = new Map<string, string>();
 
@@ -63,6 +78,7 @@ vi.mock("@/lib/redis/redis-kv-store", () => ({
 
 vi.mock("@/repository/usage-logs", () => {
   return {
+    countUsageLogsForExport: countUsageLogsForExportMock,
     findUsageLogSessionIdSuggestions: vi.fn(async () => []),
     findUsageLogsBatch: findUsageLogsBatchMock,
     findUsageLogsStats: findUsageLogsStatsMock,
@@ -72,20 +88,6 @@ vi.mock("@/repository/usage-logs", () => {
     getUsedStatusCodes: vi.fn(async () => []),
   };
 });
-
-function createSummary(totalRequests = 0) {
-  return {
-    totalRequests,
-    totalCost: 0,
-    totalTokens: 0,
-    totalInputTokens: 0,
-    totalOutputTokens: 0,
-    totalCacheCreationTokens: 0,
-    totalCacheReadTokens: 0,
-    totalCacheCreation5mTokens: 0,
-    totalCacheCreation1hTokens: 0,
-  };
-}
 
 function createLog(overrides: Record<string, unknown> = {}) {
   return {
@@ -156,19 +158,13 @@ function parseCsvLine(line: string): string[] {
 
 describe("Usage logs CSV export retryCount", () => {
   beforeEach(() => {
-    vi.resetModules();
     vi.clearAllMocks();
     vi.useRealTimers();
     exportStatusStore.clear();
     exportCsvStore.clear();
     getSessionMock.mockResolvedValue({ user: { id: 1, role: "admin" } });
-    findUsageLogsWithDetailsMock.mockResolvedValue({
-      logs: [],
-      total: 0,
-      summary: createSummary(),
-    });
+    countUsageLogsForExportMock.mockResolvedValue(0);
     findUsageLogsBatchMock.mockResolvedValue({ logs: [], nextCursor: null, hasMore: false });
-    findUsageLogsStatsMock.mockResolvedValue(createSummary());
   });
 
   afterEach(() => {
@@ -176,11 +172,6 @@ describe("Usage logs CSV export retryCount", () => {
   });
 
   test("exportUsageLogs: Retry Count 应对齐 getRetryCount（hedge race 为 0）", async () => {
-    findUsageLogsWithDetailsMock.mockResolvedValue({
-      logs: [],
-      total: 3,
-      summary: createSummary(3),
-    });
     findUsageLogsBatchMock.mockResolvedValueOnce({
       logs: [
         {
@@ -261,7 +252,6 @@ describe("Usage logs CSV export retryCount", () => {
       hasMore: false,
     });
 
-    const { exportUsageLogs } = await import("@/actions/usage-logs");
     const result = await exportUsageLogs({});
 
     expect(result.ok).toBe(true);
@@ -288,11 +278,6 @@ describe("Usage logs CSV export retryCount", () => {
   });
 
   test("exportUsageLogs: 按批次全量导出，并拦截前导空白公式注入", async () => {
-    findUsageLogsWithDetailsMock.mockResolvedValue({
-      logs: [],
-      total: 3,
-      summary: createSummary(3),
-    });
     findUsageLogsBatchMock
       .mockResolvedValueOnce({
         logs: [
@@ -308,10 +293,10 @@ describe("Usage logs CSV export retryCount", () => {
         hasMore: false,
       });
 
-    const { exportUsageLogs } = await import("@/actions/usage-logs");
     const result = await exportUsageLogs({});
 
     expect(result.ok).toBe(true);
+    expect(countUsageLogsForExportMock).not.toHaveBeenCalled();
     expect(findUsageLogsBatchMock).toHaveBeenCalledTimes(2);
     expect(findUsageLogsBatchMock).toHaveBeenNthCalledWith(
       1,
@@ -341,48 +326,105 @@ describe("Usage logs CSV export retryCount", () => {
     expect(row3[endpointIndex]).toBe("' \t@SUM(A1:A2)");
   });
 
-  test("background exports report ledger progress across multiple pages", async () => {
-    vi.useFakeTimers();
-    findUsageLogsStatsMock.mockResolvedValue(createSummary(4));
-    findUsageLogsBatchMock
-      .mockResolvedValueOnce({
-        logs: [createLog()],
-        nextCursor: { createdAt: "2026-03-16T00:00:00.000Z", id: 2 },
-        hasMore: true,
-      })
-      .mockImplementationOnce(async () => {
-        expect(Array.from(exportStatusStore.values())[0]).toMatchObject({
-          processedRows: 1,
-          totalRows: 4,
-          progressPercent: 25,
+  test.each([
+    { count: 4, firstTotal: 4, firstPercent: 25 },
+    { count: 0, firstTotal: 2, firstPercent: 50 },
+  ])(
+    "background export progress uses a single scoped count ($count)",
+    async ({ count, firstTotal, firstPercent }) => {
+      vi.useFakeTimers();
+      getSessionMock.mockResolvedValue({ user: { id: 42, role: "user" } });
+      countUsageLogsForExportMock.mockResolvedValue(count);
+      const filters = { keyId: 7, sessionId: "s1", model: "m", excludeStatusCode200: true };
+      const scopedFilters = { ...filters, userId: 42 };
+      const cursor = { createdAt: "2026-03-16T00:00:00.000Z", id: 2 };
+      findUsageLogsBatchMock
+        .mockResolvedValueOnce({ logs: [createLog()], nextCursor: cursor, hasMore: true })
+        .mockImplementationOnce(async () => {
+          expect(Array.from(exportStatusStore.values())[0]).toMatchObject({
+            processedRows: 1,
+            totalRows: firstTotal,
+            progressPercent: firstPercent,
+          });
+          return {
+            logs: [createLog(), createLog(), createLog()],
+            nextCursor: null,
+            hasMore: false,
+          };
         });
-        return { logs: [createLog(), createLog(), createLog()], nextCursor: null, hasMore: false };
+      const result = await startUsageLogsExport(filters);
+      if (!result.ok) throw new Error(result.error);
+      await vi.runAllTimersAsync();
+      expect(await getUsageLogsExportStatus(result.data.jobId)).toMatchObject({
+        ok: true,
+        data: { status: "completed", processedRows: 4, totalRows: 4, progressPercent: 100 },
       });
-    const { getUsageLogsExportStatus, startUsageLogsExport } = await import("@/actions/usage-logs");
-    const result = await startUsageLogsExport({});
-    if (!result.ok) throw new Error(result.error);
+      expect(countUsageLogsForExportMock).toHaveBeenCalledExactlyOnceWith(scopedFilters);
+      expect(findUsageLogsBatchMock).toHaveBeenNthCalledWith(1, {
+        ...scopedFilters,
+        cursor: undefined,
+        limit: 500,
+        includeSourceSessionIds: false,
+      });
+      expect(findUsageLogsBatchMock).toHaveBeenNthCalledWith(2, {
+        ...scopedFilters,
+        cursor,
+        limit: 500,
+        includeSourceSessionIds: false,
+      });
+      expect(findUsageLogsWithDetailsMock).not.toHaveBeenCalled();
+      expect(findUsageLogsStatsMock).not.toHaveBeenCalled();
+    }
+  );
+
+  test("an empty export completes at 100% without a count query", async () => {
+    vi.useFakeTimers();
+    const started = await startUsageLogsExport({ model: "no-matches" });
+    if (!started.ok) throw new Error(started.error);
+    const { jobId } = started.data;
     await vi.runAllTimersAsync();
-    expect(await getUsageLogsExportStatus(result.data.jobId)).toMatchObject({
+
+    expect(await getUsageLogsExportStatus(jobId)).toMatchObject({
       ok: true,
-      data: { status: "completed", processedRows: 4, totalRows: 4, progressPercent: 100 },
+      data: { status: "completed", processedRows: 0, totalRows: 0, progressPercent: 100 },
     });
+    expect(countUsageLogsForExportMock).not.toHaveBeenCalled();
+    const download = await downloadUsageLogsExport(jobId);
+    if (!download.ok) throw new Error(download.error);
+    expect(download.data.content).toContain("Session ID");
+    expect(download.data.content.trim().split("\n")).toHaveLength(1);
+  });
+
+  test("a job that expires during the count does not publish an export", async () => {
+    vi.useFakeTimers();
+    findUsageLogsBatchMock.mockResolvedValueOnce({
+      logs: [createLog()],
+      nextCursor: { createdAt: "2026-03-16T00:00:00.000Z", id: 2 },
+      hasMore: true,
+    });
+    const started = await startUsageLogsExport({});
+    if (!started.ok) throw new Error(started.error);
+    const { jobId } = started.data;
+    countUsageLogsForExportMock.mockImplementationOnce(async () => {
+      exportStatusStore.delete(jobId);
+      return 2;
+    });
+    await vi.runAllTimersAsync();
+
+    expect(await downloadUsageLogsExport(jobId)).toEqual({
+      ok: false,
+      error: "Export job not found or expired",
+    });
+    expect(exportCsvStore.size).toBe(0);
   });
 
   test("startUsageLogsExport: 异步导出任务完成后可轮询并下载", async () => {
     vi.useFakeTimers();
-    findUsageLogsWithDetailsMock.mockResolvedValue({
-      logs: [],
-      total: 1,
-      summary: createSummary(1),
-    });
     findUsageLogsBatchMock.mockResolvedValueOnce({
       logs: [createLog({ sessionId: "job-session" })],
       nextCursor: null,
       hasMore: false,
     });
-
-    const { downloadUsageLogsExport, getUsageLogsExportStatus, startUsageLogsExport } =
-      await import("@/actions/usage-logs");
 
     const startResult = await startUsageLogsExport({});
     expect(startResult.ok).toBe(true);
@@ -400,9 +442,15 @@ describe("Usage logs CSV export retryCount", () => {
     expect(completedStatus.data.progressPercent).toBe(100);
     expect(completedStatus.data.processedRows).toBe(1);
     expect(completedStatus.data.totalRows).toBe(1);
+    expect(countUsageLogsForExportMock).not.toHaveBeenCalled();
     expect(findUsageLogsWithDetailsMock).not.toHaveBeenCalled();
     expect(findUsageLogsStatsMock).not.toHaveBeenCalled();
 
+    getSessionMock.mockResolvedValueOnce({ user: { id: 2, role: "admin" } });
+    expect(await downloadUsageLogsExport(jobId)).toEqual({
+      ok: false,
+      error: "Export job not found or expired",
+    });
     const downloadResult = await downloadUsageLogsExport(jobId);
     expect(downloadResult.ok).toBe(true);
     if (!downloadResult.ok) throw new Error("expected ok download");

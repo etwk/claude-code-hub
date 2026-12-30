@@ -158,6 +158,54 @@ describe("provider-endpoints: endpoint-selector", () => {
     expect(best?.id).toBe(1);
   });
 
+  test("a lookup after deletion reads fresh rows even while an older read is pending", async () => {
+    vi.resetModules();
+
+    const endpoint = makeEndpoint({ id: 10 });
+    const firstRead = Promise.withResolvers<ProviderEndpoint[]>();
+    const findEnabled = vi
+      .fn<() => Promise<ProviderEndpoint[]>>()
+      .mockReturnValueOnce(firstRead.promise);
+    const findAll = vi.fn(async () => []);
+    const getAllStatus = vi.fn(async () => ({}));
+
+    vi.doMock("@/repository", () => ({
+      findEnabledProviderEndpointsByVendorAndType: findEnabled,
+      findProviderEndpointsByVendorAndType: findAll,
+    }));
+    vi.doMock("@/lib/endpoint-circuit-breaker", () => ({
+      getAllEndpointHealthStatusAsync: getAllStatus,
+    }));
+    vi.doMock("@/lib/config/env.schema", () => ({
+      getEnvConfig: () => ({ ENABLE_ENDPOINT_CIRCUIT_BREAKER: true }),
+    }));
+
+    // Import after vi.doMock so this test uses its own repository and circuit state.
+    const { getEndpointFilterStats, getPreferredProviderEndpoints, pickBestProviderEndpoint } =
+      await import("@/lib/provider-endpoints/endpoint-selector");
+    const input = { vendorId: 1, providerType: "claude" } as const;
+    const earlier = getPreferredProviderEndpoints(input);
+    // The first query has its pre-delete snapshot, but the response is still in flight.
+    findEnabled.mockResolvedValue([]);
+    const later = pickBestProviderEndpoint(input);
+    const enabledCallsWhilePending = findEnabled.mock.calls.length;
+    firstRead.resolve([endpoint]);
+
+    await expect(Promise.all([earlier, later])).resolves.toEqual([[endpoint], null]);
+    expect(enabledCallsWhilePending).toBe(2);
+    await expect(pickBestProviderEndpoint(input)).resolves.toBeNull();
+    expect(findEnabled).toHaveBeenCalledTimes(3);
+    expect(getAllStatus.mock.calls).toEqual([[[endpoint.id]]]);
+
+    await expect(getEndpointFilterStats(input)).resolves.toEqual({
+      total: 0,
+      enabled: 0,
+      circuitOpen: 0,
+      available: 0,
+    });
+    expect(findAll.mock.calls).toEqual([[1, "claude"]]);
+  });
+
   test("getPreferredProviderEndpoints 过滤后无候选时返回空数组", async () => {
     vi.resetModules();
 

@@ -1,6 +1,6 @@
 "use server";
 
-import { desc, eq, inArray, sql } from "drizzle-orm";
+import { desc, eq, inArray, type SQL, sql } from "drizzle-orm";
 import { db } from "@/drizzle/db";
 import { modelPrices } from "@/drizzle/schema";
 import { logger } from "@/lib/logger";
@@ -214,68 +214,65 @@ export async function findAllLatestPricesPaginated(
   const { page, pageSize, search, source, vendor, litellmProvider } = params;
   const offset = (page - 1) * pageSize;
 
-  // 构建 WHERE 条件
-  const buildWhereCondition = () => {
-    const conditions: ReturnType<typeof sql>[] = [];
-    if (search?.trim()) {
-      const term = `%${search.trim()}%`;
-      conditions.push(sql`(model_name ILIKE ${term} OR price_data->>'display_name' ILIKE ${term})`);
-    }
-    if (source === "cloud") {
-      // 云端来源包含旧版 litellm 遗留行,避免切换期查询漏数据
-      conditions.push(sql`source <> 'manual'`);
-    } else if (source) {
-      conditions.push(sql`source = ${source}`);
-    }
-    if (vendor?.trim()) {
-      conditions.push(sql`price_data->>'vendor' = ${vendor.trim()}`);
-    }
-    if (litellmProvider?.trim()) {
-      conditions.push(sql`price_data->>'litellm_provider' = ${litellmProvider.trim()}`);
-    }
-    if (conditions.length === 0) return sql``;
-    if (conditions.length === 1) return sql`WHERE ${conditions[0]}`;
-    return sql`WHERE ${sql.join(conditions, sql` AND `)}`;
-  };
+  const conditions: SQL[] = [];
+  const searchTerm = search?.trim();
+  if (searchTerm) {
+    const term = `%${searchTerm}%`;
+    conditions.push(sql`(model_name ILIKE ${term} OR price_data->>'display_name' ILIKE ${term})`);
+  }
+  if (source === "cloud") {
+    // 云端来源包含旧版 litellm 遗留行,避免切换期查询漏数据
+    conditions.push(sql`source <> 'manual'`);
+  } else if (source) {
+    conditions.push(sql`source = ${source}`);
+  }
+  const vendorFilter = vendor?.trim();
+  if (vendorFilter) {
+    conditions.push(sql`price_data->>'vendor' = ${vendorFilter}`);
+  }
+  const providerFilter = litellmProvider?.trim();
+  if (providerFilter) {
+    conditions.push(sql`price_data->>'litellm_provider' = ${providerFilter}`);
+  }
+  const where = conditions.length ? sql`WHERE ${sql.join(conditions, sql` AND `)}` : sql``;
 
-  const whereCondition = buildWhereCondition();
-
-  // 先获取总数
-  const countQuery = sql`
-    SELECT COUNT(DISTINCT model_name) as total
-    FROM model_prices
-    ${whereCondition}
-  `;
-
-  const [countResult] = await db.execute(countQuery);
-  const total = Number(countResult.total);
-
-  // 获取分页数据
-  // 子查询: DISTINCT ON 要求 ORDER BY 首列与其一致，用于去重选出每个模型的最优记录
-  // 外层: 按 updatedAt 降序排列，最近更新的模型排在前面
-  const dataQuery = sql`
-    SELECT * FROM (
-      SELECT DISTINCT ON (model_name)
-        id,
-        model_name as "modelName",
-        price_data as "priceData",
-        source,
-        created_at as "createdAt",
-        updated_at as "updatedAt"
+  // 先过滤再去重，共用最新记录的 ID；仅为当前页读取完整价格数据。
+  // 从总数 LEFT JOIN 分页，即使页面为空也能返回总数。
+  const query = sql`
+    WITH latest AS MATERIALIZED (
+      SELECT DISTINCT ON (model_name) id, updated_at
       FROM model_prices
-      ${whereCondition}
+      ${where}
       ORDER BY
         model_name,
         (source = 'manual') DESC,
         created_at DESC NULLS LAST,
         id DESC
-    ) sub
-    ORDER BY sub."updatedAt" DESC NULLS LAST
-    LIMIT ${pageSize} OFFSET ${offset}
+    )
+    SELECT
+      price.id,
+      price.model_name AS "modelName",
+      price.price_data AS "priceData",
+      price.source,
+      price.created_at AS "createdAt",
+      price.updated_at AS "updatedAt",
+      totals.total
+    FROM (SELECT COUNT(*) AS total FROM latest) totals
+    LEFT JOIN (
+      SELECT id, updated_at FROM latest
+      ORDER BY updated_at DESC NULLS LAST
+      LIMIT ${pageSize} OFFSET ${offset}
+    ) page ON true
+    LEFT JOIN model_prices price ON price.id = page.id
+    ORDER BY page.updated_at DESC NULLS LAST
   `;
 
-  const result = await db.execute(dataQuery);
-  const data = Array.from(result).map(toModelPrice);
+  const result = await db.execute(query);
+  const total = Number(result[0].total);
+  const data: ModelPrice[] = [];
+  for (const { total: _, ...price } of result) {
+    if (price.id !== null) data.push(toModelPrice(price));
+  }
 
   return {
     data,

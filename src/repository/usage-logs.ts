@@ -1,6 +1,7 @@
 import "server-only";
 
 import { and, desc, eq, gte, inArray, is, isNull, lt, SQL, sql } from "drizzle-orm";
+import type { SelectedFields } from "drizzle-orm/pg-core";
 import { db } from "@/drizzle/db";
 import { keys as keysTable, messageRequest, providers, usageLedger, users } from "@/drizzle/schema";
 import { TTLMap } from "@/lib/cache/ttl-map";
@@ -1678,19 +1679,8 @@ export async function getDistinctEndpointsForKey(keyString: string): Promise<str
   return endpoints;
 }
 
-/**
- * 查询使用日志（支持多种筛选条件和分页）
- */
-
-export async function findUsageLogsWithDetails(
-  filters: UsageLogFilters,
-  options: { includeSourceSessionIds?: boolean } = {}
-): Promise<UsageLogsResult> {
-  const { userId, keyId, providerId, page = 1, pageSize = 50 } = filters;
-
-  const safePage = page > 0 ? page : 1;
-  const safePageSize = Math.min(200, Math.max(1, pageSize));
-
+function buildMessageUsageLogConditions(filters: UsageLogFilters): SQL[] {
+  const { userId, keyId, providerId } = filters;
   const conditions = [isNull(messageRequest.deletedAt)];
 
   if (userId !== undefined) {
@@ -1706,45 +1696,50 @@ export async function findUsageLogsWithDetails(
   }
 
   conditions.push(...buildUsageLogConditions(filters));
+  return conditions;
+}
 
+function selectMessageUsageLogAggregate<T extends SelectedFields>(
+  fields: T,
+  keyId: number | undefined,
+  conditions: SQL[]
+) {
+  const query = db.select(fields).from(messageRequest);
+  // The key join only restricts rows. Drizzle mutates the builder; the selected
+  // aggregate fields remain identical with and without the join.
+  if (keyId !== undefined) {
+    query.innerJoin(keysTable, eq(messageRequest.key, keysTable.key));
+  }
+  return query.where(and(...conditions));
+}
+
+/** 查询使用日志（支持多种筛选条件和分页） */
+export async function findUsageLogsWithDetails(filters: UsageLogFilters): Promise<UsageLogsResult> {
+  const { keyId, page = 1, pageSize = 50 } = filters;
+
+  const safePage = page > 0 ? page : 1;
+  const safePageSize = Math.min(200, Math.max(1, pageSize));
   const offset = (safePage - 1) * safePageSize;
+  const conditions = buildMessageUsageLogConditions(filters);
 
   // 查询总数和统计数据（仅在需要 keyId 过滤时才 join keysTable，避免无效 join）
-  const summaryQuery =
-    keyId === undefined
-      ? db
-          .select({
-            // total：用于分页/审计，必须包含 warmup
-            totalRows: sql<number>`count(*)::double precision`,
-            // summary：所有统计字段必须排除 warmup（不计入任何统计）
-            totalRequests: sql<number>`count(*) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision`,
-            totalCost: sql<string>`COALESCE(sum(${messageRequest.costUsd}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION}), 0)`,
-            totalInputTokens: sql<number>`COALESCE(sum(${messageRequest.inputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalOutputTokens: sql<number>`COALESCE(sum(${messageRequest.outputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheCreationTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreationInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheReadTokens: sql<number>`COALESCE(sum(${messageRequest.cacheReadInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheCreation5mTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation5mInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheCreation1hTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation1hInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-          })
-          .from(messageRequest)
-          .where(and(...conditions))
-      : db
-          .select({
-            // total：用于分页/审计，必须包含 warmup
-            totalRows: sql<number>`count(*)::double precision`,
-            // summary：所有统计字段必须排除 warmup（不计入任何统计）
-            totalRequests: sql<number>`count(*) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision`,
-            totalCost: sql<string>`COALESCE(sum(${messageRequest.costUsd}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION}), 0)`,
-            totalInputTokens: sql<number>`COALESCE(sum(${messageRequest.inputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalOutputTokens: sql<number>`COALESCE(sum(${messageRequest.outputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheCreationTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreationInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheReadTokens: sql<number>`COALESCE(sum(${messageRequest.cacheReadInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheCreation5mTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation5mInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-            totalCacheCreation1hTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation1hInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
-          })
-          .from(messageRequest)
-          .innerJoin(keysTable, eq(messageRequest.key, keysTable.key))
-          .where(and(...conditions));
+  const summaryQuery = selectMessageUsageLogAggregate(
+    {
+      // total：用于分页/审计，必须包含 warmup
+      totalRows: sql<number>`count(*)::double precision`,
+      // summary：所有统计字段必须排除 warmup（不计入任何统计）
+      totalRequests: sql<number>`count(*) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision`,
+      totalCost: sql<string>`COALESCE(sum(${messageRequest.costUsd}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION}), 0)`,
+      totalInputTokens: sql<number>`COALESCE(sum(${messageRequest.inputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
+      totalOutputTokens: sql<number>`COALESCE(sum(${messageRequest.outputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
+      totalCacheCreationTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreationInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
+      totalCacheReadTokens: sql<number>`COALESCE(sum(${messageRequest.cacheReadInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
+      totalCacheCreation5mTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation5mInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
+      totalCacheCreation1hTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation1hInputTokens}) FILTER (WHERE ${EXCLUDE_WARMUP_CONDITION})::double precision, 0::double precision)`,
+    },
+    keyId,
+    conditions
+  );
 
   // 查询分页数据（使用 LEFT JOIN 以包含被拦截的请求）
   const logsQuery = db
@@ -1867,14 +1862,11 @@ export async function findUsageLogsWithDetails(
   });
 
   return {
-    logs:
-      options.includeSourceSessionIds === false
-        ? logs
-        : await hydrateUsageLogSourceSessionIds(
-            logs,
-            { userId: filters.userId, keyId: filters.keyId },
-            { message: true, ledger: false }
-          ),
+    logs: await hydrateUsageLogSourceSessionIds(
+      logs,
+      { userId: filters.userId, keyId: filters.keyId },
+      { message: true, ledger: false }
+    ),
     total,
     summary: {
       totalRequests,
@@ -2112,85 +2104,55 @@ export async function findUsageLogSessionIdSuggestions(
     .map(([sessionId]) => sessionId);
 }
 
-/**
- * 独立获取使用日志聚合统计（用于可折叠面板按需加载）
- *
- * 优化效果：
- * - 分页时不再执行聚合查询
- * - 仅在用户展开统计面板时加载
- * - 筛选条件变更时需重新加载
- */
-export async function findUsageLogsStats(
+/** Count rows for export progress without selecting detail rows or usage totals. */
+export async function countUsageLogsForExport(
   filters: Omit<UsageLogFilters, "page" | "pageSize">
-): Promise<UsageLogSummary> {
+): Promise<number> {
+  // Match the pagination count (including warmup); if empty, use the same
+  // fallback source and predicates as the stats endpoint did for export progress.
+  const [result] = await selectMessageUsageLogAggregate(
+    { totalRows: sql<number>`count(*)::double precision` },
+    filters.keyId,
+    buildMessageUsageLogConditions(filters)
+  );
+  if (result?.totalRows) return result.totalRows;
+  return (await queryUsageLogStats(filters, false))?.totalRequests ?? 0;
+}
+
+function usageLogStatsTotals(table: typeof messageRequest | typeof usageLedger) {
+  return {
+    totalCost:
+      table === messageRequest ? sql<string>`0` : sql<string>`COALESCE(sum(${table.costUsd}), 0)`,
+    totalInputTokens: sql<number>`COALESCE(sum(${table.inputTokens})::double precision, 0::double precision)`,
+    totalOutputTokens: sql<number>`COALESCE(sum(${table.outputTokens})::double precision, 0::double precision)`,
+    totalCacheCreationTokens: sql<number>`COALESCE(sum(${table.cacheCreationInputTokens})::double precision, 0::double precision)`,
+    totalCacheReadTokens: sql<number>`COALESCE(sum(${table.cacheReadInputTokens})::double precision, 0::double precision)`,
+    totalCacheCreation5mTokens: sql<number>`COALESCE(sum(${table.cacheCreation5mInputTokens})::double precision, 0::double precision)`,
+    totalCacheCreation1hTokens: sql<number>`COALESCE(sum(${table.cacheCreation1hInputTokens})::double precision, 0::double precision)`,
+  };
+}
+
+async function queryUsageLogStats(
+  filters: Omit<UsageLogFilters, "page" | "pageSize">,
+  includeTotals: boolean
+) {
   const { userId, keyId, providerId } = filters;
 
   // 在 ledger-only 模式下，message_request 为空 —— 依赖它的筛选条件必须短路处理。
   const ledgerOnly = await isLedgerOnlyMode();
   const minRetryCount = filters.minRetryCount ?? 0;
   if (ledgerOnly && minRetryCount > 0) {
-    return EMPTY_USAGE_LOG_SUMMARY;
+    return undefined;
   }
 
+  const count = { totalRequests: sql<number>`count(*)::double precision` };
   if (!ledgerOnly && isNonBillingEndpoint(filters.endpoint)) {
-    const conditions = [isNull(messageRequest.deletedAt), EXCLUDE_WARMUP_CONDITION];
-
-    if (userId !== undefined) {
-      conditions.push(eq(messageRequest.userId, userId));
-    }
-
-    if (keyId !== undefined) {
-      conditions.push(eq(keysTable.id, keyId));
-    }
-
-    if (providerId !== undefined) {
-      conditions.push(eq(messageRequest.providerId, providerId));
-    }
-
-    conditions.push(...buildUsageLogConditions(filters));
-
-    const baseQuery = db
-      .select({
-        totalRequests: sql<number>`count(*)::double precision`,
-        totalCost: sql<string>`0`,
-        totalInputTokens: sql<number>`COALESCE(sum(${messageRequest.inputTokens})::double precision, 0::double precision)`,
-        totalOutputTokens: sql<number>`COALESCE(sum(${messageRequest.outputTokens})::double precision, 0::double precision)`,
-        totalCacheCreationTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreationInputTokens})::double precision, 0::double precision)`,
-        totalCacheReadTokens: sql<number>`COALESCE(sum(${messageRequest.cacheReadInputTokens})::double precision, 0::double precision)`,
-        totalCacheCreation5mTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation5mInputTokens})::double precision, 0::double precision)`,
-        totalCacheCreation1hTokens: sql<number>`COALESCE(sum(${messageRequest.cacheCreation1hInputTokens})::double precision, 0::double precision)`,
-      })
-      .from(messageRequest);
-
-    const query =
-      keyId !== undefined
-        ? baseQuery.innerJoin(keysTable, eq(messageRequest.key, keysTable.key))
-        : baseQuery;
-
-    const [summaryResult] = await query.where(and(...conditions));
-
-    const totalRequests = summaryResult?.totalRequests ?? 0;
-    const totalCost = parseFloat(summaryResult?.totalCost ?? "0");
-    // totalCacheCreation5m/1hTokens 是 totalCacheCreationTokens 的细分项，
-    // 不得重复累加，否则 count_tokens / compact 端点的 totalTokens
-    // 会比其他端点多出一份缓存创建 token，造成前端口径错位。
-    const totalTokens =
-      (summaryResult?.totalInputTokens ?? 0) +
-      (summaryResult?.totalOutputTokens ?? 0) +
-      (summaryResult?.totalCacheCreationTokens ?? 0) +
-      (summaryResult?.totalCacheReadTokens ?? 0);
-
-    return {
-      totalRequests,
-      totalCost,
-      totalTokens,
-      totalInputTokens: summaryResult?.totalInputTokens ?? 0,
-      totalOutputTokens: summaryResult?.totalOutputTokens ?? 0,
-      totalCacheCreationTokens: summaryResult?.totalCacheCreationTokens ?? 0,
-      totalCacheReadTokens: summaryResult?.totalCacheReadTokens ?? 0,
-      totalCacheCreation5mTokens: summaryResult?.totalCacheCreation5mTokens ?? 0,
-      totalCacheCreation1hTokens: summaryResult?.totalCacheCreation1hTokens ?? 0,
-    };
+    const [result] = await selectMessageUsageLogAggregate(
+      { ...count, ...(includeTotals ? usageLogStatsTotals(messageRequest) : {}) },
+      keyId,
+      [...buildMessageUsageLogConditions(filters), EXCLUDE_WARMUP_CONDITION]
+    );
+    return result;
   }
 
   const conditions = buildLedgerUsageLogConditions(filters.replayFilter);
@@ -2263,16 +2225,7 @@ export async function findUsageLogsStats(
   }
 
   const baseQuery = db
-    .select({
-      totalRequests: sql<number>`count(*)::double precision`,
-      totalCost: sql<string>`COALESCE(sum(${usageLedger.costUsd}), 0)`,
-      totalInputTokens: sql<number>`COALESCE(sum(${usageLedger.inputTokens})::double precision, 0::double precision)`,
-      totalOutputTokens: sql<number>`COALESCE(sum(${usageLedger.outputTokens})::double precision, 0::double precision)`,
-      totalCacheCreationTokens: sql<number>`COALESCE(sum(${usageLedger.cacheCreationInputTokens})::double precision, 0::double precision)`,
-      totalCacheReadTokens: sql<number>`COALESCE(sum(${usageLedger.cacheReadInputTokens})::double precision, 0::double precision)`,
-      totalCacheCreation5mTokens: sql<number>`COALESCE(sum(${usageLedger.cacheCreation5mInputTokens})::double precision, 0::double precision)`,
-      totalCacheCreation1hTokens: sql<number>`COALESCE(sum(${usageLedger.cacheCreation1hInputTokens})::double precision, 0::double precision)`,
-    })
+    .select({ ...count, ...(includeTotals ? usageLogStatsTotals(usageLedger) : {}) })
     .from(usageLedger);
 
   const queryByKey =
@@ -2285,25 +2238,35 @@ export async function findUsageLogsStats(
       ? queryByKey.innerJoin(messageRequest, eq(usageLedger.requestId, messageRequest.id))
       : queryByKey;
 
-  const [summaryResult] = await query.where(and(...conditions));
+  const [result] = await query.where(and(...conditions));
+  return result;
+}
 
-  const totalRequests = summaryResult?.totalRequests ?? 0;
-  const totalCost = parseFloat(summaryResult?.totalCost ?? "0");
+/** 独立获取使用日志聚合统计（用于可折叠面板按需加载） */
+export async function findUsageLogsStats(
+  filters: Omit<UsageLogFilters, "page" | "pageSize">
+): Promise<UsageLogSummary> {
+  const summaryResult = await queryUsageLogStats(filters, true);
+  if (!summaryResult) return EMPTY_USAGE_LOG_SUMMARY;
+
+  const totalRequests = summaryResult.totalRequests ?? 0;
+  const totalCost = parseFloat(summaryResult.totalCost ?? "0");
+  // 5m/1h cache creation tokens are already included in the cache creation total.
   const totalTokens =
-    (summaryResult?.totalInputTokens ?? 0) +
-    (summaryResult?.totalOutputTokens ?? 0) +
-    (summaryResult?.totalCacheCreationTokens ?? 0) +
-    (summaryResult?.totalCacheReadTokens ?? 0);
+    (summaryResult.totalInputTokens ?? 0) +
+    (summaryResult.totalOutputTokens ?? 0) +
+    (summaryResult.totalCacheCreationTokens ?? 0) +
+    (summaryResult.totalCacheReadTokens ?? 0);
 
   return {
     totalRequests,
     totalCost,
     totalTokens,
-    totalInputTokens: summaryResult?.totalInputTokens ?? 0,
-    totalOutputTokens: summaryResult?.totalOutputTokens ?? 0,
-    totalCacheCreationTokens: summaryResult?.totalCacheCreationTokens ?? 0,
-    totalCacheReadTokens: summaryResult?.totalCacheReadTokens ?? 0,
-    totalCacheCreation5mTokens: summaryResult?.totalCacheCreation5mTokens ?? 0,
-    totalCacheCreation1hTokens: summaryResult?.totalCacheCreation1hTokens ?? 0,
+    totalInputTokens: summaryResult.totalInputTokens ?? 0,
+    totalOutputTokens: summaryResult.totalOutputTokens ?? 0,
+    totalCacheCreationTokens: summaryResult.totalCacheCreationTokens ?? 0,
+    totalCacheReadTokens: summaryResult.totalCacheReadTokens ?? 0,
+    totalCacheCreation5mTokens: summaryResult.totalCacheCreation5mTokens ?? 0,
+    totalCacheCreation1hTokens: summaryResult.totalCacheCreation1hTokens ?? 0,
   };
 }
