@@ -8,6 +8,7 @@ export default createTestRunnerConfig({
   testFiles: [
     "tests/integration/usage-ledger.test.ts",
     "tests/integration/dashboard-rankings-postgres.test.ts",
+    "tests/integration/historical-analytics-postgres.test.ts",
     "tests/integration/session-identity-postgres.test.ts",
     "tests/integration/my-usage-imported-ledger.test.ts",
     "tests/integration/rolling-cost-redis.test.ts",

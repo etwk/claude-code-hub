@@ -4,15 +4,17 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
  * Tests for user leaderboard modelStats (per-user model breakdown).
  *
  * Key difference from provider scope: null model rows are PRESERVED
- * (provider scope at line 570 has `if (!row.model) continue;`).
+ * (provider scope omits unnamed models from the breakdown).
  */
 
-const createChainMock = (resolvedData: unknown[]) => ({
+const createChainMock = (resolvedData: unknown[], models: Record<string, unknown>[] = []) => ({
   from: vi.fn().mockReturnThis(),
   innerJoin: vi.fn().mockReturnThis(),
   where: vi.fn().mockReturnThis(),
   groupBy: vi.fn().mockReturnThis(),
-  orderBy: vi.fn().mockResolvedValue(resolvedData),
+  orderBy: vi
+    .fn()
+    .mockResolvedValue([...resolvedData, ...models.map((row) => ({ ...row, isModel: true }))]),
 });
 
 let selectCallIndex = 0;
@@ -142,31 +144,33 @@ describe("User Leaderboard Model Stats", () => {
 
   it("includes modelStats when includeModelStats=true", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          userId: 1,
-          userName: "alice",
-          totalRequests: 100,
-          totalCost: "10.0",
-          totalTokens: 50000,
-        },
-      ]),
-      createChainMock([
-        {
-          userId: 1,
-          model: "claude-sonnet-4",
-          totalRequests: 60,
-          totalCost: "6.0",
-          totalTokens: 30000,
-        },
-        {
-          userId: 1,
-          model: "claude-opus-4",
-          totalRequests: 40,
-          totalCost: "4.0",
-          totalTokens: 20000,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            userId: 1,
+            userName: "alice",
+            totalRequests: 100,
+            totalCost: "10.0",
+            totalTokens: 50000,
+          },
+        ],
+        [
+          {
+            userId: 1,
+            model: "claude-sonnet-4",
+            totalRequests: 60,
+            totalCost: "6.0",
+            totalTokens: 30000,
+          },
+          {
+            userId: 1,
+            model: "claude-opus-4",
+            totalRequests: 40,
+            totalCost: "4.0",
+            totalTokens: 20000,
+          },
+        ]
+      ),
     ];
 
     const { findDailyLeaderboard } = await import("@/repository/leaderboard");
@@ -183,31 +187,33 @@ describe("User Leaderboard Model Stats", () => {
 
   it("preserves null model rows (unlike provider scope)", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          userId: 1,
-          userName: "bob",
-          totalRequests: 50,
-          totalCost: "5.0",
-          totalTokens: 25000,
-        },
-      ]),
-      createChainMock([
-        {
-          userId: 1,
-          model: "claude-sonnet-4",
-          totalRequests: 30,
-          totalCost: "3.0",
-          totalTokens: 15000,
-        },
-        {
-          userId: 1,
-          model: null,
-          totalRequests: 20,
-          totalCost: "2.0",
-          totalTokens: 10000,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            userId: 1,
+            userName: "bob",
+            totalRequests: 50,
+            totalCost: "5.0",
+            totalTokens: 25000,
+          },
+        ],
+        [
+          {
+            userId: 1,
+            model: "claude-sonnet-4",
+            totalRequests: 30,
+            totalCost: "3.0",
+            totalTokens: 15000,
+          },
+          {
+            userId: 1,
+            model: null,
+            totalRequests: 20,
+            totalCost: "2.0",
+            totalTokens: 10000,
+          },
+        ]
+      ),
     ];
 
     const { findDailyLeaderboard } = await import("@/repository/leaderboard");
@@ -263,45 +269,47 @@ describe("User Leaderboard Model Stats", () => {
 
   it("groups model stats correctly by userId", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          userId: 1,
-          userName: "alice",
-          totalRequests: 80,
-          totalCost: "8.0",
-          totalTokens: 40000,
-        },
-        {
-          userId: 2,
-          userName: "bob",
-          totalRequests: 50,
-          totalCost: "5.0",
-          totalTokens: 25000,
-        },
-      ]),
-      createChainMock([
-        {
-          userId: 1,
-          model: "claude-sonnet-4",
-          totalRequests: 50,
-          totalCost: "5.0",
-          totalTokens: 25000,
-        },
-        {
-          userId: 1,
-          model: "claude-opus-4",
-          totalRequests: 30,
-          totalCost: "3.0",
-          totalTokens: 15000,
-        },
-        {
-          userId: 2,
-          model: "claude-haiku-3.5",
-          totalRequests: 50,
-          totalCost: "5.0",
-          totalTokens: 25000,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            userId: 1,
+            userName: "alice",
+            totalRequests: 80,
+            totalCost: "8.0",
+            totalTokens: 40000,
+          },
+          {
+            userId: 2,
+            userName: "bob",
+            totalRequests: 50,
+            totalCost: "5.0",
+            totalTokens: 25000,
+          },
+        ],
+        [
+          {
+            userId: 1,
+            model: "claude-sonnet-4",
+            totalRequests: 50,
+            totalCost: "5.0",
+            totalTokens: 25000,
+          },
+          {
+            userId: 1,
+            model: "claude-opus-4",
+            totalRequests: 30,
+            totalCost: "3.0",
+            totalTokens: 15000,
+          },
+          {
+            userId: 2,
+            model: "claude-haiku-3.5",
+            totalRequests: 50,
+            totalCost: "5.0",
+            totalTokens: 25000,
+          },
+        ]
+      ),
     ];
 
     const { findDailyLeaderboard } = await import("@/repository/leaderboard");
@@ -323,31 +331,33 @@ describe("User Leaderboard Model Stats", () => {
 
   it("orders model stats by totalCost descending", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          userId: 1,
-          userName: "alice",
-          totalRequests: 100,
-          totalCost: "15.0",
-          totalTokens: 75000,
-        },
-      ]),
-      createChainMock([
-        {
-          userId: 1,
-          model: "expensive-model",
-          totalRequests: 30,
-          totalCost: "10.0",
-          totalTokens: 30000,
-        },
-        {
-          userId: 1,
-          model: "cheap-model",
-          totalRequests: 70,
-          totalCost: "5.0",
-          totalTokens: 45000,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            userId: 1,
+            userName: "alice",
+            totalRequests: 100,
+            totalCost: "15.0",
+            totalTokens: 75000,
+          },
+        ],
+        [
+          {
+            userId: 1,
+            model: "expensive-model",
+            totalRequests: 30,
+            totalCost: "10.0",
+            totalTokens: 30000,
+          },
+          {
+            userId: 1,
+            model: "cheap-model",
+            totalRequests: 70,
+            totalCost: "5.0",
+            totalTokens: 45000,
+          },
+        ]
+      ),
     ];
 
     const { findDailyLeaderboard } = await import("@/repository/leaderboard");
@@ -418,36 +428,38 @@ describe("User Cache Hit Rate Leaderboard", () => {
 
   it("includes modelStats when includeModelStats=true and preserves null model rows", async () => {
     chainMocks = [
-      createChainMock([
-        {
-          userId: 1,
-          userName: "alice",
-          totalRequests: 30,
-          totalCost: "3.0",
-          cacheReadTokens: 600,
-          cacheCreationCost: "1.0",
-          totalInputTokens: 1000,
-          cacheHitRate: 0.6,
-        },
-      ]),
-      createChainMock([
-        {
-          userId: 1,
-          model: "claude-sonnet-4",
-          totalRequests: 20,
-          cacheReadTokens: 500,
-          totalInputTokens: 700,
-          cacheHitRate: 0.714,
-        },
-        {
-          userId: 1,
-          model: null,
-          totalRequests: 10,
-          cacheReadTokens: 100,
-          totalInputTokens: 300,
-          cacheHitRate: 0.333,
-        },
-      ]),
+      createChainMock(
+        [
+          {
+            userId: 1,
+            userName: "alice",
+            totalRequests: 30,
+            totalCost: "3.0",
+            cacheReadTokens: 600,
+            cacheCreationCost: "1.0",
+            totalInputTokens: 1000,
+            cacheHitRate: 0.6,
+          },
+        ],
+        [
+          {
+            userId: 1,
+            model: "claude-sonnet-4",
+            totalRequests: 20,
+            cacheReadTokens: 500,
+            totalInputTokens: 700,
+            cacheHitRate: 0.714,
+          },
+          {
+            userId: 1,
+            model: null,
+            totalRequests: 10,
+            cacheReadTokens: 100,
+            totalInputTokens: 300,
+            cacheHitRate: 0.333,
+          },
+        ]
+      ),
     ];
 
     const { findDailyUserCacheHitRateLeaderboard } = await import("@/repository/leaderboard");
