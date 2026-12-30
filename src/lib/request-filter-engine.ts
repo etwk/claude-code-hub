@@ -26,6 +26,17 @@ interface CachedRequestFilter extends RequestFilter {
 // Transport headers that must never be user-controlled
 const TRANSPORT_HEADER_BLACKLIST = ["content-length", "connection", "transfer-encoding"];
 
+type FinalFilterPlan = {
+  readonly mutatesBody: boolean;
+  apply(body: Record<string, unknown> | undefined, headers: Headers): void | Promise<void>;
+};
+
+// A rule's configuration can outlive every request that uses it. Copy only
+// values inserted by rules so later writes never touch the shared rule config.
+function copyFilterValue(value: unknown): unknown {
+  return value !== null && typeof value === "object" ? structuredClone(value) : value;
+}
+
 // Keys that must never be traversed to prevent prototype pollution
 const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -169,7 +180,7 @@ function deepMerge(target: Record<string, unknown>, source: Record<string, unkno
     ) {
       deepMerge(target[key] as Record<string, unknown>, value as Record<string, unknown>);
     } else {
-      target[key] = value;
+      target[key] = copyFilterValue(value);
     }
   }
 }
@@ -562,12 +573,35 @@ export class RequestFilterEngine {
     body: Record<string, unknown>,
     headers: Headers
   ): Promise<void> {
-    await this.ensureInitialized();
+    const plan = await this.prepareFinal(session);
+    await plan?.apply(plan.mutatesBody ? body : undefined, headers);
+  }
 
-    const allFinal = this.collectFinalFilters(session);
-    if (allFinal.length === 0) return;
+  /** Select once so reloads cannot change the rules after the caller chooses body ownership. */
+  async prepareFinal(session: ProxySession): Promise<FinalFilterPlan | undefined> {
+    if (!this.isInitialized) await this.ensureInitialized();
+    if (this.globalFinalFilters.length === 0 && this.providerFinalFilters.length === 0) return;
+    const filters = this.collectFinalFilters(session);
+    if (filters.length === 0) return;
+    const mutatesBody = filters.some((filter) =>
+      filter.ruleMode === "advanced" && filter.operations
+        ? filter.operations.some(
+            (op) => (op.op !== "set" && op.op !== "remove") || op.scope !== "header"
+          )
+        : filter.scope === "body"
+    );
+    return {
+      mutatesBody,
+      apply: (body, headers) => this.applyFinalFilters(filters, body ?? {}, headers),
+    };
+  }
 
-    for (const filter of allFinal) {
+  private applyFinalFilters(
+    filters: readonly CachedRequestFilter[],
+    body: Record<string, unknown>,
+    headers: Headers
+  ): void {
+    for (const filter of filters) {
       try {
         if (filter.ruleMode === "advanced" && filter.operations) {
           this.executeAdvancedOps(filter.operations, body, headers);
@@ -654,7 +688,7 @@ export class RequestFilterEngine {
     } else if (filter.scope === "body") {
       switch (filter.action as RequestFilterAction) {
         case "json_path":
-          setValueByPath(body, filter.target, filter.replacement ?? null);
+          setValueByPath(body, filter.target, copyFilterValue(filter.replacement ?? null));
           break;
         case "text_replace": {
           const replacementStr =
@@ -726,7 +760,7 @@ export class RequestFilterEngine {
       headers.set(op.path, value);
     } else {
       if (writeMode === "if_missing" && getValueByPath(body, op.path) !== undefined) return;
-      setValueByPath(body, op.path, op.value);
+      setValueByPath(body, op.path, copyFilterValue(op.value));
     }
   }
 
@@ -831,7 +865,7 @@ export class RequestFilterEngine {
         insertIndex = arr.length;
     }
 
-    arr.splice(insertIndex, 0, op.value);
+    arr.splice(insertIndex, 0, copyFilterValue(op.value));
   }
 
   // ---------------------------------------------------------------------------
@@ -864,7 +898,7 @@ export class RequestFilterEngine {
 
     switch (filter.action as RequestFilterAction) {
       case "json_path": {
-        setValueByPath(message, filter.target, filter.replacement ?? null);
+        setValueByPath(message, filter.target, copyFilterValue(filter.replacement ?? null));
         break;
       }
       case "text_replace": {

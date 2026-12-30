@@ -45,27 +45,38 @@ vi.mock("@/lib/circuit-breaker", async (importOriginal) => ({
   recordSuccess: vi.fn(),
   getCircuitState: vi.fn(() => "closed"),
 }));
-vi.mock("@/lib/request-filter-engine", () => ({
-  requestFilterEngine: {
-    applyGlobal: vi.fn(async (session: ProxySession) => {
-      if (typeof session.request.message.input === "string") {
-        session.request.message.input = session.request.message.input.replace("Déjà", "filtered");
-      }
-      session.headers.set("x-global-filter", "applied");
-    }),
-    applyForProvider: vi.fn(async (session: ProxySession) => {
-      session.request.message.input = String(session.request.message.input).replace("Two", "Three");
-      session.headers.set("x-provider-filter", "applied");
-    }),
-    applyFinal: vi.fn(
-      async (_session: ProxySession, body: Record<string, unknown>, headers: Headers) => {
-        body.input = String(body.input).replace("words", "syllables");
-        body.speed = 1.25;
-        headers.set("x-final-filter", "applied");
-      }
-    ),
-  },
-}));
+vi.mock("@/lib/request-filter-engine", () => {
+  const applyFinal = vi.fn(
+    async (_session: ProxySession, body: Record<string, unknown>, headers: Headers) => {
+      body.input = String(body.input).replace("words", "syllables");
+      body.speed = 1.25;
+      headers.set("x-final-filter", "applied");
+    }
+  );
+  return {
+    requestFilterEngine: {
+      applyGlobal: vi.fn(async (session: ProxySession) => {
+        if (typeof session.request.message.input === "string") {
+          session.request.message.input = session.request.message.input.replace("Déjà", "filtered");
+        }
+        session.headers.set("x-global-filter", "applied");
+      }),
+      applyForProvider: vi.fn(async (session: ProxySession) => {
+        session.request.message.input = String(session.request.message.input).replace(
+          "Two",
+          "Three"
+        );
+        session.headers.set("x-provider-filter", "applied");
+      }),
+      applyFinal,
+      prepareFinal: async (session: ProxySession) => ({
+        mutatesBody: true,
+        apply: (body: Record<string, unknown>, headers: Headers) =>
+          applyFinal(session, body, headers),
+      }),
+    },
+  };
+});
 vi.mock("@/app/v1/_lib/proxy/request-body-codec", async (importOriginal) => ({
   ...(await importOriginal<typeof RequestBodyCodec>()),
   MAX_DECOMPRESSED_REQUEST_BYTES: 16 * 1024,

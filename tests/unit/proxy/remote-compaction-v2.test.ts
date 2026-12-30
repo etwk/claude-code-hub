@@ -87,6 +87,9 @@ describe("remote compaction v2 request classification", () => {
       resolveEndpointPolicy(V1_ENDPOINT_PATHS.RESPONSES_COMPACT)
     );
     expect(isNonBillingEndpoint(session.getManagedEndpoint())).toBe(true);
+    const original = session.request.buffer;
+    await normalizeResponseInput(session);
+    expect(session.request.buffer).toBe(original);
     expect(new TextDecoder().decode(session.request.buffer)).toBe(body);
   });
 
@@ -129,18 +132,43 @@ describe("remote compaction v2 request classification", () => {
     });
   });
 
-  it("returns a localized 400 error when the normalized body cannot be serialized", async () => {
+  it("normalizes regular shorthand without allocating a second request buffer or evaluating the log", async () => {
+    const body = '{ "model":"gpt-5-codex", "input":"hello" }';
     const session = await ProxySession.fromContext(
-      makeContext(
-        "https://hub.test/v1/responses",
-        JSON.stringify({ model: "gpt-5-codex", input: [] })
-      )
+      makeContext("https://hub.test/v1/responses", body)
     );
-    session.request.message = undefined as unknown as Record<string, unknown>;
+    const original = session.request.buffer;
 
-    await expect(session.syncRequestBodyFromMessage()).rejects.toMatchObject({
-      message: "The normalized request body could not be serialized",
-      statusCode: 400,
-    });
+    await normalizeResponseInput(session);
+    session.beginProviderAttempt();
+
+    expect(session.request.buffer).toBe(original);
+    expect(session.request.message.input).toEqual([
+      { role: "user", content: [{ type: "input_text", text: "hello" }] },
+    ]);
+    expect(Object.getOwnPropertyDescriptor(session.request, "log")?.get).toBeTypeOf("function");
+    expect(JSON.parse(session.request.log).input).toEqual(session.request.message.input);
   });
+
+  it.each([
+    [
+      String.raw`"hi\u0021"`,
+      String.raw`[{"role":"user","content":[{"type":"input_text","text":"hi\u0021"}]}]`,
+    ],
+    ['""', "[]"],
+  ])(
+    "rewrites only the raw shorthand token %s and drops earlier duplicate input keys",
+    async (input, normalized) => {
+      const body = `{ "input":"old", "model":"gpt-5-codex", "in\\u0070ut":${input}, "seed":9007199254740993 }`;
+      const session = await ProxySession.fromContext(
+        makeContext("https://hub.test/v1/responses/compact", body)
+      );
+
+      await normalizeResponseInput(session);
+
+      expect(new TextDecoder().decode(session.request.buffer)).toBe(
+        `{  "model":"gpt-5-codex", "in\\u0070ut":${normalized}, "seed":9007199254740993 }`
+      );
+    }
+  );
 });

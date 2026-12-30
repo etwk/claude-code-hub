@@ -62,7 +62,10 @@ export async function loadRequestBody(
   const raw = new ByteStore(rawLease, { signal: request.signal });
   let decoded: ByteStore | null = null;
   let originalByteLength = 0;
-  let estimate = new AllocationEstimate();
+  // Recognized compressed input is never materialized as JSON; estimate only
+  // the retained plaintext (or the original bytes for passthrough encodings).
+  const rawEstimate = compressed ? undefined : new AllocationEstimate();
+  let estimate = rawEstimate;
   try {
     if (compressed) {
       // There is no async boundary between returning this portion and taking it
@@ -96,7 +99,7 @@ export async function loadRequestBody(
               413
             );
           await raw.append(value);
-          estimate.feed(value);
+          rawEstimate?.feed(value);
         }
       } catch (error) {
         void reader.cancel(error).catch(() => undefined);
@@ -112,7 +115,7 @@ export async function loadRequestBody(
     let encoding: string | null = null;
     if (compressed && originalByteLength > 0 && decodedLease) {
       const run = async (rawDeflate: boolean) => {
-        estimate = new AllocationEstimate();
+        const decodedEstimate = new AllocationEstimate();
         decoded = new ByteStore(decodedLease!, { signal: request.signal });
         const options = { chunkSize: 64 * 1024 };
         const decoder =
@@ -141,16 +144,17 @@ export async function loadRequestBody(
                 413
               );
             await decoded.append(chunk);
-            estimate.feed(chunk);
+            decodedEstimate.feed(chunk);
           }
         } finally {
           request.signal.removeEventListener("abort", onAbort);
           input.destroy();
           decoder.destroy();
         }
+        return decodedEstimate;
       };
       try {
-        await run(false);
+        estimate = await run(false);
       } catch (error) {
         if (
           encodings[0] === "deflate" &&
@@ -159,7 +163,7 @@ export async function loadRequestBody(
           await (decoded as ByteStore | null)?.dispose();
           decodedLease.shrinkTo(STORE_SCRATCH_BYTES);
           try {
-            await run(true);
+            estimate = await run(true);
           } catch (fallback) {
             if ((fallback as NodeJS.ErrnoException)?.code?.startsWith("Z_"))
               throw new ProxyError("Failed to decode 'deflate' request body", 400);
@@ -179,6 +183,8 @@ export async function loadRequestBody(
       encoding = encodings[0];
       await raw.dispose(() => rawLease.release());
     }
+    // An empty body with a supported Content-Encoding has no decoding phase.
+    estimate ??= new AllocationEstimate();
     governor.observe("body_decode", performance.now() - decodeStarted, source.byteLength);
     const materializeStarted = performance.now();
     // 完整过滤、重写仍需要对象。其短期物化由独立租约约束，不给每个小请求预占 100 MiB。

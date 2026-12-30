@@ -791,6 +791,18 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
     shadows[0].request.buffer = new ArrayBuffer(16);
     expect(session.request.buffer).toBe(requestBuffer);
     expect(shadows[1].request.buffer).toBe(requestBuffer);
+
+    const originalMessages = structuredClone(session.request.message.messages);
+    session.beginProviderAttempt();
+    const primaryMessages = session.request.message.messages as Array<Record<string, unknown>>;
+    primaryMessages[0].content = "primary attempt only";
+    shadows[1].beginProviderAttempt();
+    expect(shadows[1].request.message.messages).toEqual(originalMessages);
+    const shadowMessages = shadows[1].request.message.messages as Array<Record<string, unknown>>;
+    shadowMessages[0].content = "shadow attempt only";
+    expect(primaryMessages[0].content).toBe("primary attempt only");
+    session.beginProviderAttempt();
+    expect(session.request.message.messages).toEqual(originalMessages);
   });
 
   test("switching to provider without redirect should clear stale redirect snapshot", () => {

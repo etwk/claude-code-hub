@@ -9,6 +9,7 @@ import {
   zstdCompressSync,
 } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AllocationEstimate } from "@/lib/body-store/allocation-estimate";
 import { ByteStore, STORE_SCRATCH_BYTES } from "@/lib/body-store/byte-store";
 import { loadRequestBody } from "@/lib/body-store/request-body-store";
 import { getMemoryGovernor, LocalCapacityError } from "@/lib/memory/governor";
@@ -129,8 +130,18 @@ describe("单消费者与流式解压", () => {
       body: compressed,
     });
     const clone = vi.spyOn(request, "clone");
-    const result = await loadRequestBody(request);
+    let estimatedBytes = 0;
+    const originalFeed = AllocationEstimate.prototype.feed;
+    const feed = vi.spyOn(AllocationEstimate.prototype, "feed").mockImplementation(function (
+      this: AllocationEstimate,
+      chunk
+    ) {
+      estimatedBytes += chunk.byteLength;
+      originalFeed.call(this, chunk);
+    });
+    const result = await loadRequestBody(request).finally(() => feed.mockRestore());
     try {
+      expect(estimatedBytes).toBe(Buffer.byteLength(text));
       expect(new TextDecoder().decode(result.buffer)).toBe(text);
       expect(result.encoding).toBe(encoding);
       expect(result.originalByteLength).toBe(compressed.byteLength);
@@ -150,10 +161,52 @@ describe("单消费者与流式解压", () => {
       )
     ).rejects.toMatchObject({ statusCode: 400 });
   });
-  it("未知编码与空多层编码保留兼容性", async () => {
+  it("enforces separate wire and decoded limits without spilling orphaned bytes", async () => {
+    const compressed = gzipSync("a".repeat(16 * 1024));
+    const makeRequest = () =>
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        headers: { "content-encoding": "gzip" },
+        body: compressed,
+      });
+    await expect(loadRequestBody(makeRequest(), true, compressed.length - 1)).rejects.toMatchObject(
+      {
+        statusCode: 413,
+        message: expect.stringContaining("Compressed request"),
+      }
+    );
+    await expect(loadRequestBody(makeRequest(), true, 1024)).rejects.toMatchObject({
+      statusCode: 413,
+      message: expect.stringContaining("decompressed size"),
+    });
+    expect(await readdir(testDirectory)).toEqual([]);
+  });
+
+  it("cancels a pending compressed input reader on client abort", async () => {
+    const controller = new AbortController();
+    const started = Promise.withResolvers<void>();
+    const cancel = vi.fn();
+    const request = new Request("http://localhost/v1/messages", {
+      method: "POST",
+      headers: { "content-encoding": "gzip" },
+      body: new ReadableStream({ pull: () => started.resolve(), cancel }, { highWaterMark: 0 }),
+      duplex: "half",
+      signal: controller.signal,
+    } as RequestInit);
+    const loaded = loadRequestBody(request);
+    await started.promise;
+    const reason = new Error("client disconnected");
+    controller.abort(reason);
+    await expect(loaded).rejects.toBe(reason);
+    expect(cancel).toHaveBeenCalledWith(reason);
+    expect(await readdir(testDirectory)).toEqual([]);
+  });
+
+  it("preserves opaque and empty bodies without decoding", async () => {
     for (const [encoding, input] of [
       ["unknown", "wire"],
       ["gzip, br", ""],
+      ["gzip", ""],
     ]) {
       const result = await loadRequestBody(
         new Request("http://localhost/v1/messages", {

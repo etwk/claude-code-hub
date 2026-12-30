@@ -48,7 +48,7 @@ vi.mock("@/lib/request-filter-engine", () => ({
   requestFilterEngine: {
     applyGlobal: vi.fn(async (_session: ProxySession) => {}),
     applyForProvider: vi.fn(async () => {}),
-    applyFinal: vi.fn(async () => {}),
+    prepareFinal: vi.fn(async () => undefined),
   },
 }));
 vi.mock("@/app/v1/_lib/proxy/request-body-codec", async (importOriginal) => ({

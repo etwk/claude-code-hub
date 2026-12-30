@@ -780,7 +780,7 @@ describe("F1 stream content gate x ProxyForwarder paths", () => {
 
     test("复制候选与赢家不提前生成日志，显式日志覆盖只属于当前候选", () => {
       const session = createSession();
-      session.syncRequestBodyFromMessage();
+      session.syncNormalizedResponseInput("string_to_array");
       const log = vi.spyOn(session.request, "log", "get");
       const internals = ProxyForwarder as unknown as {
         createStreamingShadowSession: (session: ProxySession, provider: Provider) => ProxySession;

@@ -233,7 +233,7 @@ vi.mock("@/lib/rate-limit", () => ({
   },
 }));
 vi.mock("@/lib/request-filter-engine", () => ({
-  requestFilterEngine: { applyFinal: vi.fn(async () => {}) },
+  requestFilterEngine: { prepareFinal: vi.fn(async () => undefined) },
 }));
 vi.mock("@/app/v1/_lib/proxy/response-fixer", () => ({
   ResponseFixer: { process: async (_session: ProxySession, response: Response) => response },
