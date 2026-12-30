@@ -1756,7 +1756,8 @@ export type CanonicalSessionMetadata = {
   apiType: string | null;
 };
 
-export type CanonicalSessionStats = CanonicalSessionMetadata & {
+export type CanonicalSessionStats = Omit<CanonicalSessionMetadata, "requestedSessionIds"> & {
+  requestedSessionIds?: string[];
   requestCount: number;
   totalCostUsd: string;
   totalInputTokens: number;
