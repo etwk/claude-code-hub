@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
+import postgres from "postgres";
 import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
 import { ProxyReplayGuard } from "@/app/v1/_lib/proxy/replay/replay-guard";
 import { deriveReplayIdentity } from "@/app/v1/_lib/proxy/replay/replay-identity";
@@ -770,6 +771,264 @@ run("usage ledger integration", () => {
         replaySourceRequestId: 8,
       });
       expect(toNumber(ledgerRow?.costUsd)).toBe(0);
+    });
+  });
+
+  describe("hourly billing projection", () => {
+    test("skips unchanged ledger writes and applies one delta per hourly owner", async () => {
+      const key = nextKey("mixed-batch-writes");
+      const user = nextUserId();
+      const provider = nextProviderId();
+      await db.transaction(async (tx) => {
+        const writeCounts = () =>
+          tx.execute<{ inserts: number; updates: number }>(sql`
+          SELECT n_tup_ins::int AS inserts, n_tup_upd::int AS updates
+          FROM pg_stat_xact_user_tables
+          WHERE relname IN ('usage_ledger', 'usage_cost_hourly') ORDER BY relname
+        `);
+        // A pooled backend can still have pending stats from earlier transactions.
+        const [hourlyBefore, ledgerBefore] = await writeCounts();
+        const expectWrites = async (hourlyUpdates: number, ledgerUpdates: number) => {
+          const [hourly, ledger] = await writeCounts();
+          expect(hourly.inserts - hourlyBefore.inserts).toBe(3);
+          expect(hourly.updates - hourlyBefore.updates).toBe(hourlyUpdates);
+          expect(ledger.inserts - ledgerBefore.inserts).toBe(16);
+          expect(ledger.updates - ledgerBefore.updates).toBe(ledgerUpdates);
+        };
+        await tx.execute(sql`
+          INSERT INTO message_request (key, user_id, provider_id, cost_usd, created_at)
+          SELECT ${key}, ${user}, ${provider}, 0.1, '2025-01-01 03:00:00+00'
+          FROM generate_series(1, 16)
+        `);
+        await expectWrites(0, 0);
+        await tx.execute(sql`
+          UPDATE message_request SET
+            cost_usd = CASE WHEN id % 2 = 0 THEN 0.2 ELSE cost_usd END,
+            provider_chain = jsonb_build_array(
+              jsonb_build_object('id', ${provider}::int, 'name', 'metadata only')),
+            error_stack = 'raw diagnostics'
+          WHERE key = ${key}
+        `);
+        await expectWrites(3, 8);
+        // Removing the even rows from billing and correcting the odd rows nets to zero.
+        await tx.execute(sql`
+          UPDATE message_request SET
+            blocked_by = CASE WHEN id % 2 = 0 THEN 'warmup' ELSE blocked_by END,
+            cost_usd = CASE WHEN id % 2 = 0 THEN cost_usd ELSE 0.3 END
+          WHERE key = ${key}
+        `);
+        await expectWrites(3, 24);
+        const costs = await tx.execute(sql`
+          SELECT scope, cost_usd::text AS cost FROM usage_cost_hourly
+          WHERE (scope, owner) IN (('key', ${key}), ('user', ${String(user)}),
+                                 ('provider', ${String(provider)})) ORDER BY scope
+        `);
+        expect(Array.from(costs)).toEqual([
+          { scope: "key", cost: "2.400000000000000" },
+          { scope: "provider", cost: "2.400000000000000" },
+          { scope: "user", cost: "2.400000000000000" },
+        ]);
+      });
+    });
+
+    test("stays equal to a ledger rescan across mixed state changes and imports", async () => {
+      const user = nextUserId();
+      const nextUser = nextUserId();
+      const provider = nextProviderId();
+      const routedProvider = nextProviderId();
+      const key = nextKey("hourly-transitions");
+      const movedKey = `${key}-moved`;
+      const ids = await Promise.all(
+        [1, 2, 3, 4].map((cost) =>
+          insertMessageRequestRow({
+            key,
+            userId: user,
+            providerId: provider,
+            costUsd: String(cost),
+            createdAt: new Date("2025-01-01T04:05:00Z"),
+          })
+        )
+      );
+      const [warmup, excluded, replay, moved] = ids;
+      const assertProjection = async () => {
+        const mismatches = await db.execute(sql`
+          WITH expected AS (
+            SELECT o.scope, o.owner, date_trunc('hour', l.created_at AT TIME ZONE 'UTC')
+                     AT TIME ZONE 'UTC' AS bucket,
+                   coalesce(l.endpoint IN ('/v1/videos', '/v1/music'), false) AS is_job,
+                   sum(l.cost_usd) AS cost
+            FROM usage_ledger l
+            CROSS JOIN LATERAL (VALUES ('key', l.key), ('user', l.user_id::text),
+                                       ('provider', l.final_provider_id::text)) o(scope, owner)
+            WHERE l.key IN (${key}, ${movedKey}) AND l.blocked_by IS NULL AND NOT l.is_replay
+              AND coalesce(lower(rtrim(l.endpoint, '/')), '') NOT IN
+                ('/v1/messages/count_tokens', '/v1/responses/compact')
+            GROUP BY 1, 2, 3, 4
+          ), actual AS (
+            SELECT * FROM usage_cost_hourly
+            WHERE (scope, owner) IN (('key', ${key}), ('key', ${movedKey}),
+              ('user', ${String(user)}), ('user', ${String(nextUser)}),
+              ('provider', ${String(provider)}), ('provider', ${String(routedProvider)}))
+          )
+          SELECT * FROM expected e FULL JOIN actual a USING(scope, owner, bucket, is_job)
+          WHERE coalesce(e.cost, 0) <> coalesce(a.cost_usd, 0)
+        `);
+        expect(Array.from(mismatches)).toEqual([]);
+      };
+      await assertProjection();
+      await db.execute(sql`
+        UPDATE message_request SET
+          blocked_by = CASE WHEN id = ${warmup} THEN 'warmup' ELSE blocked_by END,
+          endpoint = CASE id WHEN ${excluded} THEN '/V1/RESPONSES/COMPACT///'
+                             WHEN ${moved} THEN '/v1/videos' ELSE endpoint END,
+          is_replay = id = ${replay},
+          key = CASE WHEN id = ${moved} THEN ${movedKey} ELSE key END,
+          user_id = CASE WHEN id = ${moved} THEN ${nextUser} ELSE user_id END,
+          provider_chain = CASE WHEN id = ${moved} THEN
+            jsonb_build_array(jsonb_build_object('id', ${routedProvider}::int)) ELSE provider_chain END
+        WHERE id IN (${sql.join(
+          ids.map((id) => sql`${id}`),
+          sql`, `
+        )})
+      `);
+      expect(await selectLedgerRowByRequestId(warmup)).toMatchObject({
+        blockedBy: "warmup",
+        successRateOutcome: "excluded",
+        costUsd: "1.000000000000000",
+      });
+      expect(await selectLedgerRowByRequestId(excluded)).toBeNull();
+      expect(await selectLedgerRowByRequestId(replay)).toMatchObject({
+        isReplay: true,
+        costUsd: "0.000000000000000",
+      });
+      expect(await selectLedgerRowByRequestId(moved)).toMatchObject({
+        key: movedKey,
+        userId: nextUser,
+        finalProviderId: routedProvider,
+        endpoint: "/v1/videos",
+      });
+      await assertProjection();
+      await db.execute(sql`
+        UPDATE message_request SET blocked_by = NULL, is_replay = false, endpoint = '/v1/messages'
+        WHERE key = ${key}
+      `);
+      for (const [id, cost] of [
+        [warmup, 1],
+        [excluded, 2],
+        [replay, 3],
+      ] as const) {
+        expect(await selectLedgerRowByRequestId(id)).toMatchObject({
+          blockedBy: null,
+          isReplay: false,
+          costUsd: `${cost}.000000000000000`,
+        });
+      }
+      await assertProjection();
+      // A direct import may update a conflict and insert a ledger-only row in one statement.
+      // In particular, movements in the imported ledger timestamp must move the charge.
+      const importId = 1_000_000_000 + user;
+      await db.execute(sql`
+        INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id,
+                                  cost_usd, endpoint, created_at)
+        VALUES (${replay}, ${user}, ${key}, ${provider}, ${provider},
+                2.123456789012345, '/v1/music', '2025-01-01 05:07:00+00'),
+               (${importId}, ${user}, ${key}, ${provider}, ${provider},
+                4.123456789012345, '/v1/music', '2025-01-01 05:08:00+00')
+        ON CONFLICT (request_id) DO UPDATE SET cost_usd = EXCLUDED.cost_usd,
+          endpoint = EXCLUDED.endpoint, created_at = EXCLUDED.created_at
+      `);
+      await assertProjection();
+      await db.execute(sql`
+        INSERT INTO usage_ledger (request_id, user_id, key, provider_id, final_provider_id,
+                                  cost_usd, endpoint, created_at)
+        VALUES (${importId}, ${user}, ${key}, ${provider}, ${provider},
+                9, '/v1/videos', '2025-01-01 05:08:00+00')
+        ON CONFLICT (request_id) DO NOTHING
+      `);
+      expect(await selectLedgerRowByRequestId(importId)).toMatchObject({
+        endpoint: "/v1/music",
+        costUsd: "4.123456789012345",
+      });
+      await assertProjection();
+      await db.delete(messageRequest).where(eq(messageRequest.id, replay));
+      expect(await selectLedgerRowByRequestId(replay)).not.toBeNull();
+      await assertProjection();
+      await db.delete(usageLedger).where(inArray(usageLedger.requestId, [replay, importId]));
+      await assertProjection();
+    });
+
+    test("serializes shared owner deltas and rolls back billing atomically", async () => {
+      const key = nextKey("hourly-concurrency");
+      const userId = nextUserId();
+      const providerId = nextProviderId();
+      const createdAt = new Date("2025-01-01T05:23:00Z");
+      const ids = await Promise.all(
+        Array.from({ length: 8 }, () =>
+          insertMessageRequestRow({
+            key,
+            userId,
+            providerId,
+            createdAt,
+            costUsd: "1",
+          })
+        )
+      );
+      const client = postgres(process.env.DSN ?? "", { max: 4, connect_timeout: 5 });
+      const visibleCosts = () => client<{ ledger: string; hourly: string }[]>`
+        SELECT (SELECT sum(cost_usd)::text FROM usage_ledger WHERE key = ${key}) AS ledger,
+               (SELECT cost_usd::text FROM usage_cost_hourly
+                WHERE scope = 'key' AND owner = ${key}) AS hourly
+      `;
+      try {
+        await expect(
+          client.begin(async (first) => {
+            await first`UPDATE message_request SET cost_usd = 2 WHERE id IN ${first(ids.slice(0, 4))}`;
+            const [own] = await first`SELECT cost_usd::text AS cost FROM usage_cost_hourly
+                                   WHERE scope = 'key' AND owner = ${key}`;
+            expect(own?.cost).toBe("12.000000000000000");
+            expect(Array.from(await visibleCosts())).toEqual([
+              { ledger: "8.000000000000000", hourly: "8.000000000000000" },
+            ]);
+            await expect(
+              client.begin(async (second) => {
+                await second`SET LOCAL lock_timeout = '100ms'`;
+                // Disjoint request and ledger rows; only the hourly owner is shared.
+                await second`UPDATE message_request SET cost_usd = 3 WHERE id IN ${second(ids.slice(4))}`;
+              })
+            ).rejects.toMatchObject({ code: "55P03" });
+            throw new Error("rollback first batch");
+          })
+        ).rejects.toThrow("rollback first batch");
+        expect(Array.from(await visibleCosts())).toEqual([
+          { ledger: "8.000000000000000", hourly: "8.000000000000000" },
+        ]);
+        await expect(client`
+          UPDATE message_request SET status_code = 200, cost_usd = 7,
+            created_at = CASE WHEN id = ${ids[0]} THEN NULL ELSE created_at END
+          WHERE key = ${key}
+        `).rejects.toMatchObject({ code: "23502" });
+        const [{ count }] = await client<{ count: number }[]>`
+          SELECT count(*)::int AS count FROM message_request WHERE key = ${key}
+            AND (status_code IS NOT NULL OR cost_usd <> 1)
+        `;
+        expect(count).toBe(0);
+        expect(Array.from(await visibleCosts())).toEqual([
+          { ledger: "8.000000000000000", hourly: "8.000000000000000" },
+        ]);
+        await Promise.all(
+          [0, 2, 4, 6].map(
+            (start) => client`
+          UPDATE message_request SET cost_usd = cost_usd + ${start + 1}::numeric
+          WHERE id IN ${client(ids.slice(start, start + 2))}
+        `
+          )
+        );
+        expect(Array.from(await visibleCosts())).toEqual([
+          { ledger: "40.000000000000000", hourly: "40.000000000000000" },
+        ]);
+      } finally {
+        await client.end({ timeout: 5 });
+      }
     });
   });
 

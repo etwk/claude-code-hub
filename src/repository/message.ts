@@ -475,11 +475,7 @@ export async function updateMessageRequestCost(
     return;
   }
 
-  if (getEnvConfig().MESSAGE_REQUEST_WRITE_MODE === "async") {
-    enqueueMessageRequestUpdate(id, { costUsd: formattedCost });
-    return;
-  }
-
+  // Cost writes must not go through the fire-and-forget metadata queue.
   await db
     .update(messageRequest)
     .set({
@@ -499,14 +495,6 @@ export async function updateMessageRequestCostWithBreakdown(
 ): Promise<void> {
   const formattedCost = formatCostForStorage(costUsd);
   if (!formattedCost) {
-    return;
-  }
-
-  if (getEnvConfig().MESSAGE_REQUEST_WRITE_MODE === "async") {
-    enqueueMessageRequestUpdate(id, {
-      costUsd: formattedCost,
-      ...(costBreakdown ? { costBreakdown } : {}),
-    });
     return;
   }
 

@@ -2,7 +2,10 @@ import type { StoredCostBreakdown } from "@/types/cost-breakdown";
 import type { CreateMessageRequestData } from "@/types/message";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-function installSyncBoundaries(insertedRows: readonly Record<string, unknown>[] = []) {
+function installSyncBoundaries(
+  insertedRows: readonly Record<string, unknown>[] = [],
+  writeMode: "sync" | "async" = "sync"
+) {
   const insertReturning = vi.fn(async (_selection: unknown) => insertedRows);
   const insertValues = vi.fn((_values: Record<string, unknown>) => ({
     returning: insertReturning,
@@ -25,7 +28,7 @@ function installSyncBoundaries(insertedRows: readonly Record<string, unknown>[] 
     getMessageWriterDb: vi.fn(() => ({ update: writerUpdate, execute: vi.fn() })),
   }));
   vi.doMock("@/lib/config/env.schema", () => ({
-    getEnvConfig: vi.fn(() => ({ MESSAGE_REQUEST_WRITE_MODE: "sync" as const })),
+    getEnvConfig: vi.fn(() => ({ MESSAGE_REQUEST_WRITE_MODE: writeMode })),
     isDevelopment: vi.fn(() => false),
   }));
   vi.doMock("@/repository/routing-trace-outbox", () => ({
@@ -224,9 +227,10 @@ describe("message terminal write APIs", () => {
     });
   });
 
-  it("writes a formatted cost with its billing breakdown", async () => {
+  it("writes a formatted cost with its breakdown even in async metadata mode", async () => {
     vi.resetModules();
-    const { updateSet } = installSyncBoundaries();
+    const { updateSet } = installSyncBoundaries([], "async");
+    // Load after installing this test's async-mode and DB mocks.
     const { updateMessageRequestCostWithBreakdown } = await import("@/repository/message");
 
     await updateMessageRequestCostWithBreakdown(704, "0.09", BREAKDOWN);

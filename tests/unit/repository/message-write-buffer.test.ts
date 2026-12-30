@@ -1221,23 +1221,17 @@ describe("message_request 异步批量写入", () => {
     await expect(stopMessageRequestWriteBuffer()).rejects.toThrow(shutdownError);
   });
 
-  it("应对 costUsd/providerChain 做显式类型转换（numeric/jsonb）", async () => {
-    process.env.MESSAGE_REQUEST_WRITE_MODE = "async";
-
-    const { enqueueMessageRequestUpdate, stopMessageRequestWriteBuffer } = await import(
-      "@/repository/message-write-buffer"
+  it("casts durable cost and provider chain patches in mixed batches", async () => {
+    // Load after beforeEach has installed the per-test DB mocks.
+    const { buildBatchUpdateSql } = await import("@/repository/message-write-buffer");
+    const query = buildBatchUpdateSql(
+      [
+        { id: 7, patch: { costUsd: "0.000123", providerChain: [{ id: 1, name: "p1" }] } },
+        { id: 8, patch: { durationMs: 21 } },
+      ],
+      { fencedUpdateIds: [7], returnUpdatedIds: true }
     );
-
-    enqueueMessageRequestUpdate(7, {
-      costUsd: "0.000123",
-      providerChain: [{ id: 1, name: "p1" }],
-    });
-
-    await stopMessageRequestWriteBuffer();
-
-    expect(executeMock).toHaveBeenCalledTimes(1);
-
-    const query = executeMock.mock.calls[0]?.[0];
+    if (!query) throw new Error("expected a mixed batch update");
     const built = toSqlText(query);
 
     expect(built.sql).toContain("::numeric");
@@ -1452,21 +1446,17 @@ describe("message_request 异步批量写入", () => {
     await stopMessageRequestWriteBuffer();
   });
 
-  it("costUsd 走纯替换语义（CASE id ... ::numeric，不累加）", async () => {
+  it("rejects cost writes without a commit acknowledgement", async () => {
     process.env.MESSAGE_REQUEST_WRITE_MODE = "async";
-
+    // Fresh buffer module with this test's env and DB mocks.
     const { enqueueMessageRequestUpdate, stopMessageRequestWriteBuffer } = await import(
       "@/repository/message-write-buffer"
     );
-
-    enqueueMessageRequestUpdate(11, { costUsd: "0.000123" });
+    expect(() => enqueueMessageRequestUpdate(11, { costUsd: "0.000123" })).toThrow(
+      "commit acknowledgement"
+    );
     await stopMessageRequestWriteBuffer();
-
-    const built = toSqlText(executeMock.mock.calls[0]?.[0]);
-    // 缓冲只承载非 hedge 的替换型 cost 写入（hedge 赢家/输家都走直接写）。
-    expect(built.sql).toContain('"cost_usd" = CASE id');
-    expect(built.sql).toContain("::numeric");
-    expect(built.sql).not.toContain("COALESCE");
+    expect(executeMock).not.toHaveBeenCalled();
   });
 
   it("routingTrace 应作为 jsonb 写入且保留终态摘要", async () => {
