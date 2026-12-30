@@ -173,6 +173,32 @@ describe("v1 usage log endpoints", () => {
     expect(getUsageLogsBatchMock).not.toHaveBeenCalled();
   });
 
+  test("a cursor refresh may opt out while a tooltip can request one scoped row", async () => {
+    const page = await callV1Route({
+      method: "GET",
+      pathname: "/api/v1/usage-logs?includeSourceSessionIds=false",
+      headers,
+    });
+    expect(page.response.status).toBe(200);
+    expect(getUsageLogsBatchMock).toHaveBeenLastCalledWith({
+      limit: 20,
+      includeSourceSessionIds: false,
+    });
+    const source = await callV1Route({
+      method: "GET",
+      pathname: "/api/v1/usage-logs?keyId=9&requestId=71&limit=1",
+      headers,
+    });
+    expect(source.response.status).toBe(200);
+    expect(getUsageLogsBatchMock).toHaveBeenLastCalledWith({ keyId: 9, requestId: 71, limit: 1 });
+    const invalid = await callV1Route({
+      method: "GET",
+      pathname: "/api/v1/usage-logs?includeSourceSessionIds=off",
+      headers,
+    });
+    expect(invalid.response.status).toBe(400);
+  });
+
   test("preserves source session identity mappings in list responses", async () => {
     getUsageLogsMock.mockResolvedValueOnce({
       ok: true,

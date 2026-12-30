@@ -618,6 +618,8 @@ export async function getMyTodayStats(): Promise<ActionResult<MyTodayStats>> {
 }
 
 export interface MyUsageLogsBatchFilters {
+  requestId?: number;
+  includeSourceSessionIds?: boolean;
   startDate?: string;
   endDate?: string;
   startTime?: number;
@@ -796,6 +798,8 @@ export async function getMyUsageLogsBatchFull(
         : parseDateRangeInServerTimezone(params.startDate, params.endDate, timezone);
     const limit = params.limit && params.limit > 0 ? Math.min(params.limit, 100) : 20;
     const result = await findReadonlyUsageLogsBatchForKey({
+      requestId: params.requestId,
+      includeSourceSessionIds: params.includeSourceSessionIds,
       sessionId: params.sessionId,
       model: params.model,
       actualResponseModelMismatch: params.actualResponseModelMismatch,

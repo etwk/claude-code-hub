@@ -407,6 +407,17 @@ describe.skipIf(!process.env.DSN)("my-usage imported ledger recovery", () => {
       importedRequestId,
       liveRequestId,
     ]);
+    for (const requestId of [liveRequestId, importedRequestId]) {
+      const selected = await runAsSession(user.id, key.id, () =>
+        getMyUsageLogsBatchFull({ requestId, limit: 1 })
+      );
+      expect(selected.ok && selected.data.logs.map((log) => log.id)).toEqual([requestId]);
+      expect(selected.ok && selected.data.hasMore).toBe(false);
+    }
+    const retryOnly = await runAsSession(user.id, key.id, () =>
+      getMyUsageLogsBatchFull({ requestId: importedRequestId, minRetryCount: 1 })
+    );
+    expect(retryOnly.ok && retryOnly.data.logs).toEqual([]);
 
     const summary = await runAsSession(user.id, key.id, () =>
       getMyStatsSummary({ startDate: today, endDate: today })

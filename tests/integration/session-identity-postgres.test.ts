@@ -135,6 +135,19 @@ describe.skipIf(!dsn)("Session identity PostgreSQL integration", () => {
       "pfx:group": ["new", "old"],
       "physical'only": ["physical'only"],
     });
+    const refresh = await logs.findUsageLogsBatch({
+      userId: 1,
+      keyId: 11,
+      limit: 2,
+      includeSourceSessionIds: false,
+    });
+    expect(refresh.sourceSessionIdsByIdentity).toBeUndefined();
+    const requestId = refresh.logs[1].id;
+    const tooltip = await logs.findUsageLogsBatch({ userId: 1, keyId: 11, requestId, limit: 1 });
+    expect(tooltip.sourceSessionIdsByIdentity).toEqual({ "physical'only": ["physical'only"] });
+    const denied = await logs.findUsageLogsBatch({ userId: 2, requestId, limit: 1 });
+    expect(denied.logs).toEqual([]);
+    expect(denied.sourceSessionIdsByIdentity).toBeUndefined();
     expect(await client`SHOW jit`).toEqual(before);
     const single = await logs.findUsageLogsBatch({ userId: 1, limit: 1 });
     expect(single.sourceSessionIdsByIdentity).toEqual({ "pfx:group": ["new", "old", "other-key"] });

@@ -4,10 +4,11 @@ import type Redis from "ioredis";
 import { logger } from "@/lib/logger";
 import { getRedisClient } from "./client";
 
-type RedisKVClient = Pick<Redis, "status" | "setex" | "get" | "del"> & {
-  // Redis EVAL for Lua scripts (atomic getAndDelete)
-  eval(...args: [script: string, numkeys: number, ...keys: string[]]): Promise<unknown>;
-};
+type RedisKVClient = Pick<Redis, "status" | "setex" | "get" | "del"> &
+  Partial<Pick<Redis, "mget">> & {
+    // Redis EVAL for Lua scripts (atomic getAndDelete)
+    eval(...args: [script: string, numkeys: number, ...keys: string[]]): Promise<unknown>;
+  };
 
 export interface RedisKVStoreOptions {
   prefix: string;
@@ -76,26 +77,72 @@ export class RedisKVStore<T> {
     }
   }
 
+  private logGetFailure(key: string, error: unknown): void {
+    logger.error("[RedisKVStore] Failed to get", {
+      error: toLogError(error),
+      prefix: this.prefix,
+      key,
+    });
+  }
+
+  private parseValue(key: string, raw: string | null): T | null {
+    try {
+      return raw ? (JSON.parse(raw) as T) : null;
+    } catch (error) {
+      this.logGetFailure(key, error);
+      return null;
+    }
+  }
+
+  private async getFromRedis(redis: RedisKVClient, key: string): Promise<T | null> {
+    try {
+      return this.parseValue(key, await redis.get(this.buildKey(key)));
+    } catch (error) {
+      this.logGetFailure(key, error);
+      return null;
+    }
+  }
+
   async get(key: string): Promise<T | null> {
     const redis = this.getReadyRedis();
-    if (!redis) {
-      return null;
+    return redis ? this.getFromRedis(redis, key) : null;
+  }
+
+  async getMany(keys: readonly string[]): Promise<Map<string, T>> {
+    const results = new Map<string, T>();
+    if (keys.length === 0) return results;
+
+    const redis = this.getReadyRedis();
+    if (!redis) return results;
+
+    if (redis.mget) {
+      try {
+        const rawValues = await redis.mget(...keys.map((key) => this.buildKey(key)));
+        for (const [index, key] of keys.entries()) {
+          const value = this.parseValue(key, rawValues[index]);
+          if (value !== null) results.set(key, value);
+        }
+        return results;
+      } catch (error) {
+        const message = toLogError(error);
+        // Redis Cluster may reject cross-slot keys, and some Redis deployments
+        // only allow GET. Do not fan out retries on a timeout or outage.
+        if (!/\b(?:CROSSSLOT|NOPERM|unknown command|unsupported command)\b/i.test(message)) {
+          logger.error("[RedisKVStore] Failed to get many", {
+            error: message,
+            prefix: this.prefix,
+          });
+          return results;
+        }
+      }
     }
 
-    try {
-      const raw = await redis.get(this.buildKey(key));
-      if (!raw) {
-        return null;
-      }
-      return JSON.parse(raw) as T;
-    } catch (error) {
-      logger.error("[RedisKVStore] Failed to get", {
-        error: toLogError(error),
-        prefix: this.prefix,
-        key,
-      });
-      return null;
+    const values = await Promise.all(keys.map((key) => this.getFromRedis(redis, key)));
+    for (const [index, key] of keys.entries()) {
+      const value = values[index];
+      if (value !== null) results.set(key, value);
     }
+    return results;
   }
 
   async getAndDelete(key: string): Promise<T | null> {

@@ -31,6 +31,15 @@ vi.mock("./redis-kv-store", () => ({
       return (this.backend.data.get(key) as T | undefined) ?? null;
     }
 
+    async getMany(keys: readonly string[]): Promise<Map<string, T>> {
+      const entries = new Map<string, T>();
+      for (const key of keys) {
+        const value = this.backend.data.get(key) as T | undefined;
+        if (value != null) entries.set(key, value);
+      }
+      return entries;
+    }
+
     async delete(key: string): Promise<boolean> {
       this.backend.deleted.push(key);
       return this.backend.data.delete(key);

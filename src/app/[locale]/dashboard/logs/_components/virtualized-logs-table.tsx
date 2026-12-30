@@ -1,6 +1,6 @@
 "use client";
 
-import { useInfiniteQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { ArrowUp, GitBranch, Loader2 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import {
@@ -47,6 +47,7 @@ import { isProviderFinalized } from "@/lib/utils/provider-display";
 import { hasPriorityServiceTierSpecialSetting } from "@/lib/utils/special-settings";
 import type { UsageLogRow, UsageLogsBatchResult } from "@/repository/usage-logs";
 import type { BillingModelSource } from "@/types/system-config";
+import { useLiveLogPages } from "../_hooks/use-live-log-pages";
 import { ErrorDetailsDialog } from "./error-details-dialog";
 import { ModelDisplayWithRedirect } from "./model-display-with-redirect";
 import { ProviderChainPopover } from "./provider-chain-popover";
@@ -74,6 +75,8 @@ export type LogsFetchFn = (
   params: VirtualizedLogsTableFilters & {
     cursor?: { createdAt: string; id: number };
     limit: number;
+    includeSourceSessionIds?: boolean;
+    requestId?: number;
   }
 ) => Promise<ActionResult<UsageLogsBatchResult>>;
 
@@ -158,6 +161,53 @@ function LiveProviderStack({ providers }: { providers: Array<{ id: number; name:
   );
 }
 
+// Radix mounts this content only when the tooltip opens (pointer or keyboard).
+// Resolve by request ID, not a physical session ID that may match another group.
+function SessionSources({
+  log,
+  identity,
+  sources,
+  fetchPage,
+  queryKeyPrefix,
+  filters,
+}: {
+  log: UsageLogRow;
+  identity: string;
+  sources?: string[];
+  fetchPage: LogsFetchFn;
+  queryKeyPrefix: string;
+  filters: VirtualizedLogsTableFilters;
+}) {
+  const { data, isLoading } = useQuery({
+    queryKey: ["usage-session-sources", queryKeyPrefix, filters, log.id, identity],
+    enabled: !sources?.length,
+    queryFn: async () => {
+      const result = await fetchPage({ ...filters, requestId: log.id, limit: 1 });
+      if (!result.ok) throw new Error(result.error);
+      const map = result.data.sourceSessionIdsByIdentity;
+      return map && Object.hasOwn(map, identity) ? map[identity] : [];
+    },
+    gcTime: 0,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const ids = sources?.length ? sources : data;
+  const displayed = ids?.length ? ids : log.sourceSessionId ? [log.sourceSessionId] : [];
+  return (
+    <p className="text-xs whitespace-normal break-words font-mono" aria-busy={isLoading}>
+      {displayed.map((id) => (
+        <span className="block" key={id}>
+          {id}
+        </span>
+      ))}
+      {!displayed.includes(identity) && (
+        <span className="mt-1 block text-muted-foreground">{identity}</span>
+      )}
+      {isLoading && <Loader2 className="inline size-3 animate-spin" />}
+    </p>
+  );
+}
+
 interface VirtualizedLogsTableProps {
   filters: VirtualizedLogsTableFilters;
   currencyCode?: CurrencyCode;
@@ -234,43 +284,36 @@ export function VirtualizedLogsTable({
     [t]
   );
 
-  // Infinite query with cursor-based pagination
+  const fetcher = fetchFn ?? getUsageLogsBatch;
   const { data, fetchNextPage, hasNextPage, isFetchingNextPage, isLoading, isError, error } =
-    useInfiniteQuery({
+    useLiveLogPages({
       queryKey: [queryKeyPrefix, filters],
-      queryFn: async ({ pageParam }) => {
-        const fetcher = fetchFn ?? getUsageLogsBatch;
+      fetchPage: async (cursor) => {
         const result = await fetcher({
           ...filters,
-          cursor: pageParam,
+          cursor,
           limit: BATCH_SIZE,
+          includeSourceSessionIds: false,
         });
-        if (!result.ok) {
-          throw new Error(result.error);
-        }
+        if (!result.ok) throw new Error(result.error);
         return result.data;
       },
-      getNextPageParam: (lastPage) => lastPage.nextCursor ?? undefined,
-      initialPageParam: undefined as { createdAt: string; id: number } | undefined,
-      staleTime: 30000, // 30 seconds
-      refetchOnWindowFocus: false,
-      refetchInterval: (query) => {
-        if (!shouldPoll) return false;
-        if (query.state.fetchStatus !== "idle") return false;
-        return autoRefreshIntervalMs;
-      },
+      refetchInterval: shouldPoll ? autoRefreshIntervalMs : false,
     });
 
-  // Flatten all pages into a single array
   const pages = data?.pages;
   const allLogs = useMemo(() => pages?.flatMap((page) => page.logs) ?? [], [pages]);
-  const sourceSessionIdsByIdentity = useMemo<Record<string, string[]>>(
-    () =>
-      Object.fromEntries(
-        pages?.flatMap((page) => Object.entries(page.sourceSessionIdsByIdentity ?? {})) ?? []
-      ),
-    [pages]
-  );
+  const sourceSessionIdsByIdentity = useMemo(() => {
+    // Custom fetchers may still return eager source lists. Prefer the newest page.
+    const sources = new Map<string, string[]>();
+    for (const page of pages ?? []) {
+      if (!page.sourceSessionIdsByIdentity) continue;
+      for (const [id, ids] of Object.entries(page.sourceSessionIdsByIdentity)) {
+        if (!sources.has(id)) sources.set(id, ids);
+      }
+    }
+    return sources;
+  }, [pages]);
   const filtersResetKey = useMemo(() => JSON.stringify(filters), [filters]);
   const previousFiltersResetKeyRef = useRef(filtersResetKey);
 
@@ -834,16 +877,6 @@ export function VirtualizedLogsTable({
                 }
 
                 const isNonBilling = isNonBillingEndpoint(log.endpoint);
-                const mappedSourceSessionIds = log.sessionId
-                  ? sourceSessionIdsByIdentity[log.sessionId]
-                  : undefined;
-                const displayedSourceSessionIds = (
-                  mappedSourceSessionIds?.length
-                    ? mappedSourceSessionIds
-                    : log.sourceSessionIds?.length
-                      ? log.sourceSessionIds
-                      : [log.sourceSessionId]
-                ).filter((id): id is string => Boolean(id));
                 const _isWarmupSkipped = log.blockedBy === "warmup";
                 const { cacheWrite5mTokens, cacheWrite1hTokens } = resolveCacheWriteTokens(log);
                 return (
@@ -909,19 +942,17 @@ export function VirtualizedLogsTable({
                                 </button>
                               </TooltipTrigger>
                               <TooltipContent side="bottom" align="start" className="max-w-[500px]">
-                                <p className="text-xs whitespace-normal break-words font-mono">
-                                  {displayedSourceSessionIds.map((id) => (
-                                    <span className="block" key={id}>
-                                      {id}
-                                    </span>
-                                  ))}
-                                  {log.sessionId &&
-                                    !displayedSourceSessionIds.includes(log.sessionId) && (
-                                      <span className="mt-1 block text-muted-foreground">
-                                        {log.sessionId}
-                                      </span>
-                                    )}
-                                </p>
+                                <SessionSources
+                                  log={log}
+                                  identity={log.sessionId}
+                                  sources={
+                                    sourceSessionIdsByIdentity.get(log.sessionId) ??
+                                    log.sourceSessionIds
+                                  }
+                                  fetchPage={fetcher}
+                                  queryKeyPrefix={queryKeyPrefix}
+                                  filters={filters}
+                                />
                               </TooltipContent>
                             </Tooltip>
                           </TooltipProvider>

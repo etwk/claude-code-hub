@@ -335,7 +335,9 @@ export interface UsageLogsBatchResult {
 export interface UsageLogBatchFilters extends Omit<UsageLogFilters, "page" | "pageSize"> {
   cursor?: { createdAt: string; id: number };
   limit?: number;
-  /** Export callers can skip the UI-only source identity hydration query. */
+  /** Select one visible request to resolve its historical sources on demand. */
+  requestId?: number;
+  /** Table refreshes and exports do not need historical source IDs. */
   includeSourceSessionIds?: boolean;
 }
 
@@ -364,6 +366,7 @@ export async function findUsageLogsBatch(
     conditions.push(eq(messageRequest.providerId, providerId));
   }
 
+  if (filters.requestId !== undefined) conditions.push(eq(messageRequest.id, filters.requestId));
   conditions.push(...buildUsageLogConditions(filters));
 
   // Cursor-based pagination: WHERE (created_at, id) < (cursor_created_at, cursor_id)
@@ -517,6 +520,8 @@ export async function findUsageLogsBatch(
   }
 
   const ledgerConditions = buildLedgerUsageLogConditions(filters.replayFilter);
+  if (filters.requestId !== undefined)
+    ledgerConditions.push(eq(usageLedger.requestId, filters.requestId));
 
   if (userId !== undefined) {
     ledgerConditions.push(eq(usageLedger.userId, userId));
@@ -1459,6 +1464,10 @@ export async function findReadonlyUsageLogsBatchForKey(
 
   const messageConditions = buildKeyMessageConditions(keyString, { ...filters, cursor });
   const ledgerConditions = buildKeyLedgerConditions(keyString, { ...filters, cursor });
+  if (filters.requestId !== undefined) {
+    messageConditions.push(eq(messageRequest.id, filters.requestId));
+    ledgerConditions?.push(eq(usageLedger.requestId, filters.requestId));
+  }
 
   const [messageRows, ledgerRows] = await Promise.all([
     db

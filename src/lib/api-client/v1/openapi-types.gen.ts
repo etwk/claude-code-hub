@@ -36450,6 +36450,10 @@ export interface operations {
     getUsageLogs: {
         parameters: {
             query?: {
+                /** @description Cursor listing: select one request in the current scope. */
+                requestId?: number;
+                /** @description Cursor listing: include grouped source session IDs (default true). */
+                includeSourceSessionIds?: "true" | "false" | boolean;
                 /** @description Cursor createdAt component. */
                 cursorCreatedAt?: string;
                 /** @description Cursor id component. */
@@ -36657,6 +36661,10 @@ export interface operations {
     getUsageLogsStats: {
         parameters: {
             query?: {
+                /** @description Cursor listing: select one request in the current scope. */
+                requestId?: number;
+                /** @description Cursor listing: include grouped source session IDs (default true). */
+                includeSourceSessionIds?: "true" | "false" | boolean;
                 /** @description Cursor createdAt component. */
                 cursorCreatedAt?: string;
                 /** @description Cursor id component. */
@@ -38810,6 +38818,10 @@ export interface operations {
     getMeUsageLogs: {
         parameters: {
             query?: {
+                /** @description Full listing: select one request on the current key. */
+                requestId?: number;
+                /** @description Full listing: include grouped source session IDs (default true). */
+                includeSourceSessionIds?: "true" | "false" | boolean;
                 /** @description Cursor createdAt component. */
                 cursorCreatedAt?: string;
                 /** @description Cursor id component. */
@@ -39013,6 +39025,10 @@ export interface operations {
     getMeUsageLogsFull: {
         parameters: {
             query?: {
+                /** @description Full listing: select one request on the current key. */
+                requestId?: number;
+                /** @description Full listing: include grouped source session IDs (default true). */
+                includeSourceSessionIds?: "true" | "false" | boolean;
                 /** @description Cursor createdAt component. */
                 cursorCreatedAt?: string;
                 /** @description Cursor id component. */
