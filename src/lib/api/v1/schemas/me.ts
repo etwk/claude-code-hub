@@ -7,6 +7,15 @@ const BooleanQuerySchema = z
   .optional();
 
 export const MeUsageLogsQuerySchema = z.object({
+  requestId: z.coerce
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Full listing: select one request on the current key."),
+  includeSourceSessionIds: BooleanQuerySchema.describe(
+    "Full listing: include grouped source session IDs (default true)."
+  ),
   cursorCreatedAt: z.string().optional().describe("Cursor createdAt component."),
   cursorId: z.coerce.number().int().positive().optional().describe("Cursor id component."),
   limit: z.coerce.number().int().min(1).max(100).default(20).describe("Cursor page size."),

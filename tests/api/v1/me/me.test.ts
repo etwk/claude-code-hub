@@ -171,6 +171,21 @@ describe("v1 me endpoints", () => {
     expect(getMyUsageLogsBatchFullMock).toHaveBeenCalledWith({ limit: 20, model: "claude" });
   });
 
+  test("reads full session details by request without accepting a different key scope", async () => {
+    const full = await callV1Route({
+      method: "GET",
+      pathname:
+        "/api/v1/me/usage-logs/full?requestId=92&keyId=10&limit=1&includeSourceSessionIds=false",
+      headers,
+    });
+    expect(full.response.status).toBe(200);
+    expect(getMyUsageLogsBatchFullMock).toHaveBeenLastCalledWith({
+      limit: 1,
+      requestId: 92,
+      includeSourceSessionIds: false,
+    });
+  });
+
   test("passes actual response model mismatch filter through self usage-log request params", async () => {
     const list = await callV1Route({
       method: "GET",

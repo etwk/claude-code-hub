@@ -90,13 +90,10 @@ async function loadMessageSourceSessionIds(
 ): Promise<Map<string, string[]>> {
   if (sessionIds.length === 0) return new Map();
 
-  // PostgreSQL estimates 0.5% of the table per identity for the partial
-  // expression index. A page-sized IN list can become a parallel table scan.
-  // Correlate one index probe per identity in one statement, keeping the full
-  // history of each session and applying the same access scope inside the probe.
-  // Filter the aggregate, not the probe: otherwise PostgreSQL may rescan a
-  // large key/user index for every identity to build a bitmap intersection.
-  const conditions = [sql`${messageRequest.sessionId} IS NOT NULL`];
+  const conditions = [
+    isNull(messageRequest.deletedAt),
+    sql`${messageRequest.sessionId} IS NOT NULL`,
+  ];
   if (scope.userId !== undefined) conditions.push(eq(messageRequest.userId, scope.userId));
   if (scope.keyId !== undefined) {
     conditions.push(sql`${messageRequest.key} = (SELECT ${keysTable.key} FROM ${keysTable}
@@ -108,28 +105,27 @@ async function loadMessageSourceSessionIds(
     sessionIds.map((id) => sql`${id}`),
     sql`, `
   );
-  const load = (client: Pick<typeof db, "select">) =>
-    client
-      .select({
-        sessionId: sql<string>`requested.identity`,
-        sourceSessionIds: sql<string[] | null>`(
-          SELECT array_agg(DISTINCT ${messageRequest.sessionId}) FILTER (WHERE ${and(...conditions)})
-          FROM ${messageRequest}
-          WHERE ${messageRequest.deletedAt} IS NULL AND ${messageSessionIdentity} = requested.identity
-        )`,
-      })
-      .from(sql`unnest(ARRAY[${identities}]::varchar[]) AS requested(identity)`);
-
-  // The inflated cost estimate also triggers expensive JIT compilation. Keep
-  // this local to the lookup, never changing the settings of a pooled session.
-  const rows =
-    sessionIds.length === 1
-      ? await load(db)
-      : await db.transaction(async (tx) => {
-          await tx.execute(sql`SET LOCAL jit = off`);
-          return load(tx);
-        });
-  return new Map(rows.map((row) => [row.sessionId, row.sourceSessionIds ?? []]));
+  // Split COALESCE(identity, source) into probes on ordinary columns so the
+  // planner sees their statistics and can use the covering index. For legacy
+  // NULL identities the only possible source is the requested ID itself.
+  const visible = and(...conditions);
+  const rows = await db
+    .select({
+      sessionId: sql<string>`requested.identity`,
+      sourceSessionIds: sql<string[]>`ARRAY(
+        SELECT ${messageRequest.sessionId} FROM ${messageRequest}
+        WHERE ${visible} AND ${messageRequest.sessionIdentity} = requested.identity
+        UNION
+        SELECT requested.identity WHERE EXISTS (
+          SELECT 1 FROM ${messageRequest}
+          WHERE ${visible} AND ${messageRequest.sessionIdentity} IS NULL
+            AND ${messageRequest.sessionId} = requested.identity
+        )
+        ORDER BY 1
+      )`,
+    })
+    .from(sql`unnest(ARRAY[${identities}]::varchar[]) AS requested(identity)`);
+  return new Map(rows.map((row) => [row.sessionId, row.sourceSessionIds]));
 }
 
 async function loadLedgerSourceSessionIds(
@@ -339,7 +335,9 @@ export interface UsageLogsBatchResult {
 export interface UsageLogBatchFilters extends Omit<UsageLogFilters, "page" | "pageSize"> {
   cursor?: { createdAt: string; id: number };
   limit?: number;
-  /** Export callers can skip the UI-only source identity hydration query. */
+  /** Select one visible request to resolve its historical sources on demand. */
+  requestId?: number;
+  /** Table refreshes and exports do not need historical source IDs. */
   includeSourceSessionIds?: boolean;
 }
 
@@ -368,6 +366,7 @@ export async function findUsageLogsBatch(
     conditions.push(eq(messageRequest.providerId, providerId));
   }
 
+  if (filters.requestId !== undefined) conditions.push(eq(messageRequest.id, filters.requestId));
   conditions.push(...buildUsageLogConditions(filters));
 
   // Cursor-based pagination: WHERE (created_at, id) < (cursor_created_at, cursor_id)
@@ -521,6 +520,8 @@ export async function findUsageLogsBatch(
   }
 
   const ledgerConditions = buildLedgerUsageLogConditions(filters.replayFilter);
+  if (filters.requestId !== undefined)
+    ledgerConditions.push(eq(usageLedger.requestId, filters.requestId));
 
   if (userId !== undefined) {
     ledgerConditions.push(eq(usageLedger.userId, userId));
@@ -1463,6 +1464,10 @@ export async function findReadonlyUsageLogsBatchForKey(
 
   const messageConditions = buildKeyMessageConditions(keyString, { ...filters, cursor });
   const ledgerConditions = buildKeyLedgerConditions(keyString, { ...filters, cursor });
+  if (filters.requestId !== undefined) {
+    messageConditions.push(eq(messageRequest.id, filters.requestId));
+    ledgerConditions?.push(eq(usageLedger.requestId, filters.requestId));
+  }
 
   const [messageRows, ledgerRows] = await Promise.all([
     db

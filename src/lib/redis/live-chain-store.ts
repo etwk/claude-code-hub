@@ -274,18 +274,18 @@ export async function readLiveChainBatch(
   const results = new Map<string, LiveChainSnapshot>();
   if (keys.length === 0) return results;
 
-  const entries = await Promise.all(
-    keys.map(async (k) => {
-      const key = buildKey(k.sessionId, k.requestSequence);
-      const [snapshot, routingTrace] = await Promise.all([
-        store.get(key),
-        routingTraceStore.get(key),
-      ]);
-      return { key, snapshot: mergeSnapshot(snapshot, routingTrace) };
-    })
-  );
+  const distinctKeys = new Set<string>();
+  for (const { sessionId, requestSequence } of keys) {
+    distinctKeys.add(buildKey(sessionId, requestSequence));
+  }
+  const lookupKeys = [...distinctKeys];
+  const [snapshots, routingTraces] = await Promise.all([
+    store.getMany(lookupKeys),
+    routingTraceStore.getMany(lookupKeys),
+  ]);
 
-  for (const { key, snapshot } of entries) {
+  for (const key of lookupKeys) {
+    const snapshot = mergeSnapshot(snapshots.get(key) ?? null, routingTraces.get(key));
     if (snapshot) results.set(key, snapshot);
   }
   return results;

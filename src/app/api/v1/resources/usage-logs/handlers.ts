@@ -8,7 +8,7 @@ import {
   publicActionErrorDetail,
 } from "@/lib/api/v1/_shared/error-envelope";
 import { parseHonoJsonBody } from "@/lib/api/v1/_shared/request-body";
-import { jsonResponse } from "@/lib/api/v1/_shared/response-helpers";
+import { jsonDtoResponse, jsonResponse } from "@/lib/api/v1/_shared/response-helpers";
 import {
   UsageLogExportJobParamSchema,
   UsageLogSessionSuggestionsQuerySchema,
@@ -27,7 +27,7 @@ export async function listUsageLogs(c: Context): Promise<Response> {
     ? await callAction(c, actions.getUsageLogs, [actionQuery] as never[], c.get("auth"))
     : await callAction(c, actions.getUsageLogsBatch, [actionQuery] as never[], c.get("auth"));
   return result.ok
-    ? jsonResponse(toUsageLogsListResponse(result.data, actionQuery))
+    ? jsonDtoResponse(toUsageLogsListResponse(result.data, actionQuery))
     : actionError(c, result);
 }
 
@@ -153,6 +153,8 @@ export async function downloadUsageLogsExport(c: Context): Promise<Response> {
 
 function parseUsageLogsQuery(c: Context): UsageLogsActionQueryInput | Response {
   const query = UsageLogsQuerySchema.safeParse({
+    requestId: c.req.query("requestId"),
+    includeSourceSessionIds: c.req.query("includeSourceSessionIds"),
     cursorCreatedAt: c.req.query("cursorCreatedAt"),
     cursorId: c.req.query("cursorId"),
     limit: c.req.query("limit"),

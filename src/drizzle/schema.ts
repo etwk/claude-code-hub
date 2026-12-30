@@ -692,6 +692,10 @@ export const messageRequest = pgTable('message_request', {
       table.id.desc()
     )
     .where(sql`${table.deletedAt} IS NULL`),
+  // Keep the scope columns as B-tree keys (not INCLUDE) so repeated sources can deduplicate.
+  messageRequestSessionSourcesIdx: index('idx_message_request_session_sources')
+    .on(table.sessionIdentity, table.sessionId, table.userId, table.key)
+    .where(sql`${table.deletedAt} IS NULL AND ${table.sessionId} IS NOT NULL`),
   // Supports complete historical prefix matching without scanning the table.
   messageRequestSessionIdentityPrefixIdx: index('idx_message_request_session_identity_prefix')
     .on(

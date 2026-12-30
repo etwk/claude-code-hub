@@ -144,6 +144,43 @@ async function waitForText(container: HTMLElement, text: string, timeoutMs = 200
   throw new Error(`Timeout waiting for text: ${text}`);
 }
 
+test("only requests scoped session history when the client ID receives keyboard focus", async () => {
+  const row = {
+    id: 17,
+    sessionId: "pfx:test:1",
+    sourceSessionId: "client-a",
+    statusCode: 200,
+  } as UsageLogRow;
+  const fetchFn = vi.fn(async ({ requestId }: { requestId?: number }) => ({
+    ok: true as const,
+    data: {
+      logs: [row],
+      nextCursor: null,
+      hasMore: false,
+      sourceSessionIdsByIdentity:
+        requestId === row.id ? { "pfx:test:1": ["client-a", "client-b"] } : undefined,
+    },
+  }));
+  const { container, unmount } = renderWithIntl(
+    <VirtualizedLogsTable filters={{ keyId: 3 }} fetchFn={fetchFn} autoRefreshEnabled={false} />
+  );
+  try {
+    await waitForText(container, "client-a");
+    expect(fetchFn).toHaveBeenCalledTimes(1);
+    expect(fetchFn).toHaveBeenCalledWith(
+      expect.objectContaining({ includeSourceSessionIds: false })
+    );
+    const trigger = container.querySelector<HTMLButtonElement>("button[data-session-id]");
+    if (!trigger) throw new Error("Missing session trigger");
+    await act(async () => trigger.focus());
+    await waitForText(document.body, "client-b");
+    expect(fetchFn).toHaveBeenCalledTimes(2);
+    expect(fetchFn).toHaveBeenLastCalledWith({ keyId: 3, limit: 1, requestId: 17 });
+    expect(trigger.textContent).toBe("client-a");
+  } finally {
+    unmount();
+  }
+});
 describe("VirtualizedLogsTable - specialSettings display", () => {
   test("should not display specialSettings badge in the logs list row", async () => {
     const { container, unmount } = renderWithIntl(

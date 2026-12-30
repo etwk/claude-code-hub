@@ -14,7 +14,6 @@ let mockIsError = false;
 let mockError: unknown = null;
 let mockHasNextPage = false;
 let mockIsFetchingNextPage = false;
-const useInfiniteQuerySpy = vi.hoisted(() => vi.fn());
 
 vi.mock("next-intl", () => ({
   useTranslations: () => (key: string, values?: Record<string, string | number>) =>
@@ -26,8 +25,11 @@ vi.mock("next-intl", () => ({
 }));
 
 vi.mock("@tanstack/react-query", () => ({
-  useInfiniteQuery: (options: unknown) => {
-    useInfiniteQuerySpy(options);
+  useQuery: () => ({ data: undefined, isLoading: false }),
+}));
+
+vi.mock("../_hooks/use-live-log-pages", () => ({
+  useLiveLogPages: () => {
     return {
       data: {
         pages: [
@@ -388,22 +390,6 @@ describe("virtualized-logs-table thinking effort", () => {
 });
 
 describe("virtualized-logs-table multiplier badge", () => {
-  test("does not cap cached pages so deep scroll can return to the latest rows", () => {
-    mockIsLoading = false;
-    mockIsError = false;
-    mockError = null;
-    mockHasNextPage = true;
-    mockIsFetchingNextPage = false;
-    mockLogs = [makeLog({ id: 1 })];
-    useInfiniteQuerySpy.mockClear();
-
-    renderToStaticMarkup(<VirtualizedLogsTable filters={{}} autoRefreshEnabled={false} />);
-
-    const options = useInfiniteQuerySpy.mock.calls[0]?.[0] as { maxPages?: number } | undefined;
-    expect(options).toBeDefined();
-    expect(options?.maxPages).toBeUndefined();
-  });
-
   test("renders loading/error/empty states", () => {
     mockIsError = false;
     mockError = null;

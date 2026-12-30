@@ -6,7 +6,7 @@ import {
   fromZodError,
   publicActionErrorDetail,
 } from "@/lib/api/v1/_shared/error-envelope";
-import { jsonResponse } from "@/lib/api/v1/_shared/response-helpers";
+import { jsonDtoResponse, jsonResponse } from "@/lib/api/v1/_shared/response-helpers";
 import {
   MeIpGeoParamSchema,
   MeIpGeoQuerySchema,
@@ -48,10 +48,13 @@ export async function listMeUsageLogsFull(c: Context): Promise<Response> {
   const query = parseMeUsageLogsQuery(c);
   if (query instanceof Response) return query;
   const actions = await import("@/actions/my-usage");
-  return actionJson(
+  const result = await callAction(
     c,
-    await callAction(c, actions.getMyUsageLogsBatchFull, [query] as never[], c.get("auth"))
+    actions.getMyUsageLogsBatchFull,
+    [query] as never[],
+    c.get("auth")
   );
+  return result.ok ? jsonDtoResponse(result.data ?? { ok: true }) : actionError(c, result);
 }
 
 export async function listMeUsageModels(c: Context): Promise<Response> {
@@ -98,6 +101,8 @@ export async function getMeIpGeo(c: Context): Promise<Response> {
 
 function parseMeUsageLogsQuery(c: Context): MeUsageLogsActionQueryInput | Response {
   const query = MeUsageLogsQuerySchema.safeParse({
+    requestId: c.req.query("requestId"),
+    includeSourceSessionIds: c.req.query("includeSourceSessionIds"),
     cursorCreatedAt: c.req.query("cursorCreatedAt"),
     cursorId: c.req.query("cursorId"),
     limit: c.req.query("limit"),
