@@ -1704,11 +1704,12 @@ function selectMessageUsageLogAggregate<T extends SelectedFields>(
   keyId: number | undefined,
   conditions: SQL[]
 ) {
-  const baseQuery = db.select(fields).from(messageRequest);
-  const query =
-    keyId === undefined
-      ? baseQuery
-      : baseQuery.innerJoin(keysTable, eq(messageRequest.key, keysTable.key));
+  const query = db.select(fields).from(messageRequest);
+  // The key join only restricts rows. Drizzle mutates the builder; the selected
+  // aggregate fields remain identical with and without the join.
+  if (keyId !== undefined) {
+    query.innerJoin(keysTable, eq(messageRequest.key, keysTable.key));
+  }
   return query.where(and(...conditions));
 }
 
