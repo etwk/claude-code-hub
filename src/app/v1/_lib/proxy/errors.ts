@@ -25,6 +25,10 @@ export const ALL_PROVIDERS_UNAVAILABLE_MESSAGE =
 /** Client message for failures that are not Error instances. */
 export const UNKNOWN_PROXY_ERROR_MESSAGE = "An unknown error occurred while proxying the request.";
 
+// What ProxyError.readReason reads of an upstream error reply, and keeps of the reason in it.
+const REASON_REPLY_BYTES = 64 * 1024;
+const REASON_CHARS = 500;
+
 export class ProxyError extends Error {
   public readonly isLocalAbort: boolean;
 
@@ -97,16 +101,26 @@ export class ProxyError extends Error {
   static async fromUpstreamResponse(
     response: Response,
     provider: { id: number; name: string },
-    options?: { omitBody?: boolean }
+    /**
+     * What to keep of the reply. "reason" is for a reply that may echo an upload: only the
+     * reason it gives, when it is a short JSON error. "nothing" is for one that may be raw media.
+     */
+    keep: "all" | "reason" | "nothing" = "all"
   ): Promise<ProxyError> {
-    if (options?.omitBody) {
+    if (keep !== "all") {
+      const reason = keep === "reason" ? await ProxyError.readReason(response) : null;
       void response.body?.cancel().catch(() => undefined);
-      return new ProxyError(`Provider returned HTTP ${response.status}`, response.status, {
-        body: "",
-        providerId: provider.id,
-        providerName: provider.name,
-        requestId: ProxyError.extractRequestIdFromHeaders(response.headers),
-      });
+      return new ProxyError(
+        reason?.message ?? `Provider returned HTTP ${response.status}`,
+        response.status,
+        {
+          body: "",
+          providerId: provider.id,
+          providerName: provider.name,
+          requestId: ProxyError.extractRequestIdFromHeaders(response.headers),
+          ...(reason?.client ? { safeClientMessageCandidate: reason.client } : {}),
+        }
+      );
     }
 
     const contentType = response.headers.get("content-type") || "";
@@ -165,6 +179,48 @@ export class ProxyError extends Error {
           }
         : {}),
     });
+  }
+
+  /**
+   * The reason a JSON error reply gives, and nothing else of it. A reason is a sentence, so a
+   * reply past REASON_REPLY_BYTES is left unread: what fills one is an echo of the request.
+   * `client` is the reason as the upstream worded it, before the error type is put in front.
+   */
+  private static async readReason(
+    response: Response
+  ): Promise<{ message: string; client?: string } | null> {
+    const reader = response.body?.getReader();
+    if (!reader) return null;
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    try {
+      for (let next = await reader.read(); !next.done; next = await reader.read()) {
+        bytes += next.value.byteLength;
+        if (bytes > REASON_REPLY_BYTES) return null;
+        chunks.push(next.value);
+      }
+    } catch {
+      return null;
+    } finally {
+      reader.releaseLock();
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch {
+      return null;
+    }
+    const message = ProxyError.extractErrorMessage(parsed);
+    if (!message) return null;
+    const error = (parsed as { error?: unknown } | null)?.error;
+    const worded =
+      typeof error === "string" ? error : (error as { message?: unknown } | null)?.message;
+    const bounded = (text: string) =>
+      text.length > REASON_CHARS ? `${text.slice(0, REASON_CHARS)}...` : text;
+    return {
+      message: bounded(message),
+      ...(typeof worded === "string" && worded.trim() ? { client: bounded(worded) } : {}),
+    };
   }
 
   /**
