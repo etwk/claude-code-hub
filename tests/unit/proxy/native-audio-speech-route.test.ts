@@ -79,7 +79,7 @@ vi.mock("@/lib/request-filter-engine", () => {
 });
 vi.mock("@/app/v1/_lib/proxy/request-body-codec", async (importOriginal) => ({
   ...(await importOriginal<typeof RequestBodyCodec>()),
-  MAX_DECOMPRESSED_REQUEST_BYTES: 16 * 1024,
+  MAX_DECOMPRESSED_REQUEST_BYTES: 4 * 1024 * 1024,
 }));
 
 const endpoint = "https://hub.example.test/v1/audio/speech";
@@ -214,14 +214,43 @@ describe("native audio speech public API", () => {
     }
   });
 
-  it.each([400, 422])("does not retry or echo speech input rejected with %i", async (status) => {
-    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async () =>
-      Response.json({ error: { message: payload.reference.data } }, { status })
-    );
-    const response = await post(JSON.stringify(payload));
-    expect(response.status).toBe(status);
-    expect(await response.text()).not.toContain(payload.reference.data);
-    expect(forwarder.fetchWithoutAutoDecode).toHaveBeenCalledOnce();
+  it.each([400, 413, 422])(
+    "tells the client why its speech input was rejected with %i, across two hops and without retrying",
+    async (status) => {
+      const reason = "reference must be 1 to 30 seconds of speech.";
+      vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) =>
+        new URL(url).hostname === "layer-one.example.test"
+          ? v1App.fetch(new Request(url, init))
+          : Response.json(
+              {
+                error: { message: reason, type: "invalid_request_error", param: "reference" },
+                received: payload.reference.data,
+              },
+              { status }
+            )
+      );
+      const response = await post();
+      expect(response.status).toBe(status);
+      const text = await response.text();
+      expect(JSON.parse(text)).toMatchObject({ error: { message: reason } });
+      expect(text).not.toContain(payload.reference.data);
+      expect(forwarder.fetchWithoutAutoDecode).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it("takes a speech request too large for the provider, and relays the provider's refusal", async () => {
+    // 3.5 MiB: a 27 s voice sample as 16-bit mono WAV at 44.1 kHz, in base64.
+    const sample = { data: `data:audio/wav;base64,${"A".repeat(3.5 * 1024 * 1024)}` };
+    const reason = "Request body is larger than 2 MB.";
+    let forwarded: { reference?: unknown } = {};
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
+      forwarded = await new Request(url, init).json();
+      return Response.json({ error: { message: reason } }, { status: 413 });
+    });
+    const response = await post(JSON.stringify({ ...payload, reference: sample }));
+    expect(forwarded.reference).toEqual(sample);
+    expect(response.status).toBe(413);
+    expect(await response.json()).toMatchObject({ error: { message: reason } });
   });
 
   it("relays a word-timestamp JSON reply byte for byte as it arrives", async ({
@@ -402,7 +431,11 @@ describe("native audio speech public API", () => {
         /input must be a non-empty string/,
       ],
       ["[]", 400, /JSON object/],
-      [JSON.stringify({ ...payload, input: "a".repeat(16 * 1024) }), 413, /too large|exceed/i],
+      [
+        JSON.stringify({ ...payload, input: "a".repeat(4 * 1024 * 1024) }),
+        413,
+        /too large|exceed/i,
+      ],
     ] as const;
     for (const [body, status, message] of cases) {
       const response = await post(body);

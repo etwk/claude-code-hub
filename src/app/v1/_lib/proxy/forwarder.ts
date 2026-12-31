@@ -2720,8 +2720,8 @@ export class ProxyForwarder {
             !lastError.isLocalAbort
               ? ErrorCategory.PROVIDER_ERROR
               : await categorizeErrorAsync(lastError);
-          // Speech error bodies are intentionally omitted: classify input rejections
-          // by status rather than trying to match potentially sensitive response text.
+          // Only the reason of a speech refusal is kept, and what a provider words is not a
+          // contract: classify input rejections by status.
           if (
             lastError instanceof ProxyError &&
             isAudioSpeechEndpointPath(requestPath) &&
@@ -4964,12 +4964,14 @@ export class ProxyForwarder {
         throw await ProxyError.fromUpstreamResponse(
           response,
           { id: provider.id, name: provider.name },
-          // These providers may return raw media or echo the upload in an error.
-          isAudioSpeech ||
-            session.isOpenAIImageMultipartRequest() ||
-            isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
-            ? { omitBody: true }
-            : undefined
+          // A speech refusal may echo the recording sent with the request: keep its reason only.
+          // The others may return raw media, or echo the upload.
+          isAudioSpeech
+            ? "reason"
+            : session.isOpenAIImageMultipartRequest() ||
+                isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
+              ? "nothing"
+              : "all"
         );
       } finally {
         clearScheduledResponseTimeout();

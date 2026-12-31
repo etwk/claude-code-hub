@@ -1972,7 +1972,6 @@ function parseContentLengthHeader(value: string | undefined): number | null {
 }
 
 const MAX_OCR_REQUEST_BYTES = Math.min(64 * 1024 * 1024, MAX_DECOMPRESSED_REQUEST_BYTES);
-const MAX_SPEECH_REQUEST_BYTES = Math.min(3 * 1024 * 1024, MAX_DECOMPRESSED_REQUEST_BYTES);
 
 async function parseRequestBody(
   c: Context,
@@ -2001,7 +2000,8 @@ async function parseRequestBody(
   const loaded = await loadRequestBody(
     c.req.raw,
     !multipart,
-    isOcr ? MAX_OCR_REQUEST_BYTES : isAudioSpeech ? MAX_SPEECH_REQUEST_BYTES : undefined
+    // Speech may hold what any request may: how much its recordings need is the provider's to say.
+    isOcr ? MAX_OCR_REQUEST_BYTES : isAudioSpeech ? MAX_DECOMPRESSED_REQUEST_BYTES : undefined
   );
   retainRequestMemory(c.req.raw, loaded.lease);
   if (jsonEndpoint) {
