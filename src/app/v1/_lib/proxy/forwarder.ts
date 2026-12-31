@@ -170,6 +170,7 @@ import {
 } from "./response-content-type";
 import {
   finalizeHedgeLoserBilling,
+  isAcceptedSpeechReply,
   isCodexResponsesStreamRequest,
   isSpeechAudio,
   shouldForceCodexResponsesStreamHandling,
@@ -2180,13 +2181,9 @@ export class ProxyForwarder {
           const normalizedContentType = contentType.toLowerCase();
           const speechAudio = isSpeechAudio(session, response);
           if (speechAudio) {
-            // Only binary synthesis is supported. Never forward a successful speech
-            // body to generic text/SSE processing, even with an unusual audio MIME.
-            if (
-              /^\s*text\//.test(normalizedContentType) ||
-              isJsonResponseContentType(contentType) ||
-              normalizedContentType.includes("xml")
-            ) {
+            // Never forward a successful speech body to generic text/SSE processing,
+            // even with an unusual audio MIME or as word-timestamp JSON.
+            if (!isAcceptedSpeechReply(session, response)) {
               void response.body?.cancel().catch(() => {});
               throw new ProxyError("Expected binary speech audio", 502);
             }
@@ -4049,6 +4046,8 @@ export class ProxyForwarder {
               throw new ProxyError("input must be a non-empty string", 400);
             }
             session.request.message.input = messageToSend.input;
+            // The accepted reply format also follows what was sent (isAcceptedSpeechReply).
+            session.request.message.timestamp_granularities = messageToSend.timestamp_granularities;
           }
           // Audio multipart is serialized directly from text fields and opaque binary slices.
           const bodyString =
