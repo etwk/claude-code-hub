@@ -2873,7 +2873,7 @@ function finalizeDeferredStreamingFinalizationIfNeeded(
   };
 }
 
-// Speech is a binary body, including when a provider sends PCM incrementally.
+// Speech is an opaque body, including when a provider sends PCM incrementally.
 // Never clone it into a text decoder, debug snapshot, rectifier or replay buffer.
 export function isSpeechAudio(session: ProxySession, response: Response): boolean {
   return (
@@ -2881,6 +2881,17 @@ export function isSpeechAudio(session: ProxySession, response: Response): boolea
     session.provider?.providerType === "openai-compatible" &&
     normalizeEndpointPath(session.requestUrl.pathname) === V1_ENDPOINT_PATHS.AUDIO_SPEECH
   );
+}
+
+// A successful speech body is audio. Only a request that asked for word timestamps
+// (`timestamp_granularities`) may receive JSON instead, which carries the audio and is
+// relayed and billed exactly like it. Any other text, XML or JSON body is an error.
+export function isAcceptedSpeechReply(session: ProxySession, response: Response): boolean {
+  const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+  if (/^\s*text\//.test(contentType) || contentType.includes("xml")) return false;
+  if (!isJsonResponseContentType(contentType)) return true;
+  const granularities = session.request.message.timestamp_granularities;
+  return Array.isArray(granularities) && granularities.length > 0;
 }
 
 function finalizeBinaryAttempt(

@@ -1,8 +1,11 @@
+import { inspect } from "node:util";
 import { Context } from "hono";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { GeminiAdapter } from "@/app/v1/_lib/gemini/adapter";
 import { ProxyResponseHandler } from "@/app/v1/_lib/proxy/response-handler";
 import { ProxySession, type MessageContext } from "@/app/v1/_lib/proxy/session";
+import { emitProxyLangfuseTrace } from "@/lib/langfuse/emit-proxy-trace";
+import { logger } from "@/lib/logger";
 import { SessionManager } from "@/lib/session-manager";
 import type { Key } from "@/types/key";
 import type { Provider } from "@/types/provider";
@@ -238,7 +241,7 @@ async function createSession(
   return session;
 }
 
-async function speechSession(stream: boolean) {
+async function speechSession(stream: boolean, fields: Record<string, unknown> = {}) {
   const request = new Request("https://hub.test/v1/audio/speech", {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -248,6 +251,7 @@ async function speechSession(stream: boolean) {
       voice: "test",
       instructions: "slowly",
       stream,
+      ...fields,
     }),
   });
   const session = await ProxySession.fromContext(new Context(request));
@@ -337,6 +341,67 @@ describe("ProxyResponseHandler.dispatch nonstream terminal behavior", () => {
       expect(replayControl.create).not.toHaveBeenCalled();
     }
   );
+
+  it("bills word-timestamp JSON like audio without logging or storing the reply", async () => {
+    const session = await speechSession(false, { timestamp_granularities: ["word"] });
+    session.sessionId = "speech-words";
+    expect(session.shouldPersistSessionDebugArtifacts()).toBe(true);
+    const stores = [
+      vi.spyOn(SessionManager, "storeSessionResponseBodySet").mockResolvedValue(undefined),
+      vi.spyOn(SessionManager, "storeSessionResponsePhaseSnapshot").mockResolvedValue(undefined),
+    ];
+    const usage = vi.spyOn(SessionManager, "updateSessionUsage").mockResolvedValue(undefined);
+    const source = new TransformStream<Uint8Array, Uint8Array>();
+    const writer = source.writable.getWriter();
+    const response = await ProxyResponseHandler.dispatch(
+      session,
+      new Response(source.readable, { headers: { "content-type": "application/json" } })
+    );
+    const reader = response.body!.getReader();
+    const reply = new TextEncoder().encode(
+      '{"audio":"UklGRiQAAABXQVZF","media_type":"audio/wav","words":[{"text":"Quokka","start":0.04,"end":0.31}]}'
+    );
+    await writer.write(reply);
+    expect((await reader.read()).value).toEqual(reply);
+    expect(mocks.charge).not.toHaveBeenCalled();
+    await writer.close();
+    expect((await reader.read()).done).toBe(true);
+    await settleTasks();
+
+    await vi.waitFor(() => expect(mocks.recordSuccess).toHaveBeenCalledExactlyOnceWith(7));
+    expect(mocks.charge).toHaveBeenCalledExactlyOnceWith(
+      41,
+      expect.anything(),
+      expect.objectContaining({ total: "0.0001" })
+    );
+    expect(usage).toHaveBeenCalledWith(
+      "speech-words",
+      expect.objectContaining({ status: "completed" })
+    );
+    expect(mocks.durable).toHaveBeenCalledWith(
+      41,
+      expect.objectContaining({ statusCode: 200 }),
+      expect.anything()
+    );
+    expect(emitProxyLangfuseTrace).toHaveBeenCalledWith(
+      session,
+      expect.objectContaining({ responseText: "" })
+    );
+    for (const store of stores) expect(store).not.toHaveBeenCalled();
+    expect(replayControl.create).not.toHaveBeenCalled();
+    const recorders = [
+      ...Object.values(logger),
+      ...Object.values(mocks),
+      usage,
+      emitProxyLangfuseTrace,
+    ];
+    const recorded = inspect(
+      recorders.filter(vi.isMockFunction).map((recorder) => recorder.mock.calls),
+      { depth: 8 }
+    );
+    expect(recorded).toContain("speech-words");
+    expect(recorded).not.toMatch(/UklGRiQAAABXQVZF|Quokka/);
+  });
 
   it("only moves a speech session to its fallback after nonempty EOF", async () => {
     const session = await speechSession(true);

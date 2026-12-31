@@ -90,6 +90,14 @@ const payload = {
   reference: { data: "data:audio/wav;base64,AAECAw==", _option: "opaque" },
   stream: true,
 };
+const timestamped = { ...payload, timestamp_granularities: ["word"] };
+const refusal = {
+  error: {
+    message: "Expected binary speech audio",
+    type: "bad_gateway_error",
+    code: "bad_gateway_error",
+  },
+};
 const layerOneProvider = {
   id: 1,
   name: "proxy hop",
@@ -216,13 +224,115 @@ describe("native audio speech public API", () => {
     expect(forwarder.fetchWithoutAutoDecode).toHaveBeenCalledOnce();
   });
 
-  it("does not return a JSON error as successful audio", async () => {
-    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async () =>
-      Response.json({ error: { message: "speech unavailable" } })
+  it("relays a word-timestamp JSON reply byte for byte as it arrives", async ({
+    onTestFinished,
+  }) => {
+    // Split inside a multibyte character: decoding either chunk as text would corrupt it.
+    const reply = new TextEncoder().encode(
+      '{"audio":"SUQzBAAAAAAA","media_type":"audio/mpeg","words":[{"text":"音","start":0.04,"end":0.31}]}'
     );
-    const response = await post(JSON.stringify(payload));
-    expect(response.status).toBeGreaterThanOrEqual(500);
-    expect(await response.text()).not.toContain("speech unavailable");
+    const split = reply.indexOf(0xe9) + 1;
+    const [first, last] = [reply.slice(0, split), reply.slice(split)];
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const upstream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        source = controller;
+        controller.enqueue(first);
+      },
+    });
+    onTestFinished(() => source.error(new Error("Speech test ended")));
+    let forwarded: unknown;
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
+      forwarded = await new Request(url, init).json();
+      return new Response(upstream, { headers: { "content-type": "application/json" } });
+    });
+
+    const response = await post(JSON.stringify(timestamped));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json");
+    const reader = response.body!.getReader();
+    expect(await reader.read()).toEqual({ value: first, done: false });
+    source.enqueue(last);
+    source.close();
+    expect(await reader.read()).toEqual({ value: last, done: false });
+    expect((await reader.read()).done).toBe(true);
+    expect(forwarded).toMatchObject({ timestamp_granularities: ["word"] });
+  });
+
+  it("pulls a large word-timestamp reply only as fast as the client reads it", async () => {
+    const chunk = new Uint8Array(64 * 1024).fill(0x41);
+    const chunks = 64;
+    let pulled = 0;
+    const upstream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          if (pulled === chunks) return controller.close();
+          pulled++;
+          controller.enqueue(chunk);
+        },
+      },
+      { highWaterMark: 0 }
+    );
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(
+      async () => new Response(upstream, { headers: { "content-type": "application/json" } })
+    );
+
+    const response = await post(JSON.stringify(timestamped));
+    expect(response.status).toBe(200);
+    const reader = response.body!.getReader();
+    let received = (await reader.read()).value!.byteLength;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(pulled).toBeLessThan(4);
+    for (let next = await reader.read(); !next.done; next = await reader.read()) {
+      received += next.value.byteLength;
+    }
+    expect(received).toBe(chunks * chunk.byteLength);
+  });
+
+  it("decides by the timestamps actually forwarded after request filters", async () => {
+    vi.spyOn(ProxyProviderResolver, "pickRandomProviderWithExclusion").mockResolvedValue(null);
+    vi.mocked(requestFilterEngine.applyFinal).mockImplementation(async (_session, body) => {
+      delete body.timestamp_granularities;
+    });
+    const forwarded: unknown[] = [];
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
+      forwarded.push(await new Request(url, init).json());
+      return Response.json({ error: { message: "speech unavailable" } });
+    });
+    const response = await post(JSON.stringify(timestamped));
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual(refusal);
+    expect(forwarded).not.toHaveLength(0);
+    for (const body of forwarded) expect(body).not.toHaveProperty("timestamp_granularities");
+  });
+
+  it.each([
+    ["application/json", "no timestamps", payload],
+    ["application/json", "empty timestamps", { ...payload, timestamp_granularities: [] }],
+    ["application/json", "a non-array value", { ...payload, timestamp_granularities: "word" }],
+    ["text/plain; charset=utf-8", "timestamps", timestamped],
+    ["application/xml", "timestamps", timestamped],
+  ])("refuses a successful %s reply to a request with %s", async (type, _, body) => {
+    vi.spyOn(ProxyProviderResolver, "pickRandomProviderWithExclusion").mockResolvedValue(null);
+    let cancelled = false;
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("speech unavailable"));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { headers: { "content-type": type } }
+        )
+    );
+    const response = await post(JSON.stringify(body));
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual(refusal);
+    expect(cancelled).toBe(true);
   });
 
   it("guards the realtime handshake without forwarding or billing a synthetic prompt", async () => {
