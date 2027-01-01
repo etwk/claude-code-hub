@@ -43,11 +43,13 @@ export function scanJsonObject(bytes: Uint8Array): RawJsonObject | null {
 /**
  * The scan behind scanJsonObject, which hands each top-level member to `visit` as it is found
  * (key from its opening quote to after its closing one, then the value); a visit that returns
- * false stops the scan. Nothing is held per member but what `visit` keeps.
+ * false stops the scan. Nothing is held per member but what `visit` keeps. With `ownKeys`, each
+ * visit finds there where the first keys of its value's own members start, when it is an object.
  */
 function scanMembers(
   bytes: Uint8Array,
-  visit: (keyStart: number, keyEnd: number, valueStart: number, valueEnd: number) => boolean
+  visit: (keyStart: number, keyEnd: number, valueStart: number, valueEnd: number) => boolean,
+  ownKeys?: number[]
 ): { start: number; close: number } | "stopped" | null {
   // TextDecoder drops a leading byte order mark before JSON.parse; so does this scan.
   const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
@@ -63,7 +65,7 @@ function scanMembers(
       offset = skipWhitespace(bytes, keyEnd);
       if (bytes[offset] !== 0x3a) return null;
       const valueStart = skipWhitespace(bytes, offset + 1);
-      const valueEnd = skipValue(bytes, valueStart, stack);
+      const valueEnd = skipValue(bytes, valueStart, stack, ownKeys);
       if (valueEnd < 0) return null;
       if (!visit(keyStart, keyEnd, valueStart, valueEnd)) return "stopped";
       offset = skipWhitespace(bytes, valueEnd);
@@ -181,8 +183,19 @@ function skipKey(bytes: Uint8Array, start: number): number {
   return bytes[colon] === 0x3a ? skipWhitespace(bytes, colon + 1) : -1;
 }
 
-/** The offset after one complete JSON value, or -1. Iterative: nesting depth is not bounded. */
-function skipValue(bytes: Uint8Array, start: number, stack: NestingStack): number {
+/**
+ * The offset after one complete JSON value, or -1. Iterative: nesting depth is not bounded.
+ * When the value is an object, `ownKeys` gets where its first HELD_MEMBER_NAMES own keys start.
+ */
+function skipValue(
+  bytes: Uint8Array,
+  start: number,
+  stack: NestingStack,
+  ownKeys?: number[]
+): number {
+  if (ownKeys?.length) ownKeys.length = 0;
+  // Once it is 0, a key costs one comparison more than before.
+  let room = ownKeys ? HELD_MEMBER_NAMES : 0;
   let offset = start;
   while (true) {
     const byte = bytes[offset];
@@ -191,6 +204,10 @@ function skipValue(bytes: Uint8Array, start: number, stack: NestingStack): numbe
       offset = skipWhitespace(bytes, offset + 1);
       if (bytes[offset] !== closer) {
         stack.push(byte === 0x7b);
+        if (room !== 0 && byte === 0x7b && stack.depth === 1) {
+          ownKeys!.push(offset);
+          room--;
+        }
         offset = byte === 0x7b ? skipKey(bytes, offset) : offset;
         if (offset < 0) return -1;
         continue;
@@ -219,12 +236,42 @@ function skipValue(bytes: Uint8Array, start: number, stack: NestingStack): numbe
       }
       if (bytes[offset] !== 0x2c) return -1;
       offset = skipWhitespace(bytes, offset + 1);
-      if (closer === 0x7d) offset = skipKey(bytes, offset);
+      if (closer === 0x7d) {
+        if (room !== 0 && stack.depth === 1) {
+          ownKeys!.push(offset);
+          room--;
+        }
+        offset = skipKey(bytes, offset);
+      }
       if (offset < 0) return -1;
       break;
     }
     if (stack.depth === 0) return offset;
   }
+}
+
+/**
+ * Of an object held as bytes, the names of its first this many own members are known, each
+ * when it is at most HELD_NAME_BYTES as sent: enough for the names a reason gives (a speech
+ * edit has at most five members), at a bounded cost. A name of at most 32 bytes costs less
+ * heap than the 96 bytes AllocationEstimate charges its member for a colon and a comma (91 were
+ * measured for two-byte names of 32 bytes), so the index charge covers them. Nothing is
+ * refused: a name not recorded is only not known.
+ */
+const HELD_MEMBER_NAMES = 64;
+const HELD_NAME_BYTES = 32;
+const NO_NAMES: readonly string[] = Object.freeze([]);
+
+/** The names of a held object's own members, as JSON.parse reads them, from where they start. */
+function ownMemberNames(bytes: Uint8Array, ownKeys: readonly number[]): readonly string[] {
+  const names: string[] = [];
+  for (const start of ownKeys) {
+    // A key that does not close within the bound is not read further.
+    const window = bytes.subarray(start, start + HELD_NAME_BYTES + 2);
+    const end = skipString(window, 0);
+    if (end > 0) names.push(decodeKey(window, 0, end));
+  }
+  return Object.freeze(names);
 }
 
 function decodeKey(bytes: Uint8Array, start: number, end: number): string {
@@ -258,23 +305,30 @@ const JSON_TYPES: Record<string, RawJsonValue["type"]> = {
 
 /**
  * A top-level value the hub forwards as received and never decodes. Request filters may
- * remove it or replace it whole; nothing can look inside it. Copying, listing, serializing or
- * changing it throws, so a code path that does not know it cannot lose or corrupt it.
+ * remove it or replace it whole; nothing can look inside it but, of an object, the names of
+ * its own members. Copying, listing, serializing or changing it throws, so a code path that
+ * does not know it cannot lose or corrupt it.
  */
 export class RawJsonValue {
   readonly type: "object" | "array" | "string" | "number" | "boolean" | "null";
 
   private constructor(
     first: number,
-    readonly byteLength: number
+    readonly byteLength: number,
+    /**
+     * Of an object, the names of its first own members (HELD_MEMBER_NAMES, each at most
+     * HELD_NAME_BYTES as sent), as JSON.parse reads them; nothing of their values. A name not
+     * here may still be one of its members.
+     */
+    readonly memberNames: readonly string[]
   ) {
     this.type = JSON_TYPES[String.fromCharCode(first)] ?? "number";
     Object.freeze(this);
   }
 
   /** @internal Created only by RawJsonBody. */
-  static of(first: number, byteLength: number): RawJsonValue {
-    return new Proxy(new RawJsonValue(first, byteLength), OPAQUE);
+  static of(first: number, byteLength: number, memberNames: readonly string[]): RawJsonValue {
+    return new Proxy(new RawJsonValue(first, byteLength, memberNames), OPAQUE);
   }
 
   toJSON(): never {
@@ -362,19 +416,25 @@ export class RawJsonBody {
     const keys = new Set<string>();
     const spans: number[] = [];
     const held = new Map<number, RawJsonValue>();
-    const scanned = scanMembers(bytes, (keyStart, keyEnd, valueStart, valueEnd) => {
-      const key = decodeKey(bytes, keyStart, keyEnd);
-      // The first repeat ends the scan. One key sent millions of times gzips to kilobytes; none
-      // of it is indexed.
-      if (keys.has(key)) return false;
-      const size = valueEnd - valueStart;
-      if (size > FORWARD_AS_RECEIVED_BYTES && !read.has(key)) {
-        held.set(keys.size, RawJsonValue.of(bytes[valueStart], size));
-      }
-      keys.add(key);
-      spans.push(keyStart, valueStart, valueEnd);
-      return true;
-    });
+    const ownKeys: number[] = [];
+    const scanned = scanMembers(
+      bytes,
+      (keyStart, keyEnd, valueStart, valueEnd) => {
+        const key = decodeKey(bytes, keyStart, keyEnd);
+        // The first repeat ends the scan. One key sent millions of times gzips to kilobytes;
+        // none of it is indexed.
+        if (keys.has(key)) return false;
+        const size = valueEnd - valueStart;
+        if (size > FORWARD_AS_RECEIVED_BYTES && !read.has(key)) {
+          const names = ownKeys.length ? ownMemberNames(bytes, ownKeys) : NO_NAMES;
+          held.set(keys.size, RawJsonValue.of(bytes[valueStart], size, names));
+        }
+        keys.add(key);
+        spans.push(keyStart, valueStart, valueEnd);
+        return true;
+      },
+      ownKeys
+    );
     if (scanned === "stopped") return "duplicate_key";
     if (!scanned) return "not_json_object";
     return new RawJsonBody(bytes, scanned.start, scanned.close, keys, spans, held);

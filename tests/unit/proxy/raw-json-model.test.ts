@@ -298,6 +298,34 @@ describe("RawJsonBody", () => {
     }
   });
 
+  it("knows the names of a held object's own members, as JSON.parse reads them, and nothing else", () => {
+    const audio = JSON.stringify("A".repeat(70_000));
+    const text =
+      `{"model":"m","edit":{"audio":${audio},"bef\\u006fre":"x","\ufeffafter":"y",` +
+      `"nested":{"inner":1},"list":[{"deep":1}]},"references":[{"audio":${audio},"text":"t"}],` +
+      `"ref_audio":${audio}}`;
+    const message = body(text).message();
+    const edit = message.edit as RawJsonValue;
+    expect(edit.memberNames).toEqual(Object.keys(JSON.parse(text).edit));
+    expect(Object.isFrozen(edit.memberNames)).toBe(true);
+    expect((message.references as RawJsonValue).memberNames).toEqual([]);
+    expect((message.ref_audio as RawJsonValue).memberNames).toEqual([]);
+  });
+
+  it("knows the first 64 names of a held object, each of at most 32 bytes as sent", () => {
+    const members = Array.from({ length: 200_000 }, (_, index) => `"k${index}":0`).join(",");
+    const longest = "n".repeat(32);
+    const named =
+      `{"${longest}":0,"${longest}n":0,"${"\\u006e".repeat(6)}":0,"a\\u0062":0,` +
+      `"pad":${JSON.stringify("p".repeat(70_000))}}`;
+    const message = body(`{"huge":{${members}},"named":${named}}`).message();
+    expect((message.huge as RawJsonValue).memberNames).toEqual(
+      Array.from({ length: 64 }, (_, index) => `k${index}`)
+    );
+    // Six escapes are 36 bytes as sent, though they read as six letters.
+    expect((message.named as RawJsonValue).memberNames).toEqual([longest, "ab", "pad"]);
+  });
+
   it("stops at the first repeated field, and indexes nothing past it", () => {
     // Had the scan gone on, the unterminated tail would make this malformed JSON.
     const repeats = '"a":0,'.repeat(100_000);
