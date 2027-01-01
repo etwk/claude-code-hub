@@ -97,5 +97,5 @@ export async function syncMusic(job: VideoJob, data: Record<string, unknown>) {
 export async function refreshMusic(provider: Provider, job: VideoJob, signal: AbortSignal) {
   if (!job.upstreamId) invalid();
   const response = await fetchVideo(provider, `/v1/music/${job.upstreamId}`, { signal }, "music");
-  return syncMusic(job, await readVideoJson(response, "music"));
+  return syncMusic(job, await readVideoJson(response, provider, "music"));
 }

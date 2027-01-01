@@ -7,6 +7,7 @@ describe("ProxyErrorHandler.handle - session id on errors", () => {
     const session = {
       sessionId: "s_123",
       messageContext: null,
+      request: { message: {} },
       startTime: Date.now(),
       getProviderChain: () => [],
       getCurrentModel: () => null,
@@ -28,6 +29,7 @@ describe("ProxyErrorHandler.handle - session id on errors", () => {
     const session = {
       sessionId: "s_123",
       messageContext: null,
+      request: { message: {} },
       startTime: Date.now(),
       getProviderChain: () => [],
       getCurrentModel: () => null,
@@ -64,6 +66,7 @@ describe("ProxyErrorHandler.handle - session id on errors", () => {
     const session = {
       sessionId: "s_123",
       messageContext: null,
+      request: { message: {} },
       startTime: Date.now(),
       getProviderChain: () => [],
       getCurrentModel: () => null,

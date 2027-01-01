@@ -64,7 +64,7 @@ async function discover<T>(
 ) {
   const path = `/v1/models/${encodeURIComponent(model)}`;
   const response = await fetchVideo(provider, path, { method: "GET", signal }, kind);
-  const data = await readVideoJson(response, kind);
+  const data = await readVideoJson(response, provider, kind);
   if (data.object !== "model" || data.id !== model) throw invalidVideoResponse(kind);
   return read(data);
 }

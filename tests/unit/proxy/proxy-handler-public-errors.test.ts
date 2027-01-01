@@ -22,6 +22,8 @@ const boundary = vi.hoisted(() => ({
   loadSettings: vi.fn<() => Promise<ProxySettingsFixture>>(),
   // 进程缓存中的当前设置对象；只有与之相同的读取结果才会同步到内存准入开关。
   processCache: { current: null as ProxySettingsFixture | null },
+  recordGuardRefusal: vi.fn(),
+  recordIntakeRefusal: vi.fn(),
   recordLocalCapacityRejection: vi.fn(),
   recordPreAuthLocalCapacityRejection: vi.fn(),
   runGuards: vi.fn<(session: ProxySession) => Promise<Response | null>>(),
@@ -62,7 +64,9 @@ vi.mock("@/app/v1/_lib/proxy/errors", async (importOriginal) => ({
   getErrorOverrideAsync: boundary.getErrorOverride,
 }));
 
-vi.mock("@/app/v1/_lib/proxy/local-capacity-log", () => ({
+vi.mock("@/app/v1/_lib/proxy/refusal-log", () => ({
+  recordGuardRefusal: boundary.recordGuardRefusal,
+  recordIntakeRefusal: boundary.recordIntakeRefusal,
   recordLocalCapacityRejection: boundary.recordLocalCapacityRejection,
   recordPreAuthLocalCapacityRejection: boundary.recordPreAuthLocalCapacityRejection,
 }));
@@ -123,6 +127,8 @@ describe("handleProxyRequest public error behavior", () => {
     boundary.getErrorOverride.mockReset();
     boundary.endRequest.mockReset();
     boundary.updateMessageRequestDetailsDurably.mockReset();
+    boundary.recordGuardRefusal.mockReset();
+    boundary.recordIntakeRefusal.mockReset();
     boundary.recordLocalCapacityRejection.mockReset();
     boundary.recordPreAuthLocalCapacityRejection.mockReset();
     boundary.recordLocalCapacityRejection.mockResolvedValue(true);
@@ -173,6 +179,8 @@ describe("handleProxyRequest public error behavior", () => {
         expect((await response.json()).error).toBeDefined();
       }
       expect(getRequestMemoryLifetimeStats().active).toBe(before);
+      expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
+      expect(boundary.recordIntakeRefusal).not.toHaveBeenCalled();
     }
   );
 
@@ -204,6 +212,8 @@ describe("handleProxyRequest public error behavior", () => {
       "session-forward-error"
     );
     expect(boundary.releaseConcurrentCounts).toHaveBeenCalledOnce();
+    // A failure after forwarding started is the provider's, not a refusal of the gateway.
+    expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
   });
 
   it("returns a public ProxyError response when request decoding fails before session creation", async () => {
@@ -224,6 +234,13 @@ describe("handleProxyRequest public error behavior", () => {
     expect(body.error.message).toContain("Failed to decode 'gzip' request body");
     expect(boundary.runGuards).not.toHaveBeenCalled();
     expect(boundary.releaseConcurrentCounts).not.toHaveBeenCalled();
+    // Refused while read: recorded with the reply the caller got.
+    expect(boundary.recordIntakeRefusal).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Context),
+      expect.objectContaining({ status: 400 }),
+      expect.any(Number)
+    );
+    expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
   });
 
   it("hides an unknown failure that occurs before session creation", async () => {
@@ -250,6 +267,38 @@ describe("handleProxyRequest public error behavior", () => {
     });
     expect(boundary.runGuards).not.toHaveBeenCalled();
     expect(boundary.releaseConcurrentCounts).not.toHaveBeenCalled();
+    expect(boundary.recordIntakeRefusal).toHaveBeenCalledExactlyOnceWith(
+      expect.any(Context),
+      expect.objectContaining({ status: 500 }),
+      expect.any(Number)
+    );
+  });
+
+  it("records a guard's refusal, thrown or returned, made before the usage row exists", async () => {
+    const request = () =>
+      new Request("http://localhost/v1/messages", {
+        method: "POST",
+        body: JSON.stringify({ model: "claude-test", messages: [] }),
+      });
+    boundary.runGuards.mockResolvedValueOnce(
+      Response.json({ error: { message: "Model is not allowed" } }, { status: 400 })
+    );
+    const returned = await handleProxyRequest(new Context(request()));
+    boundary.runGuards.mockRejectedValueOnce(new ProxyError("Key is disabled", 401));
+    const thrown = await handleProxyRequest(new Context(request()));
+    // A replay of an earlier failed reply is served, not refused.
+    boundary.runGuards.mockResolvedValueOnce(
+      new Response("data: {}\n\n", { status: 502, headers: { "x-cch-replay": "completed" } })
+    );
+    const replayed = await handleProxyRequest(new Context(request()));
+
+    expect([returned.status, thrown.status, replayed.status]).toEqual([400, 401, 502]);
+    // Each is recorded with the reply its caller got.
+    const recorded = boundary.recordGuardRefusal.mock.calls.map(([, response]) => response);
+    expect(recorded.map((response) => response.status)).toEqual([400, 401]);
+    expect(await recorded[1].json()).toEqual(await thrown.json());
+    expect(boundary.recordIntakeRefusal).not.toHaveBeenCalled();
+    expect(boundary.send).not.toHaveBeenCalled();
   });
 
   it("本地过载保留 429 与 Retry-After，不能变成供应商错误", async () => {
@@ -289,6 +338,7 @@ describe("handleProxyRequest public error behavior", () => {
     expect((await response.json()).error.code).toBe("local_capacity_exceeded");
     expect(boundary.updateMessageRequestDetailsDurably).toHaveBeenCalledOnce();
     expect(boundary.recordLocalCapacityRejection).not.toHaveBeenCalled();
+    expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
     expect(boundary.endRequest).toHaveBeenCalledExactlyOnceWith(9, 17);
     expect(close).toHaveBeenCalledOnce();
   });
@@ -325,6 +375,8 @@ describe("handleProxyRequest public error behavior", () => {
       })
     );
     expect(boundary.recordPreAuthLocalCapacityRejection).not.toHaveBeenCalled();
+    // Local capacity keeps its own record.
+    expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
   });
 
   it("未认证的本地过载不写库", async () => {

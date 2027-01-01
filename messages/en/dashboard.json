@@ -252,6 +252,7 @@
         "type": "Blocking Type",
         "sensitiveWord": "Sensitive Word Blocking",
         "localCapacity": "Local Capacity Exhausted",
+        "requestIntake": "Refused While Reading the Request",
         "word": "Sensitive Word",
         "matchType": "Match Type",
         "matchTypeContains": "Contains Match",

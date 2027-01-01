@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { Context } from "hono";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,6 +17,10 @@ vi.mock("@/repository/key", () => ({
   validateApiKeyAndGetUser: boundary.validateApiKeyAndGetUser,
 }));
 
+vi.mock("@/lib/ip", () => ({
+  getClientIpWithFreshSettings: vi.fn(async () => "192.0.2.7"),
+}));
+
 vi.mock("@/lib/logger", () => ({
   logger: {
     debug: vi.fn(),
@@ -28,10 +33,14 @@ vi.mock("@/lib/logger", () => ({
 
 import {
   LOCAL_CAPACITY_BLOCKED_BY,
+  REQUEST_INTAKE_BLOCKED_BY,
+  recordGuardRefusal,
+  recordIntakeRefusal,
   recordLocalCapacityRejection,
   recordPreAuthLocalCapacityRejection,
   resetLocalCapacityLogThrottleForTests,
-} from "@/app/v1/_lib/proxy/local-capacity-log";
+} from "@/app/v1/_lib/proxy/refusal-log";
+import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 
 const MESSAGE = "Local request capacity exhausted; retry later.";
 
@@ -256,5 +265,154 @@ describe("本地容量 429 落库", () => {
     ).resolves.toBe(false);
     expect(boundary.error).toHaveBeenCalledOnce();
     expect(boundary.values).not.toHaveBeenCalled();
+  });
+});
+
+describe("a refusal made before the request has a usage row", () => {
+  const BODY = "a body the record must never hold";
+  const REASON = "Request body is larger than 55 MB.";
+  const tooLarge = () =>
+    Response.json({ error: { message: REASON, type: "invalid_request_error" } }, { status: 413 });
+  const speech = (headers: Record<string, string> = {}, query = "") =>
+    new Context(
+      new Request(`http://localhost/v1/audio/speech${query}`, {
+        method: "POST",
+        headers: { "content-length": "57671680", ...headers },
+        body: BODY,
+      })
+    );
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    resetLocalCapacityLogThrottleForTests();
+    boundary.values.mockReset();
+    boundary.values.mockResolvedValue(undefined);
+    boundary.validateApiKeyAndGetUser.mockReset();
+    boundary.validateApiKeyAndGetUser.mockResolvedValue({ user: { id: 42 }, key: { id: 7 } });
+    boundary.warn.mockReset();
+    boundary.error.mockReset();
+  });
+
+  afterEach(() => vi.useRealTimers());
+
+  it("while it was read: a line, and a blocked row for the key's owner, never the body", async () => {
+    const response = tooLarge();
+    const logged = await recordIntakeRefusal(
+      speech({ authorization: "Bearer sk-pre", "user-agent": "speech-client/1" }),
+      response,
+      Date.now() - 1_500
+    );
+    expect(logged).toBe(true);
+    expect(boundary.warn).toHaveBeenCalledExactlyOnceWith(
+      "[Refusal] Request refused while it was read",
+      {
+        stage: "intake",
+        method: "POST",
+        route: "/v1/audio/speech",
+        status: 413,
+        reason: REASON,
+        contentLength: "57671680",
+        clientIp: "192.0.2.7",
+        userId: 42,
+        keyId: 7,
+      }
+    );
+    expect(boundary.values).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        providerId: 0,
+        userId: 42,
+        key: "sk-pre",
+        endpoint: "/v1/audio/speech",
+        userAgent: "speech-client/1",
+        statusCode: 413,
+        durationMs: 1_500,
+        costUsd: "0",
+        blockedBy: REQUEST_INTAKE_BLOCKED_BY,
+        errorMessage: REASON,
+      })
+    );
+    expect(JSON.parse(boundary.values.mock.calls[0][0].blockedReason)).toEqual({
+      stage: "intake",
+      contentLength: "57671680",
+      suppressedSinceLastRow: 0,
+    });
+    expect(JSON.stringify([boundary.values.mock.calls, boundary.warn.mock.calls])).not.toContain(
+      BODY
+    );
+    // The caller still reads the whole reply.
+    expect((await response.json()).error.message).toBe(REASON);
+  });
+
+  it("finds a key sent as ?key= the way the auth guard does", async () => {
+    await recordIntakeRefusal(speech({}, "?key=sk-query"), tooLarge(), Date.now());
+    expect(boundary.validateApiKeyAndGetUser).toHaveBeenCalledExactlyOnceWith("sk-query");
+    expect(boundary.values).toHaveBeenCalledOnce();
+  });
+
+  it("without a valid key: a line naming the address, and no row", async () => {
+    boundary.validateApiKeyAndGetUser.mockResolvedValue(null);
+    for (const headers of [{}, { "x-api-key": "sk-unknown" }]) {
+      expect(await recordIntakeRefusal(speech(headers), tooLarge(), Date.now())).toBe(false);
+    }
+    expect(boundary.validateApiKeyAndGetUser).toHaveBeenCalledExactlyOnceWith("sk-unknown");
+    expect(boundary.values).not.toHaveBeenCalled();
+    expect(boundary.warn.mock.calls.map(([, fields]) => fields)).toEqual([
+      expect.objectContaining({ clientIp: "192.0.2.7", userId: null, status: 413 }),
+      expect.objectContaining({ clientIp: "192.0.2.7", userId: null, status: 413 }),
+    ]);
+  });
+
+  it("a key refused again within the window: one row, every line still names its owner", async () => {
+    const again = () =>
+      recordIntakeRefusal(speech({ "x-api-key": "sk-loop" }), tooLarge(), Date.now());
+    expect(await again()).toBe(true);
+    expect(await again()).toBe(false);
+    expect(await again()).toBe(false);
+    expect(boundary.validateApiKeyAndGetUser).toHaveBeenCalledOnce();
+    expect(boundary.values).toHaveBeenCalledOnce();
+    expect(boundary.warn.mock.calls.map(([, fields]) => fields.userId)).toEqual([42, 42, 42]);
+
+    // A capacity refusal of the same key is its own kind: it is not suppressed by the other.
+    expect(
+      await recordLocalCapacityRejection({
+        userId: 42,
+        apiKey: "sk-loop",
+        stage: "pipeline",
+        errorMessage: MESSAGE,
+      })
+    ).toBe(true);
+
+    vi.advanceTimersByTime(10_000);
+    expect(await again()).toBe(true);
+    expect(JSON.parse(boundary.values.mock.calls[2][0].blockedReason).suppressedSinceLastRow).toBe(
+      2
+    );
+  });
+
+  it("by a guard: a line with the caller the session knows, and no row", async () => {
+    const session = {
+      method: "POST",
+      requestUrl: new URL("http://localhost/v1/audio/speech?key=sk-secret"),
+      headers: new Headers({ "content-length": "120" }),
+      clientIp: "198.51.100.4",
+      authState: { user: { id: 42 }, key: { id: 7 } },
+    } as unknown as ProxySession;
+    const response = Response.json({ error: { message: "Model is not allowed" } }, { status: 400 });
+    await recordGuardRefusal(session, response);
+    expect(boundary.warn).toHaveBeenCalledExactlyOnceWith("[Refusal] Request refused by a guard", {
+      stage: "guard",
+      method: "POST",
+      route: "/v1/audio/speech",
+      status: 400,
+      reason: "Model is not allowed",
+      contentLength: "120",
+      clientIp: "198.51.100.4",
+      userId: 42,
+      keyId: 7,
+    });
+    expect(JSON.stringify(boundary.warn.mock.calls)).not.toContain("sk-secret");
+    expect(boundary.values).not.toHaveBeenCalled();
+    expect((await response.json()).error.message).toBe("Model is not allowed");
   });
 });

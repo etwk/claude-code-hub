@@ -118,7 +118,7 @@ async function submit(actor: VideoActor, request: Request) {
         "idempotency-key": id,
       },
     });
-    const data = await readVideoJson(response).catch((error: unknown) => {
+    const data = await readVideoJson(response, actor.provider).catch((error: unknown) => {
       refused =
         error instanceof VideoError &&
         ([400, 411, 413, 415, 422, 429].includes(error.status) ||
@@ -204,7 +204,7 @@ async function cancelVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal
     method: "POST",
     signal,
   });
-  const data = await readVideoJson(response).catch(rethrowCancelRefusal("video"));
+  const data = await readVideoJson(response, actor.provider).catch(rethrowCancelRefusal("video"));
   if (!isCancelledVideo(data)) throw invalidVideoResponse();
   return json(await syncVideo(job, data));
 }
@@ -228,7 +228,7 @@ async function deleteVideo(actor: VideoActor, job: VideoJob, signal: AbortSignal
       method: "DELETE",
       signal,
     });
-    const deleted = await readVideoJson(result);
+    const deleted = await readVideoJson(result, actor.provider);
     if (deleted.id !== locked.upstreamId || deleted.deleted !== true) throw invalidVideoResponse();
     await removeJob(locked);
     return json({ id: job.id, object: "video.deleted", deleted: true });

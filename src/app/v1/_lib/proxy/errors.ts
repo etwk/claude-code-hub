@@ -25,9 +25,27 @@ export const ALL_PROVIDERS_UNAVAILABLE_MESSAGE =
 /** Client message for failures that are not Error instances. */
 export const UNKNOWN_PROXY_ERROR_MESSAGE = "An unknown error occurred while proxying the request.";
 
-// What ProxyError.readReason reads of an upstream error reply, and keeps of the reason in it.
+// What ProxyError.readReason reads of an upstream error reply.
 const REASON_REPLY_BYTES = 64 * 1024;
-const REASON_CHARS = 500;
+
+/**
+ * The most of an upstream's reason that is kept, and relayed to the caller. A reason is a
+ * sentence or two: the longest a served backend gives is 276 characters, and this leaves room
+ * for a provider that says more, while a reply that fills it is an echo, not a reason.
+ */
+const MAX_REASON_CHARS = 500;
+
+/** A reason cut to MAX_REASON_CHARS, the cut marked with an ellipsis. */
+export function boundReason(text: string): string {
+  return text.length > MAX_REASON_CHARS
+    ? `${text.slice(0, MAX_REASON_CHARS - 3).trimEnd()}...`
+    : text;
+}
+
+/** OpenAI's convention: `x-should-retry: false` says asking again would be refused again. */
+function saysDoNotRetry(headers: Headers): boolean {
+  return headers.get("x-should-retry")?.trim().toLowerCase() === "false";
+}
 
 export class ProxyError extends Error {
   public readonly isLocalAbort: boolean;
@@ -81,6 +99,12 @@ export class ProxyError extends Error {
        * 仅供标准客户端错误响应在系统开关允许时使用，不进入详细日志/规则匹配。
        */
       safeClientMessageCandidate?: string;
+
+      /** Only the reason was kept of the reply (see fromUpstreamResponse "reason"). */
+      reasonOnly?: boolean;
+
+      /** The upstream said, with `x-should-retry: false`, that asking again would not help. */
+      shouldRetry?: false;
     },
     isLocalAbort: boolean = false
   ) {
@@ -102,13 +126,14 @@ export class ProxyError extends Error {
     response: Response,
     provider: { id: number; name: string },
     /**
-     * What to keep of the reply. "reason" is for a reply that may echo an upload: only the
-     * reason it gives, when it is a short JSON error. "nothing" is for one that may be raw media.
+     * What to keep of the reply. "reason" is for a reply that may echo an upload or be raw
+     * media: only the reason it gives, when it is a short JSON error.
      */
-    keep: "all" | "reason" | "nothing" = "all"
+    keep: "all" | "reason" = "all"
   ): Promise<ProxyError> {
-    if (keep !== "all") {
-      const reason = keep === "reason" ? await ProxyError.readReason(response) : null;
+    const doNotRetry = saysDoNotRetry(response.headers) ? { shouldRetry: false as const } : {};
+    if (keep === "reason") {
+      const reason = await ProxyError.readReason(response);
       void response.body?.cancel().catch(() => undefined);
       return new ProxyError(
         reason?.message ?? `Provider returned HTTP ${response.status}`,
@@ -119,6 +144,8 @@ export class ProxyError extends Error {
           providerName: provider.name,
           requestId: ProxyError.extractRequestIdFromHeaders(response.headers),
           ...(reason?.client ? { safeClientMessageCandidate: reason.client } : {}),
+          reasonOnly: true,
+          ...doNotRetry,
         }
       );
     }
@@ -178,17 +205,20 @@ export class ProxyError extends Error {
             rawBodyTruncated,
           }
         : {}),
+      ...doNotRetry,
     });
   }
 
   /**
    * The reason a JSON error reply gives, and nothing else of it. A reason is a sentence, so a
-   * reply past REASON_REPLY_BYTES is left unread: what fills one is an echo of the request.
+   * reply past REASON_REPLY_BYTES is left unread: what fills one is an echo of the request. A
+   * reply that does not say it is JSON is not read at all: it may be media that never ends.
    * `client` is the reason as the upstream worded it, before the error type is put in front.
    */
   private static async readReason(
     response: Response
   ): Promise<{ message: string; client?: string } | null> {
+    if (!isJsonResponseContentType(response.headers.get("content-type"))) return null;
     const reader = response.body?.getReader();
     if (!reader) return null;
     const chunks: Uint8Array[] = [];
@@ -215,11 +245,9 @@ export class ProxyError extends Error {
     const error = (parsed as { error?: unknown } | null)?.error;
     const worded =
       typeof error === "string" ? error : (error as { message?: unknown } | null)?.message;
-    const bounded = (text: string) =>
-      text.length > REASON_CHARS ? `${text.slice(0, REASON_CHARS)}...` : text;
     return {
-      message: bounded(message),
-      ...(typeof worded === "string" && worded.trim() ? { client: bounded(worded) } : {}),
+      message: boundReason(message),
+      ...(typeof worded === "string" && worded.trim() ? { client: boundReason(worded) } : {}),
     };
   }
 
@@ -843,8 +871,12 @@ export function isRetryableUpstreamStorageCapacityError(error: Error): boolean {
  * - Upstream storage-capacity 400 can also recover on retry.
  * - Other 4xx statuses (400, 401, 402, 403, 404, 413, 415, 422, etc.) will not succeed by resending
  *   the identical unmodified request to the same provider; skip same-provider retry and fail over.
+ * - Nothing is asked again of an upstream that said `x-should-retry: false`.
  */
 export function isRetryableSameProviderHttpError(error: ProxyError): boolean {
+  if (error.upstreamError?.shouldRetry === false) {
+    return false;
+  }
   const status = error.statusCode;
   if (status >= 500) {
     return true;

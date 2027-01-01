@@ -38,6 +38,7 @@ function createSession(): any {
   return {
     sessionId: "s_passthrough",
     messageContext: null,
+    request: { message: {} },
     startTime: Date.now(),
     getProviderChain: () => [],
     getCurrentModel: () => null,

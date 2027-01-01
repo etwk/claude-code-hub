@@ -40,6 +40,20 @@ function proxyHeaders(req) {
 // reserved x-cch-* markers, cookies or hop-by-hop headers enter the proxy.
 const LOOPBACK_OPTIONS = { redirect: "error", cache: "no-store" };
 
+// The reply is the gateway's own error, whose message is already worded for the caller.
+async function refusalReason(res) {
+  if (!/^application\/json(?:;|$)/i.test(res.headers.get("content-type") ?? "")) {
+    await res.body?.cancel();
+    return null;
+  }
+  try {
+    const message = (await res.json())?.error?.message;
+    return typeof message === "string" && message.trim() ? message : null;
+  } catch {
+    return null;
+  }
+}
+
 async function streamSpeech(base, headers, body, onAudio, signal) {
   const res = await fetch(`${base}/v1/audio/speech`, {
     ...LOOPBACK_OPTIONS,
@@ -49,10 +63,11 @@ async function streamSpeech(base, headers, body, onAudio, signal) {
     signal: AbortSignal.any([signal, AbortSignal.timeout(180_000)]),
   });
   if (res.status !== 200 || !/^audio\/pcm(?:;|$)/i.test(res.headers.get("content-type")) || !res.body) {
-    await res.body?.cancel();
     if (res.status >= 400 && res.status < 500) {
-      throw new SpeechProtocolError(`Speech request rejected (HTTP ${res.status}).`);
+      const reason = await refusalReason(res);
+      throw new SpeechProtocolError(reason ?? `Speech request rejected (HTTP ${res.status}).`);
     }
+    await res.body?.cancel();
     throw new Error("Speech unavailable");
   }
 

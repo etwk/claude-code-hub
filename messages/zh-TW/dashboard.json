@@ -252,6 +252,7 @@
         "type": "攔截類型",
         "sensitiveWord": "敏感詞攔截",
         "localCapacity": "本地處理容量不足",
+        "requestIntake": "讀取請求時拒絕",
         "word": "敏感詞",
         "matchType": "匹配類型",
         "matchTypeContains": "包含比對",

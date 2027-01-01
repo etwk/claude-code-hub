@@ -2,7 +2,7 @@ import {
   detectUpstreamErrorFromSseOrJsonText,
   sanitizeErrorTextForDetail,
 } from "@/lib/utils/upstream-error-detection";
-import { ALL_PROVIDERS_UNAVAILABLE_MESSAGE } from "./errors";
+import { ALL_PROVIDERS_UNAVAILABLE_MESSAGE, boundReason } from "./errors";
 
 export interface DeriveClientSafeUpstreamErrorMessageInput {
   rawText?: string;
@@ -10,10 +10,15 @@ export interface DeriveClientSafeUpstreamErrorMessageInput {
   candidateMessages?: Array<string | undefined | null>;
   providerName?: string | null;
   forbiddenProviderLabels?: string[];
+  /**
+   * The body the caller sent. A host-shaped token that is exactly a path of it, such as
+   * `edit.after`, is the caller's own field name and not a host, so it is kept.
+   */
+  requestBody?: unknown;
 }
 
-const MAX_CLIENT_ERROR_MESSAGE_CHARS = 240;
-const ELLIPSIS = "...";
+// Stands for what a redaction removed, until the spaces and punctuation around it are tidied.
+const REMOVED = "\uE000";
 const DEFAULT_FORBIDDEN_PROVIDER_LABELS = [
   "anthropic",
   "openai",
@@ -60,8 +65,9 @@ const MODEL_IDENTIFIER_RE = new RegExp(
 const INTERNAL_LABEL_RE =
   /\b(?:gateway|proxy|provider|vendor|region|shard|cluster|internal|router|route|endpoint|node|alpha|beta)(?:[-_./][\w.-]{2,}|:\d{2,5}(?:\/[^\s"'<>]*)?)\b/giu;
 const IPV4_RE = /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b/g;
+// A bracketed IPv6 literal holds a colon: `[0]` is an index, not an address.
 const IPV6_RE =
-  /(?:\[[0-9a-fA-F:]+\](?::\d{2,5})?|(?:\b[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b)/g;
+  /(?:\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:]+\](?::\d{2,5})?|(?:\b[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b)/g;
 const REQUEST_ID_RE =
   /\b(?:request[_ -]?id|x-request-id|req(?:uest)?[_ -]?id|trace[_ -]?id|cf-ray)\b\s*[:=]?\s*[A-Za-z0-9._:-]{3,}\b/giu;
 const REQUEST_ID_TOKEN_RE = /\b(?:req|msg|chatcmpl|run|trace)_[A-Za-z0-9._-]{3,}\b/giu;
@@ -77,7 +83,7 @@ const HOSTLIKE_TEST_RE =
   /(?<![\w-]|\.[a-z0-9_-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,}|xn--[a-z0-9-]{2,})(?::\d{2,5})?(?:\/[^\s"'<>]*)?(?![\w-]|\.[a-z0-9_-])/iu;
 const IPV4_TEST_RE = /\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{2,5})?\b/;
 const IPV6_TEST_RE =
-  /(?:\[[0-9a-fA-F:]+\](?::\d{2,5})?|(?:\b[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b)/;
+  /(?:\[(?=[0-9a-fA-F]*:)[0-9a-fA-F:]+\](?::\d{2,5})?|(?:\b[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{1,4}\b)/;
 const REQUEST_ID_TEST_RE =
   /\b(?:request[_ -]?id|x-request-id|req(?:uest)?[_ -]?id|trace[_ -]?id|cf-ray)\b\s*[:=]?\s*[A-Za-z0-9._:-]{3,}\b/iu;
 const REQUEST_ID_TOKEN_TEST_RE = /\b(?:req|msg|chatcmpl|run|trace)_[A-Za-z0-9._-]{3,}\b/iu;
@@ -129,54 +135,132 @@ function hasForbiddenProviderLabel(
     hasForbiddenLabelInList(messageWithoutModelIdentifiers, defaultLabels)
   );
 }
-function normalizeClientMessage(text: string): string {
-  let sanitized = text.replace(URL_RE, " ").replace(DOMAIN_RE, " ").replace(HOSTLIKE_RE, " ");
-  sanitized = sanitizeErrorTextForDetail(sanitized);
+const FIELD_PATH_RE = /^[\w-]+(?:\.[\w-]+|\[\d+\])+$/u;
+const FIELD_PATH_SEGMENT_RE = /([\w-]+)|\[(\d+)\]/gu;
+// A host or an address that goes on past a field-shaped token: then it is not a field.
+const GOES_ON_BEFORE_RE = /[\w.\-[\]@:/]/u;
+const GOES_ON_AFTER_RE = /^(?:[\w\-[@/]|\.[\w-]|:\d)/u;
 
-  sanitized = sanitized
-    .replace(URL_RE, " ")
-    .replace(DOMAIN_RE, " ")
-    .replace(HOSTLIKE_RE, " ")
-    .replace(IPV4_RE, " ")
-    .replace(IPV6_RE, " ")
-    .replace(REQUEST_ID_RE, " ")
-    .replace(REQUEST_ID_TOKEN_RE, " ")
-    .replace(INTERNAL_LABEL_RE, " ")
-    .replace(KEY_VALUE_RE, " ")
-    .replace(/\(\s*\)|\[\s*\]/g, " ")
-    .replace(/\b(?:request[_ -]?id|x-request-id|trace[_ -]?id)\b\s*[:=]?\s*$/giu, " ")
-    .replace(/\s+\b(?:at|from|for|with|see)\b\s*(?:[,.;:，。；：]|$)/giu, " ")
-    .replace(/\s*[,;，；]\s*/g, ", ")
-    .replace(/\s*[:：]\s*$/u, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  sanitized = sanitized.replace(/^(?:error|message)\s*[:：]\s*/iu, "").trim();
-  if (sanitized.length > MAX_CLIENT_ERROR_MESSAGE_CHARS) {
-    const budget = MAX_CLIENT_ERROR_MESSAGE_CHARS - ELLIPSIS.length;
-    sanitized = `${sanitized.slice(0, budget).trim()}${ELLIPSIS}`;
+/**
+ * Whether the host-shaped `token` found at `offset` of `text` is a whole dotted or indexed
+ * path of the caller's own body, from its top: `edit.after` when the body holds `edit.after`,
+ * `messages.0.content` when it holds that element. Every segment must be there, so the caller
+ * is told nothing it did not write; anything around it that would make it part of a longer
+ * host or address leaves it a host. Only parsed JSON is walked: a value the gateway holds
+ * unread, or any other object, says nothing of what is inside it, so a path into it is not
+ * known to be the caller's.
+ */
+function isCallerFieldPath(
+  token: string,
+  offset: number,
+  text: string,
+  requestBody: unknown
+): boolean {
+  if (!isParsedObject(requestBody) || !FIELD_PATH_RE.test(token)) return false;
+  if (
+    GOES_ON_BEFORE_RE.test(text.charAt(offset - 1)) ||
+    GOES_ON_AFTER_RE.test(text.slice(offset + token.length, offset + token.length + 2))
+  ) {
+    return false;
   }
-
-  return sanitized;
+  let node: unknown = requestBody;
+  for (const [, name, index] of token.matchAll(FIELD_PATH_SEGMENT_RE)) {
+    const key = name ?? index;
+    if (Array.isArray(node)) {
+      if (!/^\d+$/u.test(key) || Number(key) >= node.length) return false;
+    } else if (!isParsedObject(node) || !Object.hasOwn(node, key)) {
+      return false;
+    }
+    node = (node as Record<string, unknown>)[key];
+  }
+  return true;
 }
 
-function isUnsafeAfterRedaction(text: string): boolean {
+/** An object as JSON.parse builds one, with no class behind it. */
+function isParsedObject(node: unknown): node is Record<string, unknown> {
+  if (typeof node !== "object" || node === null) return false;
+  const prototype = Object.getPrototypeOf(node);
+  return prototype === Object.prototype || prototype === null;
+}
+
+// The host and label shapes a field path of the caller's body can take.
+const FIELD_SHAPED_RES = [DOMAIN_RE, HOSTLIKE_RE, INTERNAL_LABEL_RE];
+
+/** `text` with each match of `pattern` replaced, except the caller's own field paths. */
+function replaceExceptFieldPaths(
+  text: string,
+  pattern: RegExp,
+  replacement: string,
+  requestBody: unknown
+): string {
+  return text.replace(pattern, (match: string, offset: number, whole: string) =>
+    isCallerFieldPath(match, offset, whole, requestBody) ? match : replacement
+  );
+}
+
+function normalizeClientMessage(text: string, requestBody: unknown): string {
+  const remove = (value: string, pattern: RegExp) =>
+    FIELD_SHAPED_RES.includes(pattern)
+      ? replaceExceptFieldPaths(value, pattern, REMOVED, requestBody)
+      : value.replace(pattern, REMOVED);
+  let sanitized = [URL_RE, DOMAIN_RE, HOSTLIKE_RE].reduce(remove, text);
+  sanitized = sanitizeErrorTextForDetail(sanitized);
+  sanitized = [
+    URL_RE,
+    DOMAIN_RE,
+    HOSTLIKE_RE,
+    IPV4_RE,
+    IPV6_RE,
+    REQUEST_ID_RE,
+    REQUEST_ID_TOKEN_RE,
+    INTERNAL_LABEL_RE,
+    KEY_VALUE_RE,
+  ].reduce(remove, sanitized);
+
+  // Tidy only where something was removed; the rest stays as the upstream wrote it.
+  if (sanitized.includes(REMOVED)) {
+    sanitized = sanitized
+      .replace(/\uE000(?:\s*\uE000)+/gu, REMOVED)
+      .replace(/\(\s*\uE000\s*\)|\[\s*\uE000\s*\]/gu, REMOVED)
+      .replace(/\b(?:request[_ -]?id|x-request-id|trace[_ -]?id)\b\s*[:=]?\s*\uE000/giu, REMOVED)
+      .replace(/\uE000(?:\s*\uE000)+/gu, REMOVED)
+      .replace(/\s+\b(?:at|from|for|with|see)\b\s*\uE000\s*(?:[,.;:，。；：]|$)/giu, " ")
+      .replace(/\s*[:：]?\s*\uE000\s*$/u, "")
+      .replace(/^\s*\uE000\s*/u, "")
+      .replace(/([([])\s*\uE000\s*/gu, "$1")
+      .replace(/\s*\uE000\s*(?=[,.;:!?，。；：)\]])/gu, "")
+      .replace(/\s*\uE000\s*/gu, " ")
+      .trim();
+  }
+  return boundReason(sanitized);
+}
+
+function isUnsafeAfterRedaction(text: string, requestBody: unknown): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
-  if (!/^[\x20-\x7E]+$/.test(trimmed) || !/[A-Za-z]{2,}/.test(trimmed)) {
+  if (!/^[\x20-\x7E\t\n\r]+$/.test(trimmed) || !/[A-Za-z]{2,}/.test(trimmed)) {
     return true;
   }
+  // The caller's own field paths are not hosts: test what is left without them.
+  const probe = FIELD_SHAPED_RES.reduce(
+    (value, pattern) =>
+      value.replace(pattern, (match: string, offset: number, whole: string) =>
+        isCallerFieldPath(match, offset, whole, requestBody) ? " " : match
+      ),
+    trimmed
+  );
   if (
-    URL_TEST_RE.test(trimmed) ||
-    DOMAIN_TEST_RE.test(trimmed) ||
-    HOSTLIKE_TEST_RE.test(trimmed) ||
-    IPV4_TEST_RE.test(trimmed) ||
-    IPV6_TEST_RE.test(trimmed)
+    URL_TEST_RE.test(probe) ||
+    DOMAIN_TEST_RE.test(probe) ||
+    HOSTLIKE_TEST_RE.test(probe) ||
+    IPV4_TEST_RE.test(probe) ||
+    IPV6_TEST_RE.test(probe)
   ) {
     return true;
   }
-  if (REQUEST_ID_TEST_RE.test(trimmed) || REQUEST_ID_TOKEN_TEST_RE.test(trimmed)) return true;
-  if (INTERNAL_LABEL_TEST_RE.test(trimmed)) return true;
-  if (API_KEY_SHAPE_RE.test(trimmed)) return true;
+  if (REQUEST_ID_TEST_RE.test(probe) || REQUEST_ID_TOKEN_TEST_RE.test(probe)) return true;
+  if (INTERNAL_LABEL_TEST_RE.test(probe)) return true;
+  if (API_KEY_SHAPE_RE.test(probe)) return true;
   return false;
 }
 
@@ -204,7 +288,12 @@ export function deriveClientSafeUpstreamErrorMessage(
 
   for (const candidate of candidates) {
     const trimmed = candidate.trim();
-    if (!trimmed || INTERNAL_ONLY_RE.test(trimmed) || containsRawJsonBlob(trimmed)) {
+    if (
+      !trimmed ||
+      trimmed.includes(REMOVED) ||
+      INTERNAL_ONLY_RE.test(trimmed) ||
+      containsRawJsonBlob(trimmed)
+    ) {
       continue;
     }
     const textWithoutUrls = trimmed.replace(URL_RE, " ");
@@ -214,13 +303,13 @@ export function deriveClientSafeUpstreamErrorMessage(
       continue;
     }
 
-    const normalized = normalizeClientMessage(trimmed);
+    const normalized = normalizeClientMessage(trimmed, input.requestBody);
     if (!normalized || INTERNAL_ONLY_RE.test(normalized) || containsRawJsonBlob(normalized)) {
       continue;
     }
     if (
       hasForbiddenProviderLabel(normalized, explicitLabels, DEFAULT_FORBIDDEN_PROVIDER_LABELS) ||
-      isUnsafeAfterRedaction(normalized)
+      isUnsafeAfterRedaction(normalized, input.requestBody)
     ) {
       continue;
     }
