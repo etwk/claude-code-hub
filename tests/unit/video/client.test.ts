@@ -175,9 +175,9 @@ test("a refusal sent before the upload ends reaches the caller with the provider
     headers: { "content-length": String(declared) },
   });
   expect(response.status).toBe(413);
-  await expect(readVideoJson(response)).rejects.toMatchObject({
+  await expect(readVideoJson(response, provider)).rejects.toMatchObject({
     status: 413,
-    message: "Video provider request failed.",
+    message: "Request body is larger than 1 MB.",
   });
   await expect.poll(() => cancelled).toBe(true);
   expect(sent).toBeLessThan(declared);

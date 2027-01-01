@@ -157,6 +157,32 @@ describe("a provider's refusal", () => {
     expect((await response.json()).error.message).toBe("must be an object.");
   });
 
+  it("names a field under a value forwarded unread only where it is not host-shaped", async () => {
+    // With a recording in them, `edit` and `references` are forwarded as received: the gateway
+    // cannot see which fields they hold, so a host-shaped path into them is not kept.
+    const audio = `data:audio/wav;base64,${"A".repeat(96 * 1024)}`;
+    const held = {
+      ...speech,
+      edit: { ...speech.edit, audio },
+      references: [{ text: "One.", audio }],
+    };
+    for (const [body, reason, read] of [
+      [held, "edit.after must be a non-empty string.", "must be a non-empty string."],
+      [
+        held,
+        "references[0].audio must be a WAV data URL.",
+        "references[0].audio must be a WAV data URL.",
+      ],
+      [speech, "edit.after must be a non-empty string.", "edit.after must be a non-empty string."],
+    ] as const) {
+      const asked = backendAnswers(() => refusal(400, reason));
+      const response = await postSpeech(body);
+      expect(response.status).toBe(400);
+      expect((await response.json()).error.message).toBe(read);
+      expect(asked).toEqual(["inner.example.test", "backend.example.test"]);
+    }
+  });
+
   it("keeps hiding what the sanitizer hides for every provider", async () => {
     backendAnswers(() =>
       refusal(
