@@ -21,6 +21,7 @@ vi.mock("@/lib/logger", () => ({
   },
 }));
 
+import { RawJsonBody } from "@/app/v1/_lib/proxy/raw-json-model";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { AllocationEstimate } from "@/lib/body-store/allocation-estimate";
 import { withRequestMemoryLifetime } from "@/lib/memory/request-lifetime";
@@ -157,11 +158,12 @@ describe("解析后的请求额度按实际持有量占用", () => {
     expect(governor.snapshot().usedBytes).toBe(0);
   });
 
-  it("speech 正文按收到的字节持有：额度为正文字节加上 hub 解析的小字段", async () => {
+  it("speech 正文按收到的字节持有：额度为正文字节及其成员索引，加上 hub 解析的小字段", async () => {
     // Admission at a quarter of what parsing the whole body would reserve (8 times its bytes).
     const recording = "UklGRiQAAABXQVZF".repeat(256 * 1024);
     const governor = installGovernor(2 * recording.length);
     const text = JSON.stringify({ model: "tts", input: "Two words.", ref_audio: recording });
+    const whole = estimateOf(new TextEncoder().encode(text));
     const parsed = estimateOf(new TextEncoder().encode(text.replace(`"${recording}"`, "")));
 
     const response = await withRequestMemoryLifetime(async () => {
@@ -174,11 +176,38 @@ describe("解析后的请求额度按实际持有量占用", () => {
       expect(session.request.message.input).toBe("Two words.");
       expect(governor.snapshot().leases!.byTag.body_materialize).toMatchObject({
         count: 2,
-        bytes: text.length + parsed.retainedBytes,
+        // The bytes with the structure their index costs, and the values parsed out of them.
+        bytes: whole.indexedBytes + parsed.retainedBytes,
       });
       return new Response("OK");
     });
     await response.text();
+    expect(governor.snapshot().usedBytes).toBe(0);
+  });
+
+  it("speech 正文的成员索引在建立之前计入额度：额度不足时等待，不先扫描", async () => {
+    // Twenty thousand small members: their index costs more than the whole limit.
+    const governor = installGovernor(1024 * 1024);
+    const members = Array.from({ length: 20_000 }, (_, index) => `"k${index}":0`).join(",");
+    const text = `{"model":"tts","input":"Two words.",${members}}`;
+    expect(text.length).toBeLessThan(256 * 1024);
+    expect(estimateOf(new TextEncoder().encode(text)).indexedBytes).toBeGreaterThan(1024 * 1024);
+    const from = vi.spyOn(RawJsonBody, "from");
+    const controller = new AbortController();
+    const request = new Request("http://localhost/v1/audio/speech", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: text,
+      signal: controller.signal,
+    });
+    const pending = withRequestMemoryLifetime(() =>
+      ProxySession.fromContext(createContext(request))
+    );
+    await vi.waitFor(() => expect(governor.snapshot().waiting).toBe(1));
+    expect(from).not.toHaveBeenCalled();
+    controller.abort();
+    await expect(pending).rejects.toThrow();
+    expect(from).not.toHaveBeenCalled();
     expect(governor.snapshot().usedBytes).toBe(0);
   });
 });

@@ -58,14 +58,16 @@ function jsonText(next: () => number, depth: number): string {
     case 4:
     case 5:
       return JSON.stringify(
-        ["", "a", "é", "音", "\u0000", "\n\t", '"\\', "\ud83d\ude00", "/"][Math.floor(next() * 9)]
+        ["", "a", "é", "音", "\u0000", "\n\t", '"\\', "\ud83d\ude00", "/", "\ufeff"][
+          Math.floor(next() * 10)
+        ]
       );
     case 6: {
       const items = Array.from({ length: Math.floor(next() * 4) }, () => jsonText(next, depth + 1));
       return `[${space()}${items.join(`${space()},${space()}`)}${space()}]`;
     }
     default: {
-      const keys = ["model", "input", "a", "mo\\u0064el", "__proto__", "1", ""];
+      const keys = ["model", "input", "a", "mo\\u0064el", "\ufeffmodel", "__proto__", "1", ""];
       const members = Array.from(
         { length: Math.floor(next() * 4) },
         () =>
@@ -93,6 +95,7 @@ describe("scanJsonObject", () => {
     const next = random(7);
     let accepted = 0;
     let rejected = 0;
+    let repeated = 0;
     for (let index = 0; index < 20000; index++) {
       let bytes = bytesOf(`${jsonText(next, 0)}${[" ", "\n", ""][index % 3]}`);
       if (index % 3 !== 0) bytes = mutate(bytes, next);
@@ -115,10 +118,23 @@ describe("scanJsonObject", () => {
         );
         expect(isDeepStrictEqual(value, expected[key])).toBe(true);
       }
+      // A body is refused exactly when JSON.parse would have dropped a repeated key's value.
+      const raw = RawJsonBody.from(bytes, READ);
+      if (last.size < scanned.members.length) {
+        repeated++;
+        expect(raw).toBe("duplicate_key");
+      } else {
+        expect(raw).toBeInstanceOf(RawJsonBody);
+        const message = (raw as RawJsonBody).message();
+        expect(Object.getPrototypeOf(message)).toBe(Object.prototype);
+        expect(isDeepStrictEqual(message, expected)).toBe(true);
+      }
     }
-    // Both outcomes must be exercised for the comparison to mean anything.
+    // Every outcome must be exercised for the comparison to mean anything.
     expect(accepted).toBeGreaterThan(2000);
     expect(rejected).toBeGreaterThan(2000);
+    expect(repeated).toBeGreaterThan(200);
+    expect(accepted - repeated).toBeGreaterThan(2000);
   });
 
   it.each([
@@ -295,6 +311,13 @@ describe("RawJsonBody", () => {
     expect(RawJsonBody.from(bytesOf(text), READ)).toBe(reason);
   });
 
+  it("keeps a U+FEFF that starts a key, as JSON.parse does", () => {
+    const text = '{"\ufeffmodel":"a","model":"b"}';
+    const message = body(text).message();
+    expect(Object.keys(message)).toEqual(Object.keys(JSON.parse(text)));
+    expect(message.model).toBe("b");
+  });
+
   it("rejects a body that is not UTF-8", () => {
     const invalid = Uint8Array.from([...bytesOf('{"input":"'), 0xff, ...bytesOf('"}')]);
     expect(RawJsonBody.from(invalid, READ)).toBe("not_json_object");
@@ -304,6 +327,10 @@ describe("RawJsonBody", () => {
     const message = body('{"__proto__":{"admin":true},"model":"m"}').message();
     expect(Object.getPrototypeOf(message)).toBe(Object.prototype);
     expect(Object.keys(message)).toEqual(["__proto__", "model"]);
+    const held = body(`{"__proto__":${JSON.stringify("v".repeat(70_000))},"model":"m"}`).message();
+    expect(Object.getPrototypeOf(held)).toBe(Object.prototype);
+    expect(Object.keys(held)).toEqual(["__proto__", "model"]);
+    expect(Object.getOwnPropertyDescriptor(held, "__proto__")?.value).toBeInstanceOf(RawJsonValue);
   });
 });
 

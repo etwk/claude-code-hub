@@ -101,9 +101,8 @@ export async function loadRequestBody(
   let originalByteLength = 0;
   // Recognized compressed input is never materialized as JSON; estimate only
   // the retained plaintext (or the original bytes for passthrough encodings).
-  // Bytes held as they are need no estimate: they are what is held.
   const values = use === "values";
-  const rawEstimate = compressed || !values ? undefined : new AllocationEstimate();
+  const rawEstimate = compressed ? undefined : new AllocationEstimate();
   let estimate = rawEstimate;
   try {
     if (compressed) {
@@ -154,7 +153,7 @@ export async function loadRequestBody(
     let encoding: string | null = null;
     if (compressed && originalByteLength > 0 && decodedLease) {
       const run = async (rawDeflate: boolean) => {
-        const decodedEstimate = values ? new AllocationEstimate() : undefined;
+        const decodedEstimate = new AllocationEstimate();
         decoded = new ByteStore(decodedLease!, { signal: request.signal });
         const options = { chunkSize: 64 * 1024 };
         const decoder =
@@ -183,7 +182,7 @@ export async function loadRequestBody(
                 413
               );
             await decoded.append(chunk);
-            decodedEstimate?.feed(chunk);
+            decodedEstimate.feed(chunk);
           }
         } finally {
           request.signal.removeEventListener("abort", onAbort);
@@ -223,10 +222,11 @@ export async function loadRequestBody(
       await raw.dispose(() => rawLease.release());
     }
     // An empty body with a supported Content-Encoding has no decoding phase.
-    if (values) estimate ??= new AllocationEstimate();
-    // Held bytes are one ArrayBuffer outside the V8 heap, the same before and after parsing.
-    const capacityBytes = estimate?.capacityBytes ?? source.byteLength;
-    const retainedBytes = estimate?.retainedBytes ?? source.byteLength;
+    estimate ??= new AllocationEstimate();
+    // Held bytes are one ArrayBuffer outside the V8 heap, the same before and after parsing,
+    // and an index of the members is charged by their structure before it is built.
+    const capacityBytes = values ? estimate.capacityBytes : estimate.indexedBytes;
+    const retainedBytes = values ? estimate.retainedBytes : estimate.indexedBytes;
     governor.observe("body_decode", performance.now() - decodeStarted, source.byteLength);
     const materializeStarted = performance.now();
     // 完整过滤、重写仍需要对象。其短期物化由独立租约约束，不给每个小请求预占 100 MiB。
@@ -247,7 +247,7 @@ export async function loadRequestBody(
       materializedLease.shrinkTo(capacityBytes);
       source.restoreMemoryAfterAdmission();
     }
-    if (values) assertHeapRoom(capacityBytes);
+    assertHeapRoom(values ? capacityBytes : estimate.structureBytes);
     const buffer = await source.arrayBuffer();
     materializedLease.shrinkTo(capacityBytes);
     governor.observe("body_materialize", performance.now() - materializeStarted, source.byteLength);
