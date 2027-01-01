@@ -231,6 +231,21 @@ describe("deriveClientSafeUpstreamErrorMessage", () => {
       }
     });
 
+    test("says nothing of a value the gateway holds unread", () => {
+      // A large value forwarded as received is an object of the gateway's, not the caller's
+      // JSON: what it shows of itself, such as its type, is not a field the caller sent.
+      class Held {
+        readonly type = "object";
+        readonly byteLength = 70_000;
+      }
+      const body = { edit: new Held(), references: [new Held()] };
+      expect(relay("edit.type must be an object.", body)).toBe("must be an object.");
+      expect(relay("edit.after must be a non-empty string.", body)).toBe(
+        "must be a non-empty string."
+      );
+      expect(relay("references.0.type must be an object.", body)).toBe("must be an object.");
+    });
+
     test("tidies only where something was removed", () => {
       expect(
         relay("input with edit.before and edit.after is at most 2,000 bytes; send less.", {
@@ -263,7 +278,7 @@ describe("deriveClientSafeUpstreamErrorMessage", () => {
         ["Refused by gateway.internal:443 for this key.", "gateway"],
         ["Refused by [2001:db8::1]:8443 for this key.", "2001"],
         ["Refused by [::1] for this key.", "::1"],
-        ["Refused by 10.1.2.3:50002 for this key.", "10.1.2.3"],
+        ["Refused by 192.0.2.10:9000 for this key.", "192.0.2.10"],
         ["Refused sk-live-0123456789abcdef0123 for this key.", "sk-live"],
         ["Refused, request_id=req_0123456789 for this key.", "req_"],
       ] as const) {

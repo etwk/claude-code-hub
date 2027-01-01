@@ -142,6 +142,15 @@ describe("a provider's refusal", () => {
     }
   });
 
+  it("names no field the caller did not send, in a body with a large value", async () => {
+    // The recording makes `edit` larger than a gateway may parse; it has no `type`.
+    const audio = `data:audio/wav;base64,${"A".repeat(96 * 1024)}`;
+    backendAnswers(() => refusal(400, "edit.type must be an object."));
+    const response = await postSpeech({ ...speech, edit: { ...speech.edit, audio } });
+    expect(response.status).toBe(400);
+    expect((await response.json()).error.message).toBe("must be an object.");
+  });
+
   it("keeps hiding what the sanitizer hides for every provider", async () => {
     backendAnswers(() =>
       refusal(

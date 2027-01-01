@@ -146,7 +146,9 @@ const GOES_ON_AFTER_RE = /^(?:[\w\-[@/]|\.[\w-]|:\d)/u;
  * path of the caller's own body, from its top: `edit.after` when the body holds `edit.after`,
  * `messages.0.content` when it holds that element. Every segment must be there, so the caller
  * is told nothing it did not write; anything around it that would make it part of a longer
- * host or address leaves it a host.
+ * host or address leaves it a host. Only parsed JSON is walked: a value the gateway holds
+ * unread, or any other object, says nothing of what is inside it, so a path into it is not
+ * known to be the caller's.
  */
 function isCallerFieldPath(
   token: string,
@@ -154,9 +156,7 @@ function isCallerFieldPath(
   text: string,
   requestBody: unknown
 ): boolean {
-  if (typeof requestBody !== "object" || requestBody === null || !FIELD_PATH_RE.test(token)) {
-    return false;
-  }
+  if (!isParsedObject(requestBody) || !FIELD_PATH_RE.test(token)) return false;
   if (
     GOES_ON_BEFORE_RE.test(text.charAt(offset - 1)) ||
     GOES_ON_AFTER_RE.test(text.slice(offset + token.length, offset + token.length + 2))
@@ -168,12 +168,19 @@ function isCallerFieldPath(
     const key = name ?? index;
     if (Array.isArray(node)) {
       if (!/^\d+$/u.test(key) || Number(key) >= node.length) return false;
-    } else if (typeof node !== "object" || node === null || !Object.hasOwn(node, key)) {
+    } else if (!isParsedObject(node) || !Object.hasOwn(node, key)) {
       return false;
     }
     node = (node as Record<string, unknown>)[key];
   }
   return true;
+}
+
+/** An object as JSON.parse builds one, with no class behind it. */
+function isParsedObject(node: unknown): node is Record<string, unknown> {
+  if (typeof node !== "object" || node === null) return false;
+  const prototype = Object.getPrototypeOf(node);
+  return prototype === Object.prototype || prototype === null;
 }
 
 // The host and label shapes a field path of the caller's body can take.
