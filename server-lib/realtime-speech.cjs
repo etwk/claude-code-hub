@@ -2,19 +2,24 @@
 
 const { randomUUID } = require("node:crypto");
 const { STATUS_CODES } = require("node:http");
+const { getHeapStatistics } = require("node:v8");
 // Never use a framework-patched global fetch for private authenticated requests.
 const { fetch } = require("undici");
 const { createSpeechSession, SpeechProtocolError } = require("./realtime-speech-protocol.cjs");
 
 // A session may hold a WAV reference. Keep both active and waiting work bounded,
 // including during authentication and before the client acknowledges a close.
-const MAX_FRAME = 3 << 20;
 const MAX_SESSIONS = 2;
+// A session peaks at about 8 times its largest frame: the frame, its text, the parsed
+// reference, and each request's JSON and body. Measured with one reference per frame and
+// three requests: 24, 112 and 262 MiB for 3, 15 and 32 MiB frames. As a request body may
+// take half the free heap, sessions may take half the heap between them. How large a
+// reference a provider takes is the provider's to say.
+const SESSION_BYTES_PER_FRAME_BYTE = 8;
 const MAX_STARTS_PER_MINUTE = 12;
 const MAX_SESSION_MS = 15 * 60_000;
 const MAX_PENDING_UPGRADES = 16;
 const MAX_QUEUED_FRAMES = 64;
-const MAX_QUEUED_BYTES = MAX_FRAME + (64 << 10);
 
 function proxyHeaders(req) {
   const headers = {};
@@ -68,7 +73,7 @@ async function streamSpeech(base, headers, body, onAudio, signal) {
   if (!delivered || carry !== null) throw new Error("Incomplete audio");
 }
 
-function runSession(ws, base, headers, model) {
+function runSession(ws, base, headers, model, maxQueuedBytes) {
   const controller = new AbortController();
   const { signal } = controller;
   const queue = [];
@@ -153,7 +158,7 @@ function runSession(ws, base, headers, model) {
   ws.on("message", (data, binary) => {
     if (signal.aborted) return;
     if (binary) return close(1003);
-    if (queue.length >= MAX_QUEUED_FRAMES || bytes + data.length > MAX_QUEUED_BYTES) {
+    if (queue.length >= MAX_QUEUED_FRAMES || bytes + data.length > maxQueuedBytes) {
       return close(1009);
     }
     queue.push(data);
@@ -170,8 +175,12 @@ function rejectUpgrade(socket, status) {
   }
 }
 
-function createSpeechGateway({ WebSocketServer, internalHttpTarget, model, internalSecret }) {
-  const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME, perMessageDeflate: false });
+function createSpeechGateway({ WebSocketServer, internalHttpTarget, model, internalSecret, maxPayload }) {
+  const heapShare = getHeapStatistics().heap_size_limit / 2 / (MAX_SESSIONS * SESSION_BYTES_PER_FRAME_BYTE);
+  const maxFrame = Math.min(maxPayload, Math.floor(heapShare));
+  const wss = new WebSocketServer({ noServer: true, maxPayload: maxFrame, perMessageDeflate: false });
+  // One whole frame and the small events sent after it.
+  const maxQueuedBytes = maxFrame + (64 << 10);
   const base = `http://${internalHttpTarget.hostname}:${internalHttpTarget.port}`;
   const pending = new Set();
   const active = new Set();
@@ -223,7 +232,7 @@ function createSpeechGateway({ WebSocketServer, internalHttpTarget, model, inter
         ws.once("close", () => active.delete(principal));
         if (!count) setTimeout(() => starts.delete(principal), 60_000).unref();
         starts.set(principal, count + 1);
-        runSession(ws, base, headers, model);
+        runSession(ws, base, headers, model, maxQueuedBytes);
         socket.resume();
       });
     } catch {

@@ -17,6 +17,12 @@ const server = createServer((req, res) => {
     res.writeHead(307, { location: "/v1/videos" }).end();
   } else if (req.url === "/v1/videos/offline") {
     req.socket.destroy();
+  } else if (req.url === "/v1/videos/too-large") {
+    // Refused on Content-Length alone, before the body is read; then the connection closes.
+    res.writeHead(413, { "content-type": "application/json", connection: "close" });
+    res.end(
+      JSON.stringify({ error: { message: "Request body is larger than 1 MB.", code: null } })
+    );
   } else if (req.url === "/v1/videos/stream") {
     req.resume();
     req.on("end", () => res.end("{}"));
@@ -110,6 +116,36 @@ test("a policy rejection in the last upload block aborts the provider request wi
       headers: { "content-length": "2" },
     })
   ).rejects.toMatchObject({ status: 429 });
+});
+
+test("a refusal sent before the upload ends reaches the caller with the provider's status", async () => {
+  let sent = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        sent += 64 * 1024;
+        controller.enqueue(new Uint8Array(64 * 1024));
+      },
+      cancel() {
+        cancelled = true;
+      },
+    },
+    { highWaterMark: 0 }
+  );
+  const declared = 1024 ** 3;
+  const response = await fetchVideo(provider, "/v1/videos/too-large", {
+    method: "POST",
+    body,
+    headers: { "content-length": String(declared) },
+  });
+  expect(response.status).toBe(413);
+  await expect(readVideoJson(response)).rejects.toMatchObject({
+    status: 413,
+    message: "Video provider request failed.",
+  });
+  await expect.poll(() => cancelled).toBe(true);
+  expect(sent).toBeLessThan(declared);
 });
 
 test("control messages are bounded and non-JSON or malformed objects are rejected", async () => {

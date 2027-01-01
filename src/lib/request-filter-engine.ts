@@ -1,4 +1,5 @@
 import safeRegex from "safe-regex";
+import { RawJsonValue } from "@/app/v1/_lib/proxy/raw-json-model";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { logger } from "@/lib/logger";
 import type {
@@ -802,6 +803,10 @@ export class RequestFilterEngine {
 
   private executeInsertOp(op: InsertOp, body: Record<string, unknown>): void {
     let arr = getValueByPath(body, op.path);
+    // Replacing it with a new array would drop what the client sent.
+    if (arr instanceof RawJsonValue) {
+      throw new TypeError("Cannot insert into a request value forwarded as received");
+    }
     if (!Array.isArray(arr)) {
       // Create array at path
       setValueByPath(body, op.path, []);
@@ -931,6 +936,8 @@ export class RequestFilterEngine {
     if (typeof value === "string") {
       return replaceText(value, target, replacement, matchType, compiledRegex);
     }
+    // A recording or document forwarded as received holds no text to replace.
+    if (value instanceof RawJsonValue) return value;
 
     if (Array.isArray(value)) {
       return value.map((item) =>

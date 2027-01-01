@@ -16,12 +16,18 @@ import {
   V1_ENDPOINT_PATHS,
 } from "@/app/v1/_lib/proxy/endpoint-paths";
 import {
-  hasDuplicateRawJsonModel,
+  cloneRawJsonMessage,
+  RawJsonBody,
   rewriteRawJsonResponseInput,
 } from "@/app/v1/_lib/proxy/raw-json-model";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
 import { MAX_DECOMPRESSED_REQUEST_BYTES } from "@/app/v1/_lib/proxy/request-body-codec";
-import { loadRequestBody, retainRequestMemory } from "@/lib/body-store/request-body-store";
+import { AllocationEstimate } from "@/lib/body-store/allocation-estimate";
+import {
+  loadRequestBody,
+  reserveParsedValues,
+  retainRequestMemory,
+} from "@/lib/body-store/request-body-store";
 import { logger } from "@/lib/logger";
 import { onRequestMemoryForcedEnd, retainRequestMemoryUntil } from "@/lib/memory/request-lifetime";
 import {
@@ -156,6 +162,8 @@ export interface PricingModelOverride {
 export interface ProxyRequestPayload {
   message: Record<string, unknown>;
   buffer?: ArrayBuffer;
+  /** A JSON body forwarded as received (speech, OCR). It owns the bytes; `buffer` is unset. */
+  rawJson?: RawJsonBody;
   log: string;
   note?: string;
   model: string | null;
@@ -170,6 +178,7 @@ interface RequestBodyResult {
   lazyLog?: boolean;
   requestBodyLogNote?: string;
   requestBodyBuffer?: ArrayBuffer;
+  rawJson?: RawJsonBody;
   contentLength?: number | null;
   actualBodyBytes?: number;
   imageRequestMetadata?: OpenAIImageRequestMetadata | null;
@@ -224,6 +233,7 @@ export class ProxySession {
   /** 仅在请求内存被强制归还后调用：此时响应早已结束，正文不再属于任何受管额度。 */
   dropRequestBodyAfterForcedMemoryRelease(): void {
     this.request.buffer = undefined;
+    this.request.rawJson = undefined;
     this.request.audioMultipart = undefined;
     this.request.imageRequestMetadata = undefined;
     this.routingBaseline = undefined;
@@ -533,6 +543,7 @@ export class ProxySession {
     const request: ProxyRequestPayload = {
       message: bodyResult.requestMessage,
       buffer: bodyResult.requestBodyBuffer,
+      rawJson: bodyResult.rawJson,
       log: bodyResult.requestBodyLog,
       note: bodyResult.requestBodyLogNote,
       model: resolvedModel,
@@ -1460,8 +1471,9 @@ export class ProxySession {
     const baseline = this.routingBaseline;
     const message = baseline?.message ?? this.request.message;
     const pathname = baseline?.pathname ?? this.requestUrl.pathname;
-    // Native OCR only rewrites the top-level model. Its document is read-only.
-    this.request.message = isOcrEndpointPath(pathname) ? { ...message } : structuredClone(message);
+    this.request.message = this.request.rawJson
+      ? cloneRawJsonMessage(message)
+      : structuredClone(message);
     if (!baseline) {
       // Transfer the pre-provider graph into the private, read-only baseline.
       // All provider attempts write only to their own copy, including shadows.
@@ -1971,7 +1983,17 @@ function parseContentLengthHeader(value: string | undefined): number | null {
   return parsed;
 }
 
-const MAX_OCR_REQUEST_BYTES = Math.min(64 * 1024 * 1024, MAX_DECOMPRESSED_REQUEST_BYTES);
+/**
+ * Top-level fields the hub acts on, parsed whatever their size. Any other large value (a
+ * recording, a document) stays the bytes received; see RawJsonBody.
+ */
+const OCR_READ_FIELDS: ReadonlySet<string> = new Set(["model"]);
+const SPEECH_READ_FIELDS: ReadonlySet<string> = new Set([
+  "model",
+  "input",
+  "stream",
+  "timestamp_granularities",
+]);
 
 async function parseRequestBody(
   c: Context,
@@ -2000,8 +2022,10 @@ async function parseRequestBody(
   const loaded = await loadRequestBody(
     c.req.raw,
     !multipart,
-    // Speech may hold what any request may: how much its recordings need is the provider's to say.
-    isOcr ? MAX_OCR_REQUEST_BYTES : isAudioSpeech ? MAX_DECOMPRESSED_REQUEST_BYTES : undefined
+    // These may hold what any request may: how much a recording or document may take is the
+    // provider's to say.
+    jsonEndpoint ? MAX_DECOMPRESSED_REQUEST_BYTES : undefined,
+    jsonEndpoint ? "bytes" : "values"
   );
   retainRequestMemory(c.req.raw, loaded.lease);
   if (jsonEndpoint) {
@@ -2031,6 +2055,34 @@ async function parseRequestBody(
       actualBodyBytes: receivedBodyBytes,
       ratio: (receivedBodyBytes / contentLength).toFixed(2),
     });
+  }
+
+  if (jsonEndpoint) {
+    const rawJson = RawJsonBody.from(
+      new Uint8Array(rawBodyBuffer),
+      isOcr ? OCR_READ_FIELDS : SPEECH_READ_FIELDS
+    );
+    if (rawJson === "not_json_object") {
+      throw new ProxyError(`${jsonEndpoint} request body must be a JSON object`, 400);
+    }
+    // One key, one value: the hub and the provider must read the same one.
+    if (rawJson === "duplicate_key") {
+      throw new ProxyError(`${jsonEndpoint} request must not repeat a top-level field`, 400);
+    }
+    const parsing = new AllocationEstimate();
+    rawJson.forEachParsedRange((range) => parsing.feed(range));
+    const parsed = await reserveParsedValues(c.req.raw, parsing);
+    const requestMessage = rawJson.message();
+    parsed.shrinkTo(parsing.retainedBytes);
+    loaded.lease.shrinkTo(loaded.retainedBytes);
+    return {
+      requestMessage,
+      requestBodyLog: isOcr ? "(OCR document omitted)" : "(audio speech request body omitted)",
+      rawJson,
+      contentLength,
+      actualBodyBytes: receivedBodyBytes,
+      decodedContentEncoding: loaded.encoding ?? undefined,
+    };
   }
 
   let requestMessage: Record<string, unknown> = {};
@@ -2139,9 +2191,7 @@ async function parseRequestBody(
   const requestBodyBuffer = loaded.buffer;
   let requestBodyText = "";
   try {
-    requestBodyText = new TextDecoder("utf-8", { fatal: jsonEndpoint !== null }).decode(
-      requestBodyBuffer
-    );
+    requestBodyText = new TextDecoder().decode(requestBodyBuffer);
     const parsedMessage: unknown = JSON.parse(requestBodyText);
     if (
       parsedMessage === null ||
@@ -2153,17 +2203,10 @@ async function parseRequestBody(
     requestMessage = parsedMessage as Record<string, unknown>;
     requestBodyLog = ""; // 有消费者读取 request.log 时才生成日志视图。
   } catch {
-    if (jsonEndpoint)
-      throw new ProxyError(`${jsonEndpoint} request body must be a JSON object`, 400);
     requestMessage = { raw: requestBodyText };
     requestBodyLog = requestBodyText;
     requestBodyLogNote = "请求体不是合法 JSON，已记录原始文本。";
   }
-  if (isOcr && hasDuplicateRawJsonModel(requestBodyBuffer)) {
-    throw new ProxyError("OCR request must not contain duplicate model fields", 400);
-  }
-  if (isOcr) requestBodyLog = "(OCR document omitted)";
-  if (isAudioSpeech) requestBodyLog = "(audio speech request body omitted)";
   // 解析峰值已结束。请求剩余生命周期（含长时间流式响应、过滤、重试与后台消费者）按正文结构
   // 估算的实际持有量占用额度；密集小对象的 V8 开销计入 structureBytes，不能只按字节数估算。
   loaded.lease.shrinkTo(loaded.retainedBytes);
@@ -2173,7 +2216,7 @@ async function parseRequestBody(
     requestBodyLog,
     requestBodyLogNote,
     requestBodyBuffer,
-    lazyLog: jsonEndpoint === null && requestBodyLogNote === undefined,
+    lazyLog: requestBodyLogNote === undefined,
     contentLength,
     // 维持原语义：actualBodyBytes 表示「接收到的原始（线上）字节」，供
     // isLargeRequestBody 的截断提示判断使用，不受解压后体积影响。

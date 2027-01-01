@@ -277,20 +277,23 @@ describe("realtime speech protocol", () => {
     expect(surrogate.bodies).toEqual([]);
   });
 
-  it("checks serialized POST size rather than counting only the unescaped text", async () => {
+  it("leaves the request size to the provider: a large reference and escaped text are sent", async () => {
     const h = harness();
     await h.start();
     await h.update({ ...PRESET, mode: "commit" });
+    // Six bytes each once escaped: 66 kB of JSON from 11 kB of text.
     await h.append("\u0001".repeat(11_000));
-    await expect(h.commit()).rejects.toThrow("Speech request too large.");
-    expect(h.bodies).toEqual([]);
+    await h.commit();
+    expect(h.bodies.map((body) => body.input.length)).toEqual([11_000]);
 
     const clone = harness();
     await clone.start();
-    await expect(
-      clone.update({ ref_audio: "é".repeat(3 << 19), voice_consent: true })
-    ).rejects.toThrow("Speech request too large.");
-    expect(frameTypes(clone.frames)).toEqual(["session.created"]);
+    const reference = "é".repeat(3 << 20);
+    await clone.update({ mode: "commit", ref_audio: reference, voice_consent: true });
+    await clone.append("Hello.");
+    await clone.commit();
+    expect(clone.bodies).toHaveLength(1);
+    expect(clone.bodies[0].ref_audio === reference).toBe(true);
   });
 
   it("rejects a sentence flood before any partial synthesis or acknowledgment", async () => {

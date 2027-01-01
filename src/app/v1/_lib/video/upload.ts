@@ -2,13 +2,13 @@ import { Buffer } from "node:buffer";
 import { jsonParser, type Token } from "stream-json/core/parser.js";
 import { VideoError, type VideoMetadata } from "./types";
 
-const MAX_BODY = 200 * 1024 * 1024;
 const BLOCK = 64 * 1024;
+// A stalled sender holds one of the few upload slots. How large an upload may be, and how
+// long the provider gives it, are the provider's to say: it answers before the hub stops.
 const FIRST_BYTE_MS = 5_000;
 const IDLE_MS = 10_000;
+// The minimum rate, whatever the length: 256 KiB in every 15 s.
 const PROGRESS_MS = 15_000;
-// At most 270s for data, plus 5s for the first byte and 10s for EOF, below 300s.
-const PROGRESS_WINDOWS = 18;
 const PROGRESS_BYTES = 256 * 1024;
 const MAX_HEADERS = 16 * 1024;
 const MAX_PROMPT = 20_000;
@@ -266,8 +266,7 @@ interface UploadInspection {
 function inspectHeaders(headers: Headers): UploadInspection {
   const length = headers.get("content-length");
   if (!length || !/^\d+$/.test(length)) throw new VideoError(411, "Content-Length is required.");
-  if (+length > MAX_BODY) throw new VideoError(413, "Video uploads are limited to 200 MiB.");
-  if (!+length || headers.has("transfer-encoding")) invalid();
+  if (!+length || !Number.isSafeInteger(+length) || headers.has("transfer-encoding")) invalid();
   if ((headers.get("content-encoding") ?? "identity").toLowerCase() !== "identity") {
     throw new VideoError(415, "Encoded video uploads are not supported.");
   }
@@ -316,8 +315,7 @@ export async function createUpload(
   let output: ReadableStreamDefaultController<Uint8Array> | undefined;
   let idle = setTimeout(timeout, FIRST_BYTE_MS);
   let progress: NodeJS.Timeout | undefined;
-  const stride = Math.max(PROGRESS_BYTES, Math.ceil(parsed.length / PROGRESS_WINDOWS));
-  let nextRemaining = Math.max(0, parsed.length - stride);
+  let nextRemaining = Math.max(0, parsed.length - PROGRESS_BYTES);
 
   function stop(error?: VideoError) {
     if (stopped) return;
@@ -385,11 +383,11 @@ export async function createUpload(
           remaining -= bytes.byteLength;
           idle.refresh();
           // Advance fixed milestones, not a fraction of the shrinking remainder. Each
-          // block is smaller than one stride, so crossing a milestone retains any excess
+          // block is smaller than one milestone, so crossing one retains any excess
           // without letting a large chunk bank future renewals for a trickle.
           if (remaining <= nextRemaining) {
             progress.refresh();
-            nextRemaining = Math.max(0, nextRemaining - stride);
+            nextRemaining = Math.max(0, nextRemaining - PROGRESS_BYTES);
           }
           if (remaining > 0) {
             controller.enqueue(bytes);

@@ -1,4 +1,5 @@
 import { normalizeEndpointPath, V1_ENDPOINT_PATHS } from "./endpoint-paths";
+import { jsonTypeOf } from "./raw-json-model";
 import { ProxyResponses } from "./responses";
 import type { ProxySession } from "./session";
 
@@ -29,8 +30,7 @@ export class ProxyModelGuard {
     }
 
     if (normalizedPath === V1_ENDPOINT_PATHS.OCR) {
-      const document = session.request.message.document;
-      if (!document || typeof document !== "object" || Array.isArray(document)) {
+      if (jsonTypeOf(session.request.message.document) !== "object") {
         return ProxyResponses.buildError(
           400,
           "document must be an object",

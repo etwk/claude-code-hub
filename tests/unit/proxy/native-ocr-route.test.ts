@@ -5,6 +5,7 @@ import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { ProxyMessageService } from "@/app/v1/_lib/proxy/message-service";
 import { ProxyProviderResolver } from "@/app/v1/_lib/proxy/provider-selector";
 import { ProxyRateLimitGuard } from "@/app/v1/_lib/proxy/rate-limit-guard";
+import { ByteViews } from "@/app/v1/_lib/proxy/raw-json-model";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { ProxySessionGuard } from "@/app/v1/_lib/proxy/session-guard";
 import { requestFilterEngine } from "@/lib/request-filter-engine";
@@ -53,7 +54,7 @@ vi.mock("@/lib/request-filter-engine", () => ({
 }));
 vi.mock("@/app/v1/_lib/proxy/request-body-codec", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/app/v1/_lib/proxy/request-body-codec")>()),
-  MAX_DECOMPRESSED_REQUEST_BYTES: 16 * 1024,
+  MAX_DECOMPRESSED_REQUEST_BYTES: 256 * 1024,
 }));
 
 const publicHost = "https://hub.example.test";
@@ -89,10 +90,20 @@ const workerProvider = {
   key: "worker-key",
   modelRedirects: null,
 } as Provider;
+type UpstreamInit = Omit<RequestInit, "body"> & { body?: BodyInit | ByteViews | null };
 const forwarder = ProxyForwarder as unknown as {
   doForward(session: ProxySession, provider: Provider, baseUrl: string): Promise<Response>;
-  fetchWithoutAutoDecode(url: string, init: RequestInit): Promise<Response>;
+  fetchWithoutAutoDecode(url: string, init: UpstreamInit): Promise<Response>;
 };
+
+/** The request as the provider receives it: the body is the bytes on the wire. */
+function upstreamRequest(url: string, init: UpstreamInit) {
+  const { body } = init;
+  return new Request(url, {
+    ...init,
+    body: body instanceof ByteViews ? Buffer.concat(body.parts) : body,
+  });
+}
 
 function post(
   pathname: string,
@@ -147,8 +158,12 @@ describe("native OCR public API", () => {
     });
     const outgoing: Array<{ url: string; body: string; headers: Headers }> = [];
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
-      const request = new Request(url, init);
-      outgoing.push({ url, body: await request.clone().text(), headers: request.headers });
+      const request = upstreamRequest(url, init);
+      outgoing.push({
+        url,
+        body: await request.clone().text(),
+        headers: new Headers(init.headers),
+      });
       if (new URL(url).hostname === "layer-one.example.test") {
         return v1App.fetch(request);
       }
@@ -177,8 +192,33 @@ describe("native OCR public API", () => {
     for (const { headers } of outgoing) {
       expect(headers.get("content-type")).toBe("application/json");
       expect(headers.get("content-encoding")).toBeNull();
-      expect(headers.get("content-length")).toBeNull();
+      expect(headers.get("content-length")).toBe(
+        String(Buffer.byteLength(ocrPayload.replace('"ocr-public"', '"ocr-upstream"')))
+      );
     }
+  });
+
+  it("forwards a document as received, without decoding it", async () => {
+    const document = `data:application/pdf;base64,${"JVBERi0xLjcK".repeat(16 * 1024)}`;
+    const text = `{"model":"ocr-public","document":{"type":"document_url","document_url":"${document}"}}`;
+    let sent: Buffer | undefined;
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (_url, init) => {
+      if (!(init.body instanceof ByteViews)) throw new Error("Expected views of the request");
+      sent = Buffer.concat(init.body.parts);
+      return Response.json(ocrResult);
+    });
+    const parse = vi.spyOn(JSON, "parse");
+    try {
+      const response = await post("/v1/ocr", text);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(ocrResult);
+      expect(Math.max(...parse.mock.calls.map(([input]) => String(input).length))).toBeLessThan(
+        document.length
+      );
+    } finally {
+      parse.mockRestore();
+    }
+    expect(sent?.toString()).toBe(text.replace('"ocr-public"', '"ocr-upstream"'));
   });
 
   it.each(["GET", "HEAD", "PUT", "DELETE"])("does not dispatch %s to OCR", async (method) => {
@@ -211,7 +251,7 @@ describe("native OCR public API", () => {
   it.each([
     ["{}", /model is required/],
     ['{"model":"ocr-public","document":null}', /document must be an object/],
-    [String.raw`{"model":"restricted","\u006dodel":"ocr-public","document":{}}`, /duplicate model/],
+    [String.raw`{"model":"restricted","\u006dodel":"ocr-public","document":{}}`, /repeat a top/],
     ['["ocr-public"]', /JSON object/],
   ])("rejects malformed or ambiguously routed OCR bodies: %s", async (body, error) => {
     const response = await post("/v1/ocr", body);
@@ -222,12 +262,24 @@ describe("native OCR public API", () => {
     expect(forwarder.fetchWithoutAutoDecode).not.toHaveBeenCalled();
   });
 
+  it("sees a document held as received for what it is: a string is not a document", async () => {
+    const response = await post(
+      "/v1/ocr",
+      JSON.stringify({ model: "ocr-public", document: "a".repeat(80 * 1024) })
+    );
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({
+      error: { message: "document must be an object" },
+    });
+    expect(forwarder.fetchWithoutAutoDecode).not.toHaveBeenCalled();
+  });
+
   it.each(["identity", "gzip"])(
     "enforces the body limit for %s before dispatch",
     async (encoding) => {
       const largeBody = JSON.stringify({
         model: "ocr-public",
-        document: { document_url: "a".repeat(16 * 1024) },
+        document: { document_url: "a".repeat(256 * 1024) },
       });
       const body = encoding === "gzip" ? Uint8Array.from(gzipSync(largeBody)) : largeBody;
       const response = await post("/v1/ocr", body, { encoding });
@@ -252,7 +304,7 @@ describe("native OCR public API", () => {
       usage: { prompt_tokens: 9 },
     };
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementationOnce(async (url, init) => {
-      const outgoing = new Request(url, init);
+      const outgoing = upstreamRequest(url, init);
       if (new URL(url).pathname !== "/v1/embeddings") throw new Error("Wrong embedding path");
       expect(await outgoing.json()).toEqual(body);
       return Response.json(embedding);
@@ -277,7 +329,7 @@ describe("native OCR public API", () => {
     const original = await request.clone().arrayBuffer();
     let captured: { url: string; headers: Headers; body: ArrayBuffer } | undefined;
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementationOnce(async (url, init) => {
-      const outgoing = new Request(url, init);
+      const outgoing = upstreamRequest(url, init);
       captured = { url, headers: outgoing.headers, body: await outgoing.arrayBuffer() };
       return Response.json({ text: "texte à aligner", duration: 1.25 });
     });

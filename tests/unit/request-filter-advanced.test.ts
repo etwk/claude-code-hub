@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "vitest";
+import { RawJsonBody, RawJsonValue } from "@/app/v1/_lib/proxy/raw-json-model";
 import { requestFilterEngine } from "@/lib/request-filter-engine";
 import type { RequestFilter } from "@/repository/request-filters";
 import type { FilterOperation } from "@/lib/request-filter-types";
@@ -1031,5 +1032,70 @@ describe("Advanced Mode - Final Phase Integration", () => {
     );
 
     expect(body.secret).toBe("***");
+  });
+});
+
+// =============================================================================
+// Values forwarded as received
+// =============================================================================
+
+describe("Values forwarded as received", () => {
+  const recording = "UklGR".repeat(32 * 1024);
+  const text = JSON.stringify({
+    model: "tts",
+    input: "hello secret",
+    references: [{ audio: recording, text: "secret" }],
+  });
+  const raw = RawJsonBody.from(new TextEncoder().encode(text), new Set(["model", "input"]));
+  if (!(raw instanceof RawJsonBody)) throw new Error("Expected a JSON object");
+  const sent = (message: Record<string, unknown>) =>
+    JSON.parse(Buffer.concat(raw.serialize(message).parts).toString());
+
+  beforeEach(() => {
+    filterId = 0;
+    requestFilterEngine.setFiltersForTest([]);
+  });
+
+  test("text replacement edits parsed text and leaves a recording as sent", async () => {
+    requestFilterEngine.setFiltersForTest([
+      createFilter({
+        action: "text_replace",
+        matchType: "contains",
+        target: "secret",
+        replacement: "x",
+      }),
+    ]);
+    const session = {
+      headers: new Headers(),
+      request: { message: raw.message(), log: "", model: "tts" },
+    } as unknown as Parameters<typeof requestFilterEngine.apply>[0];
+
+    await requestFilterEngine.apply(session);
+
+    expect(session.request.message.references).toBeInstanceOf(RawJsonValue);
+    expect(sent(session.request.message)).toEqual({
+      model: "tts",
+      input: "hello x",
+      references: [{ audio: recording, text: "secret" }],
+    });
+  });
+
+  test("insert into a recording array fails instead of replacing the array", async () => {
+    requestFilterEngine.setFiltersForTest([
+      createAdvancedFilter([
+        { op: "insert", scope: "body", path: "references", value: { audio: "", text: "extra" } },
+      ]),
+    ]);
+    const body = raw.message();
+
+    await requestFilterEngine.applyFinal(
+      { provider: { id: 1, groupTag: null } } as Parameters<
+        typeof requestFilterEngine.applyFinal
+      >[0],
+      body,
+      new Headers()
+    );
+
+    expect(sent(body).references).toEqual([{ audio: recording, text: "secret" }]);
   });
 });

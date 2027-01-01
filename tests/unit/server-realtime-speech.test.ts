@@ -21,7 +21,7 @@ const finish = { type: "session.finish" };
 const commit = { type: "input_text_buffer.commit" };
 const auth = { authorization: "Bearer example" };
 
-async function serve(onSpeech: http.RequestListener) {
+async function serve(onSpeech: http.RequestListener, maxPayload = 32 << 20) {
   const requests: { method?: string; url?: string; headers: http.IncomingHttpHeaders }[] = [];
   const internalServer = http.createServer((req, res) => {
     requests.push({ method: req.method, url: req.url, headers: req.headers });
@@ -47,6 +47,7 @@ async function serve(onSpeech: http.RequestListener) {
     internalHttpTarget,
     model: "tts",
     internalSecret: "test-tunnel",
+    maxPayload,
   });
   const server = http.createServer();
   server.on(
@@ -85,6 +86,39 @@ function send(client: WebSocket, ...events: unknown[]) {
 }
 
 describe("speech WebSocket gateway", () => {
+  it("takes a reference of any size the frame bound allows, and closes on a larger frame", async () => {
+    // 4 MiB: larger than any provider limit the gateway once copied.
+    const reference = "UklGRiQAAABXQVZF".repeat(256 * 1024);
+    const clone = {
+      type: "session.update",
+      session: { mode: "commit", ref_audio: reference, voice_consent: true },
+    };
+    const sent: Array<{ ref_audio?: string; input?: string }> = [];
+    const { open } = await serve(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      sent.push(JSON.parse(body));
+      res.setHeader("content-type", "audio/pcm;rate=24000");
+      res.end(Buffer.alloc(4));
+    }, 5 << 20);
+    const { client } = open();
+    await once(client, "open");
+    send(client, clone, append, commit, finish);
+    expect((await once(client, "close"))[0]).toBe(1000);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].input).toBe("One.");
+    expect(sent[0].ref_audio === reference).toBe(true);
+
+    const larger = open({ authorization: "Bearer second" });
+    await once(larger.client, "open");
+    send(larger.client, {
+      ...clone,
+      session: { ...clone.session, ref_audio: `${reference}${reference}` },
+    });
+    expect((await once(larger.client, "close"))[0]).toBe(1009);
+    expect(sent).toHaveLength(1);
+  });
+
   it("refuses missing, invalid and wrong-model handshakes before exposing a session", async () => {
     const { open, requests } = await serve(() => {
       throw new Error("unexpected speech request");

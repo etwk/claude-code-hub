@@ -45,9 +45,9 @@ afterEach(async () => {
   await rm(spoolDirectory, { recursive: true, force: true });
 });
 
-function installGovernor(): MemoryGovernor {
+function installGovernor(limit = 256 * 1024 ** 2): MemoryGovernor {
   const governor = new MemoryGovernor({
-    limit: 256 * 1024 ** 2,
+    limit,
     remote: false,
     monitor: false,
     enabled: true,
@@ -151,6 +151,31 @@ describe("解析后的请求额度按实际持有量占用", () => {
     const response = await withRequestMemoryLifetime(async () => {
       await ProxySession.fromContext(createContext(request));
       expect(governor.snapshot().leases!.byTag.body_materialize.bytes).toBe(estimate.retainedBytes);
+      return new Response("OK");
+    });
+    await response.text();
+    expect(governor.snapshot().usedBytes).toBe(0);
+  });
+
+  it("speech 正文按收到的字节持有：额度为正文字节加上 hub 解析的小字段", async () => {
+    // Admission at a quarter of what parsing the whole body would reserve (8 times its bytes).
+    const recording = "UklGRiQAAABXQVZF".repeat(256 * 1024);
+    const governor = installGovernor(2 * recording.length);
+    const text = JSON.stringify({ model: "tts", input: "Two words.", ref_audio: recording });
+    const parsed = estimateOf(new TextEncoder().encode(text.replace(`"${recording}"`, "")));
+
+    const response = await withRequestMemoryLifetime(async () => {
+      const request = new Request("http://localhost/v1/audio/speech", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: text,
+      });
+      const session = await ProxySession.fromContext(createContext(request));
+      expect(session.request.message.input).toBe("Two words.");
+      expect(governor.snapshot().leases!.byTag.body_materialize).toMatchObject({
+        count: 2,
+        bytes: text.length + parsed.retainedBytes,
+      });
       return new Response("OK");
     });
     await response.text();

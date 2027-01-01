@@ -3,7 +3,6 @@ const { randomUUID } = require("node:crypto");
 const SAMPLE_RATE = 24000;
 const FORMAT = "pcm";
 const MAX_TEXT_BYTES = 64 << 10;
-const MAX_BODY_BYTES = 3 << 20;
 // A text-sized frame can still pack thousands of sentence boundaries. Cap the
 // number of upstream requests one frame can trigger before starting any of them.
 const MAX_AUTO_COMMITS = 64;
@@ -89,8 +88,11 @@ function readSettings(settings, model) {
       throw new SpeechProtocolError("Reference speech requires voice consent.");
     }
     if (has("voice") || has("instructions")) throw new SpeechProtocolError(invalid);
-    utf8Size(settings.ref_audio, MAX_BODY_BYTES, "Invalid speech reference.");
-    if (!strip(settings.ref_audio)) throw new SpeechProtocolError("Invalid speech reference.");
+    // Its size is bounded by the frame it came in; the provider refuses one it cannot take.
+    const reference = settings.ref_audio;
+    if (typeof reference !== "string" || LONE_SURROGATE.test(reference) || !strip(reference)) {
+      throw new SpeechProtocolError("Invalid speech reference.");
+    }
     body.ref_audio = settings.ref_audio;
     body.voice_consent = true;
     if (has("ref_text")) {
@@ -113,20 +115,12 @@ function readSettings(settings, model) {
     checkText(language, invalid);
     body.language = language;
   }
-
-  // Count the serialized envelope once, not once per phrase (it can hold a WAV).
-  const inputBudget =
-    (clone ? MAX_BODY_BYTES : MAX_TEXT_BYTES) - Buffer.byteLength(JSON.stringify(body));
-  if (inputBudget < 1) throw new SpeechProtocolError("Speech request too large.");
-  return { body, inputBudget, mode };
+  return { body, mode };
 }
 
-function checkPhrase(text, inputBudget) {
+function checkPhrase(text) {
   if (text.includes("<|") || text.includes("\0")) {
     throw new SpeechProtocolError("Invalid speech text.");
-  }
-  if (Buffer.byteLength(JSON.stringify(text)) - 2 > inputBudget) {
-    throw new SpeechProtocolError("Speech request too large.");
   }
 }
 
@@ -210,7 +204,7 @@ function createSpeechSession({ model, emit, synthesize, signal }) {
         if (phrases.length >= MAX_AUTO_COMMITS) {
           throw new SpeechProtocolError("Too many speech phrases in one event.");
         }
-        checkPhrase(phrase, config.inputBudget);
+        checkPhrase(phrase);
         phrases.push(phrase);
       }
       end = next;
@@ -255,7 +249,7 @@ function createSpeechSession({ model, emit, synthesize, signal }) {
     }
     const text = strip(pending);
     if (text) {
-      checkPhrase(text, config.inputBudget);
+      checkPhrase(text);
       await utterance(text);
     } else if (type === "input_text_buffer.commit") {
       throw new SpeechProtocolError("Empty text buffer.");
