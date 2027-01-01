@@ -35,19 +35,20 @@ export function scanJsonObject(bytes: Uint8Array): RawJsonObject | null {
   const members: RawJsonMember[] = [];
   const scanned = scanMembers(bytes, (keyStart, keyEnd, valueStart, valueEnd) => {
     members.push({ key: decodeKey(bytes, keyStart, keyEnd), keyStart, valueStart, valueEnd });
+    return true;
   });
-  return scanned && { bytes, ...scanned, members };
+  return scanned && scanned !== "stopped" ? { bytes, ...scanned, members } : null;
 }
 
 /**
  * The scan behind scanJsonObject, which hands each top-level member to `visit` as it is found
- * (key from its opening quote to after its closing one, then the value). Nothing is held per
- * member but what `visit` keeps.
+ * (key from its opening quote to after its closing one, then the value); a visit that returns
+ * false stops the scan. Nothing is held per member but what `visit` keeps.
  */
 function scanMembers(
   bytes: Uint8Array,
-  visit: (keyStart: number, keyEnd: number, valueStart: number, valueEnd: number) => void
-): { start: number; close: number } | null {
+  visit: (keyStart: number, keyEnd: number, valueStart: number, valueEnd: number) => boolean
+): { start: number; close: number } | "stopped" | null {
   // TextDecoder drops a leading byte order mark before JSON.parse; so does this scan.
   const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
   let offset = skipWhitespace(bytes, start);
@@ -64,7 +65,7 @@ function scanMembers(
       const valueStart = skipWhitespace(bytes, offset + 1);
       const valueEnd = skipValue(bytes, valueStart, stack);
       if (valueEnd < 0) return null;
-      visit(keyStart, keyEnd, valueStart, valueEnd);
+      if (!visit(keyStart, keyEnd, valueStart, valueEnd)) return "stopped";
       offset = skipWhitespace(bytes, valueEnd);
       if (bytes[offset] === 0x7d) break;
       if (bytes[offset] !== 0x2c) return null;
@@ -330,9 +331,8 @@ export class ByteViews {
  * A JSON request body the hub forwards as received. The hub parses keys and the values it
  * reads; every other value longer than FORWARD_AS_RECEIVED_BYTES stays bytes, is never
  * decoded, and goes upstream from the received buffer. Immutable; shared by all attempts.
- * Its index, a key and three offsets per member, is what the body's lease charges for its
- * structure (AllocationEstimate.indexedBytes): for a 20 MiB body of 1.7 million members it
- * held 67 bytes a member (108 MiB) where the charge was 96 (155 MiB).
+ * Its index, a key and three offsets a member, is charged to the body's lease before it is
+ * built (AllocationEstimate.indexedBytes: at least 64 bytes a member).
  */
 export class RawJsonBody {
   private constructor(
@@ -342,7 +342,7 @@ export class RawJsonBody {
     /** The closing brace. */
     private readonly close: number,
     /** Top-level keys in order, each once. */
-    private readonly keys: readonly string[],
+    private readonly keys: ReadonlySet<string>,
     /** Per member, in order: where its key starts, and where its value starts and ends. */
     private readonly spans: readonly number[],
     /** The values forwarded as received, by member index, in member order. */
@@ -359,25 +359,24 @@ export class RawJsonBody {
     read: ReadonlySet<string>
   ): RawJsonBody | "not_json_object" | "duplicate_key" {
     if (!isUtf8(bytes)) return "not_json_object";
-    const keys: string[] = [];
+    const keys = new Set<string>();
     const spans: number[] = [];
     const held = new Map<number, RawJsonValue>();
     const scanned = scanMembers(bytes, (keyStart, keyEnd, valueStart, valueEnd) => {
       const key = decodeKey(bytes, keyStart, keyEnd);
+      // The first repeat ends the scan. One key sent millions of times gzips to kilobytes; none
+      // of it is indexed.
+      if (keys.has(key)) return false;
       const size = valueEnd - valueStart;
       if (size > FORWARD_AS_RECEIVED_BYTES && !read.has(key)) {
-        held.set(keys.length, RawJsonValue.of(bytes[valueStart], size));
+        held.set(keys.size, RawJsonValue.of(bytes[valueStart], size));
       }
-      keys.push(key);
+      keys.add(key);
       spans.push(keyStart, valueStart, valueEnd);
+      return true;
     });
+    if (scanned === "stopped") return "duplicate_key";
     if (!scanned) return "not_json_object";
-    // Sorted, a repeated key lies next to its first. For 1.7 million members this took 0.4 s
-    // where adding them to a Set took 3.4 s.
-    const sorted = keys.toSorted();
-    for (let index = 1; index < sorted.length; index++) {
-      if (sorted[index] === sorted[index - 1]) return "duplicate_key";
-    }
     return new RawJsonBody(bytes, scanned.start, scanned.close, keys, spans, held);
   }
 
@@ -399,7 +398,11 @@ export class RawJsonBody {
     // One parse of the body with a placeholder where each held value was. Every key is then an
     // own property, "__proto__" too, so assigning a held value replaces its placeholder.
     const message: Record<string, unknown> = JSON.parse(text.join("0"));
-    for (const [index, value] of this.held) message[this.keys[index]] = value;
+    let index = 0;
+    for (const key of this.keys) {
+      const value = this.held.get(index++);
+      if (value) message[key] = value;
+    }
     return message;
   }
 
@@ -417,15 +420,13 @@ export class RawJsonBody {
     const { bytes, keys, spans } = this;
     const out = new SpanWriter(bytes);
     let first = true;
-    let kept = 0;
-    out.copy(this.start, keys.length ? spans[0] : this.close);
-    for (let index = 0; index < keys.length; index++) {
-      const key = keys[index];
+    out.copy(this.start, keys.size ? spans[0] : this.close);
+    let index = -1;
+    for (const key of keys) {
+      index++;
       const keyStart = spans[index * 3];
       const valueStart = spans[index * 3 + 1];
-      const present = Object.hasOwn(message, key);
-      if (present) kept++;
-      const value = present ? message[key] : undefined;
+      const value = Object.hasOwn(message, key) ? message[key] : undefined;
       const held = this.held.get(index);
       // The value's new JSON text, or undefined to send the bytes received.
       let spliced: string | undefined;
@@ -445,19 +446,15 @@ export class RawJsonBody {
         out.insert(encoder.encode(spliced));
       }
     }
-    // Keys the message added go after the received members. Only then are the keys hashed.
-    const messageKeys = Object.keys(message);
-    if (messageKeys.length > kept) {
-      const received = new Set(keys);
-      for (const key of messageKeys) {
-        if (received.has(key)) continue;
-        const value = JSON.stringify(message[key]);
-        if (value === undefined) continue;
-        out.insert(encoder.encode(`${first ? "" : ","}${JSON.stringify(key)}:${value}`));
-        first = false;
-      }
+    // Keys the message added go after the received members.
+    for (const key of Object.keys(message)) {
+      if (keys.has(key)) continue;
+      const value = JSON.stringify(message[key]);
+      if (value === undefined) continue;
+      out.insert(encoder.encode(`${first ? "" : ","}${JSON.stringify(key)}:${value}`));
+      first = false;
     }
-    out.copy(keys.length ? spans[spans.length - 1] : this.close, bytes.length);
+    out.copy(keys.size ? spans[spans.length - 1] : this.close, bytes.length);
     return out.finish();
   }
 }

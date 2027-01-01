@@ -128,6 +128,9 @@ describe("scanJsonObject", () => {
         const message = (raw as RawJsonBody).message();
         expect(Object.getPrototypeOf(message)).toBe(Object.prototype);
         expect(isDeepStrictEqual(message, expected)).toBe(true);
+        // Unchanged, each member is found in the message under its key, and sent as received.
+        const sent = Buffer.concat((raw as RawJsonBody).serialize(message).parts);
+        expect(sent.equals(bytes.subarray(scanned.start))).toBe(true);
       }
     }
     // Every outcome must be exercised for the comparison to mean anything.
@@ -295,6 +298,12 @@ describe("RawJsonBody", () => {
     }
   });
 
+  it("stops at the first repeated field, and indexes nothing past it", () => {
+    // Had the scan gone on, the unterminated tail would make this malformed JSON.
+    const repeats = '"a":0,'.repeat(100_000);
+    expect(RawJsonBody.from(bytesOf(`{${repeats}"b":[`), READ)).toBe("duplicate_key");
+  });
+
   it("refuses a repeated field the hub would hold as bytes", () => {
     const held = JSON.stringify("v".repeat(70_000));
     expect(RawJsonBody.from(bytesOf(`{"voice":"a","voice":${held}}`), READ)).toBe("duplicate_key");
@@ -313,9 +322,12 @@ describe("RawJsonBody", () => {
 
   it("keeps a U+FEFF that starts a key, as JSON.parse does", () => {
     const text = '{"\ufeffmodel":"a","model":"b"}';
-    const message = body(text).message();
+    const raw = body(text);
+    const message = raw.message();
     expect(Object.keys(message)).toEqual(Object.keys(JSON.parse(text)));
     expect(message.model).toBe("b");
+    message.model = "c";
+    expect(textOf(raw.serialize(message))).toBe('{"\ufeffmodel":"a","model":"c"}');
   });
 
   it("rejects a body that is not UTF-8", () => {
