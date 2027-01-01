@@ -3,6 +3,7 @@ import {
   sanitizeErrorTextForDetail,
 } from "@/lib/utils/upstream-error-detection";
 import { ALL_PROVIDERS_UNAVAILABLE_MESSAGE, boundReason } from "./errors";
+import { RawJsonValue } from "./raw-json-model";
 
 export interface DeriveClientSafeUpstreamErrorMessageInput {
   rawText?: string;
@@ -146,9 +147,9 @@ const GOES_ON_AFTER_RE = /^(?:[\w\-[@/]|\.[\w-]|:\d)/u;
  * path of the caller's own body, from its top: `edit.after` when the body holds `edit.after`,
  * `messages.0.content` when it holds that element. Every segment must be there, so the caller
  * is told nothing it did not write; anything around it that would make it part of a longer
- * host or address leaves it a host. Only parsed JSON is walked: a value the gateway holds
- * unread, or any other object, says nothing of what is inside it, so a path into it is not
- * known to be the caller's.
+ * host or address leaves it a host. Only parsed JSON is walked. Of a value the gateway holds
+ * as bytes, only the names of an object's own members are known, so a path may end at one of
+ * them (`edit.after`) but not go past it; any other object says nothing of what is inside it.
  */
 function isCallerFieldPath(
   token: string,
@@ -168,6 +169,11 @@ function isCallerFieldPath(
     const key = name ?? index;
     if (Array.isArray(node)) {
       if (!/^\d+$/u.test(key) || Number(key) >= node.length) return false;
+    } else if (node instanceof RawJsonValue) {
+      if (!node.memberNames.includes(key)) return false;
+      // What the member holds is not known: a further segment finds nothing.
+      node = undefined;
+      continue;
     } else if (!isParsedObject(node) || !Object.hasOwn(node, key)) {
       return false;
     }

@@ -157,26 +157,31 @@ describe("a provider's refusal", () => {
     expect((await response.json()).error.message).toBe("must be an object.");
   });
 
-  it("names a field under a value forwarded unread only where it is not host-shaped", async () => {
-    // With a recording in them, `edit` and `references` are forwarded as received: the gateway
-    // cannot see which fields they hold, so a host-shaped path into them is not kept.
+  it("names the fields of a value forwarded unread that the caller sent, and nothing inside them", async () => {
+    // With a recording in them, `edit` and `references` are forwarded as received. Of the object
+    // the gateway knows its members' names, not what they hold; of the list, nothing.
     const audio = `data:audio/wav;base64,${"A".repeat(96 * 1024)}`;
     const held = {
       ...speech,
       edit: { ...speech.edit, audio },
       references: [{ text: "One.", audio }],
     };
-    for (const [body, reason, read] of [
-      [held, "edit.after must be a non-empty string.", "must be a non-empty string."],
+    const both = "input with edit.before and edit.after is at most 2,000 bytes of UTF-8.";
+    for (const [reason, read] of [
+      ["edit.after must be a non-empty string.", "edit.after must be a non-empty string."],
+      [both, both],
+      // Not sent, past a member, or in a list: not known to be the caller's.
+      ["edit.start must be a second of the take.", "must be a second of the take."],
+      ["edit.audio.format must be wav.", "must be wav."],
+      ["references.0.text must be a non-empty string.", "must be a non-empty string."],
+      // Not host-shaped, so never removed.
       [
-        held,
         "references[0].audio must be a WAV data URL.",
         "references[0].audio must be a WAV data URL.",
       ],
-      [speech, "edit.after must be a non-empty string.", "edit.after must be a non-empty string."],
     ] as const) {
       const asked = backendAnswers(() => refusal(400, reason));
-      const response = await postSpeech(body);
+      const response = await postSpeech(held);
       expect(response.status).toBe(400);
       expect((await response.json()).error.message).toBe(read);
       expect(asked).toEqual(["inner.example.test", "backend.example.test"]);

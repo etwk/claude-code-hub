@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import { deriveClientSafeUpstreamErrorMessage } from "@/app/v1/_lib/proxy/client-error-message";
+import { RawJsonBody } from "@/app/v1/_lib/proxy/raw-json-model";
 
 describe("deriveClientSafeUpstreamErrorMessage", () => {
   test("extracts sanitized upstream message from JSON without secrets or origin data", () => {
@@ -244,6 +245,29 @@ describe("deriveClientSafeUpstreamErrorMessage", () => {
         "must be a non-empty string."
       );
       expect(relay("references.0.type must be an object.", body)).toBe("must be an object.");
+    });
+
+    test("names a member of a value held as bytes that the caller sent, and nothing past it", () => {
+      const audio = JSON.stringify("A".repeat(70_000));
+      const raw = RawJsonBody.from(
+        new TextEncoder().encode(
+          `{"model":"m","edit":{"audio":${audio},"after":"x"},"references":[{"text":"t","audio":${audio}}]}`
+        ),
+        new Set(["model"])
+      );
+      if (!(raw instanceof RawJsonBody)) throw new Error(`Rejected: ${raw}`);
+      const body = raw.message();
+      expect(relay("edit.after must be a non-empty string.", body)).toBe(
+        "edit.after must be a non-empty string."
+      );
+      // Not one of its members, past one, or in a list held as bytes.
+      expect(relay("edit.before must be plain text.", body)).toBe("must be plain text.");
+      expect(relay("edit.audio.format must be wav.", body)).toBe("must be wav.");
+      expect(relay("edit.after.audio must be wav.", body)).toBe("must be wav.");
+      expect(relay("connect edit.after.internal failed.", body)).toBe("connect failed.");
+      expect(relay("references.0.text must be a non-empty string.", body)).toBe(
+        "must be a non-empty string."
+      );
     });
 
     test("tidies only where something was removed", () => {
