@@ -94,7 +94,7 @@ describe("video upload headers", () => {
     [{ "content-length": "2e4" }, 411],
     [{ "content-length": "-2" }, 411],
     [{ "content-length": "0" }, 400],
-    [{ "content-length": String(200 * 1024 * 1024 + 1) }, 413],
+    [{ "content-length": "9007199254740993" }, 400],
     [{ "content-length": "1", "transfer-encoding": "chunked" }, 400],
     [{ "content-length": "1", "content-encoding": "gzip" }, 415],
     [{ "content-length": "1", "content-type": "text/plain" }, 415],
@@ -554,25 +554,21 @@ describe("video upload deadlines and slots", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
-  it("does not renew a maximum-size upload on the small-upload progress floor", async () => {
-    const { source, cancel, response } = sender(1, 200 * 1024 * 1024);
+  it("keeps any upload, whatever its length and duration, that holds the minimum rate", async () => {
+    // Let any wall-clock deadline run on the fake clock too.
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => {
+      const deadline = new AbortController();
+      setTimeout(() => deadline.abort(new DOMException("Timed out", "TimeoutError")), ms);
+      return deadline.signal;
+    });
+    // 4 GiB declared: far beyond any size or duration the hub once set for uploads.
+    const { source, cancel, response } = sender(1, 4 * 1024 ** 3);
+    const half = Buffer.alloc(128 * 1024, 32);
     source.enqueue(Buffer.of(32));
-    const floor = Buffer.alloc(256 * 1024, 32);
-    for (let i = 0; i < 2; i++) {
-      await vi.advanceTimersByTimeAsync(6_000);
-      source.enqueue(floor);
-    }
-    await vi.advanceTimersByTimeAsync(3_000);
-    expect((await response).status).toBe(408);
-    expect(cancel).toHaveBeenCalledOnce();
-  });
-
-  it("requires the same stride late in the upload and bounds the last partial window", async () => {
-    const half = Buffer.alloc(160 * 1024, 32);
-    const { source, cancel, response } = sender(1, 18 * 2 * half.length - 1);
-    source.enqueue(Buffer.of(32));
-    // Reach each milestone just before its deadline, including the first preflight byte.
-    for (let i = 0; i < 17; i++) {
+    // 40 windows of 15 s: 600 s, twice as long as any provider deadline the hub once copied.
+    // Each window reaches its milestone just before its deadline, the first counting the
+    // preflight byte.
+    for (let i = 0; i < 40; i++) {
       await vi.advanceTimersByTimeAsync(7_400);
       source.enqueue(half);
       await vi.advanceTimersByTimeAsync(7_400);
@@ -581,8 +577,9 @@ describe("video upload deadlines and slots", () => {
     await vi.advanceTimersByTimeAsync(7_400);
     source.enqueue(half);
     await vi.advanceTimersByTimeAsync(7_400);
-    source.enqueue(half.subarray(2)); // one byte short, despite continuing traffic
+    source.enqueue(half.subarray(1)); // one byte short, despite continuing traffic
     expect(cancel).not.toHaveBeenCalled();
+    expect(dispatch).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(200);
     expect((await response).status).toBe(408);
     expect(cancel).toHaveBeenCalledOnce();

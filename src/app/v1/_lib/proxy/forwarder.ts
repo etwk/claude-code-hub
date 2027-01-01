@@ -162,6 +162,7 @@ import {
 } from "./openai-image-compat";
 import { ProxyProviderRequestFilter } from "./provider-request-filter";
 import { ProxyProviderResolver } from "./provider-selector";
+import { ByteViews, RawJsonValue } from "./raw-json-model";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import {
   isFileDownloadResponse,
@@ -363,7 +364,9 @@ async function runStreamContentGateWithAbortSignals(
  * shapes here; multipart and stream shapes return null so the caller falls
  * back to the HTTP path.
  */
-function decodeRequestBodyAsJson(body: BodyInit | undefined): Record<string, unknown> | null {
+function decodeRequestBodyAsJson(
+  body: BodyInit | ByteViews | undefined
+): Record<string, unknown> | null {
   if (body == null) return null;
   let text: string | null = null;
   if (typeof body === "string") {
@@ -386,11 +389,18 @@ function decodeRequestBodyAsJson(body: BodyInit | undefined): Record<string, unk
   }
 }
 
-function getOutgoingBodySize(body: BodyInit | undefined): number | undefined {
+/** RequestInit for undici: a dispatcher, and a body that may be views of received bytes. */
+interface UndiciFetchOptions extends Omit<RequestInit, "body"> {
+  body?: BodyInit | ByteViews | null;
+  dispatcher?: Dispatcher;
+}
+
+function getOutgoingBodySize(body: BodyInit | ByteViews | undefined): number | undefined {
   if (body === undefined) return 0;
   if (typeof body === "string") return Buffer.byteLength(body);
   if (body instanceof Blob) return body.size;
-  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body)) return body.byteLength;
+  if (body instanceof ArrayBuffer || ArrayBuffer.isView(body) || body instanceof ByteViews)
+    return body.byteLength;
 }
 
 const OUTBOUND_TRANSPORT_HEADER_BLACKLIST = [
@@ -1130,7 +1140,7 @@ function filterPrivateParameters(obj: unknown, recursive: boolean, detach: boole
     const value = source[key];
     const clean = recursive
       ? filterPrivateParameters(value, true, detach)
-      : detach && typeof value === "object" && value !== null
+      : detach && typeof value === "object" && value !== null && !(value instanceof RawJsonValue)
         ? structuredClone(value)
         : value;
     if (detach || !Object.is(clean, value)) (filtered ??= { ...source })[key] = clean;
@@ -3567,7 +3577,7 @@ export class ProxyForwarder {
     }
 
     let processedHeaders: Headers;
-    let requestBody: BodyInit | undefined;
+    let requestBody: BodyInit | ByteViews | undefined;
     let isStreaming = false;
     let proxyUrl: string;
     let isApiKey = false;
@@ -3893,10 +3903,12 @@ export class ProxyForwarder {
       if (hasBody) {
         if (
           ProxyForwarder.getEndpointPolicy(session).bypassForwarderPreprocessing &&
-          session.request.buffer
+          (session.request.buffer || session.request.rawJson)
         ) {
-          // Raw passthrough: preserve original request body bytes as-is
-          requestBody = session.request.buffer;
+          // Raw passthrough: preserve original request body bytes as-is. Native OCR's body
+          // is forwarded as received, with only a redirected model spliced in.
+          requestBody =
+            session.request.rawJson?.serialize(session.request.message) ?? session.request.buffer;
           session.forwardedRequestBody = retainForwardedBody ? session.request.log : null;
 
           try {
@@ -4049,12 +4061,17 @@ export class ProxyForwarder {
             // The accepted reply format also follows what was sent (isAcceptedSpeechReply).
             session.request.message.timestamp_granularities = messageToSend.timestamp_granularities;
           }
-          // Audio multipart is serialized directly from text fields and opaque binary slices.
+          // Audio multipart is serialized directly from text fields and opaque binary slices,
+          // and a speech body from the bytes received.
+          const rawJson = session.request.rawJson;
           const bodyString =
-            !audioMultipart || retainForwardedBody || process.env.NODE_ENV === "development"
+            !rawJson &&
+            (!audioMultipart || retainForwardedBody || process.env.NODE_ENV === "development")
               ? JSON.stringify(messageToSend)
               : "";
-          if (audioMultipart) {
+          if (rawJson) {
+            requestBody = rawJson.serialize(messageToSend);
+          } else if (audioMultipart) {
             requestBody = serializeAudioMultipartBody(
               session.request.buffer!,
               audioMultipart,
@@ -4088,7 +4105,7 @@ export class ProxyForwarder {
               proxyUrl: proxyUrl,
               format: session.originalFormat,
               method: session.method,
-              bodyLength: bodyString.length,
+              bodyLength: getOutgoingBodySize(requestBody),
               ...(isAudioSpeech ? {} : { bodyPreview: bodyString.slice(0, 1000) }),
               isStreaming,
             });
@@ -4104,6 +4121,12 @@ export class ProxyForwarder {
           );
         }
       }
+    }
+
+    // Sent as several views of the received bytes, which a provider needs framed by length.
+    if (requestBody instanceof ByteViews) {
+      processedHeaders.set("content-length", String(requestBody.byteLength));
+      processedHeaders.delete("transfer-encoding");
     }
 
     // Provider redirects and final request filters can change the model after selection.
@@ -4147,13 +4170,12 @@ export class ProxyForwarder {
       }
     }
 
-    // ⭐ 扩展 RequestInit 类型以支持 undici dispatcher
-    interface UndiciFetchOptions extends RequestInit {
-      dispatcher?: Dispatcher;
-    }
-    const fetchWithDispatch = async (url: string, requestInit: UndiciFetchOptions) => {
+    const fetchWithDispatch = async (url: string, { body, ...requestInit }: UndiciFetchOptions) => {
       onUpstreamDispatch?.();
-      return await fetchWithDispatcher(url, requestInit);
+      return await fetchWithDispatcher(url, {
+        ...requestInit,
+        body: body instanceof ByteViews ? new Blob([...body.parts] as BlobPart[]) : body,
+      });
     };
 
     // 最终过滤/序列化后才知道实际是否请求流；准入仍早于超时计时和网络发送。
@@ -9838,7 +9860,7 @@ export class ProxyForwarder {
    */
   private static async fetchWithoutAutoDecode(
     url: string,
-    init: RequestInit & { dispatcher?: Dispatcher },
+    init: UndiciFetchOptions,
     providerId: number,
     providerName: string,
     session?: ProxySession,
@@ -9873,9 +9895,11 @@ export class ProxyForwarder {
     // 使用 undici.request 获取未自动解压的响应
     // ⭐ 显式配置超时：确保使用自定义 dispatcher（如 SOCKS 代理）时也能正确应用超时
     const toUndiciBody = (
-      body: BodyInit | null | undefined
+      body: BodyInit | ByteViews | null | undefined
     ): string | Uint8Array | Readable | null | undefined => {
       if (body == null || typeof body === "string") return body;
+      // A fresh stream of the same views for every dispatch, so a fallback resends the body.
+      if (body instanceof ByteViews) return Readable.from(body.parts, { objectMode: false });
       if (body instanceof Blob) {
         // Node's native Blob exposes a Node Web Stream through the DOM-typed API.
         const stream = body.stream() as NodeReadableStream<Uint8Array>;

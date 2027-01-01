@@ -1291,6 +1291,7 @@ async function main() {
         model: speechModel,
         internalHttpTarget,
         internalSecret: process.env[INTERNAL_SECRET_ENV],
+        maxPayload: WS_MAX_PAYLOAD_BYTES,
       })
     : null;
   server.on("upgrade", createPublicUpgradeHandler({ dev, internalServer, wss, internalHttpTarget, speech }));

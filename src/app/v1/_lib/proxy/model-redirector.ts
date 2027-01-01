@@ -201,9 +201,10 @@ export class ModelRedirector {
     session.request.model = target;
 
     // Raw JSON only changes model tokens; preserve every unrelated byte.
-    // Multipart bodies belong to their protocol serializer.
+    // Multipart bodies and bodies forwarded as received belong to their serializer.
     if (
       bodyChanged &&
+      !session.request.rawJson &&
       !isOpenAIImageMultipartRequest(imageRequestMetadata) &&
       !session.request.systemOneMultipart &&
       !session.request.audioMultipart

@@ -27,11 +27,48 @@ export function retainRequestMemory(owner: object, lease: MemoryLease): void {
   if (!attachRequestMemory(lease)) allocations.register(owner, lease);
 }
 
+/** How long a request body waits for memory across its reading and parsing phases. */
+const ADMISSION_WAIT_MS = 20000;
+
+/**
+ * How the caller holds the body: parsed whole into JSON values, or as the bytes themselves,
+ * reserving what it parses out of them with reserveParsedValues.
+ */
+export type RequestBodyUse = "values" | "bytes";
+
+/** Parsing builds V8 heap objects; refuse one that would take most of the heap left. */
+function assertHeapRoom(bytes: number): void {
+  const heap = getHeapStatistics();
+  if (getMemoryGovernor().enabled && bytes > (heap.heap_size_limit - heap.used_heap_size) * 0.5) {
+    throw new LocalCapacityError();
+  }
+}
+
+/**
+ * Reserve, for the request's lifetime, the JSON values parsed out of a body held as bytes.
+ * Shrink the lease to the estimate's retainedBytes once parsing is done.
+ */
+export async function reserveParsedValues(
+  request: Request,
+  parsed: AllocationEstimate
+): Promise<MemoryLease> {
+  const lease = await getMemoryGovernor().acquire(
+    parsed.capacityBytes,
+    request.signal,
+    ADMISSION_WAIT_MS,
+    "body_materialize"
+  );
+  retainRequestMemory(request, lease);
+  assertHeapRoom(parsed.capacityBytes);
+  return lease;
+}
+
 /** 入站流只有一个消费者；大正文可重读落盘，解压逐块校验输出上限。 */
 export async function loadRequestBody(
   request: Request,
   decode = true,
-  maxBodyBytes?: number
+  maxBodyBytes?: number,
+  use: RequestBodyUse = "values"
 ): Promise<{
   buffer: ArrayBuffer;
   originalByteLength: number;
@@ -42,7 +79,7 @@ export async function loadRequestBody(
 }> {
   const governor = getMemoryGovernor();
   const started = performance.now();
-  const remaining = () => Math.max(0, 20000 - (performance.now() - started));
+  const remaining = () => Math.max(0, ADMISSION_WAIT_MS - (performance.now() - started));
   const encodings = decode ? parseContentEncoding(request.headers.get("content-encoding")) : [];
   const compressed = encodings.length === 1 && supported.has(encodings[0]);
   const wireLimit = compressed
@@ -64,6 +101,7 @@ export async function loadRequestBody(
   let originalByteLength = 0;
   // Recognized compressed input is never materialized as JSON; estimate only
   // the retained plaintext (or the original bytes for passthrough encodings).
+  const values = use === "values";
   const rawEstimate = compressed ? undefined : new AllocationEstimate();
   let estimate = rawEstimate;
   try {
@@ -185,16 +223,20 @@ export async function loadRequestBody(
     }
     // An empty body with a supported Content-Encoding has no decoding phase.
     estimate ??= new AllocationEstimate();
+    // Held bytes are one ArrayBuffer outside the V8 heap, the same before and after parsing,
+    // and an index of the members is charged by their structure before it is built.
+    const capacityBytes = values ? estimate.capacityBytes : estimate.indexedBytes;
+    const retainedBytes = values ? estimate.retainedBytes : estimate.indexedBytes;
     governor.observe("body_decode", performance.now() - decodeStarted, source.byteLength);
     const materializeStarted = performance.now();
     // 完整过滤、重写仍需要对象。其短期物化由独立租约约束，不给每个小请求预占 100 MiB。
-    materializedLease = governor.tryLease(estimate.capacityBytes, "body_materialize");
+    materializedLease = governor.tryLease(capacityBytes, "body_materialize");
     if (!materializedLease) {
       await source.releaseMemoryForAdmission();
       // The parked store holds no memory while queued. Its next disk read has
       // scratch reserved together with the entire materialization working set.
       materializedLease = await governor.acquire(
-        estimate.capacityBytes + STORE_SCRATCH_BYTES,
+        capacityBytes + STORE_SCRATCH_BYTES,
         request.signal,
         remaining(),
         "body_materialize"
@@ -202,22 +244,16 @@ export async function loadRequestBody(
       // Return scratch to the store's independent owner before starting I/O.
       // A timed-out read can outlive materialization and must keep its scratch
       // until the kernel operation and store cleanup actually settle.
-      materializedLease.shrinkTo(estimate.capacityBytes);
+      materializedLease.shrinkTo(capacityBytes);
       source.restoreMemoryAfterAdmission();
     }
-    const heap = getHeapStatistics();
-    if (
-      governor.enabled &&
-      estimate.capacityBytes > (heap.heap_size_limit - heap.used_heap_size) * 0.5
-    ) {
-      throw new LocalCapacityError();
-    }
+    assertHeapRoom(values ? capacityBytes : estimate.structureBytes);
     const buffer = await source.arrayBuffer();
-    materializedLease.shrinkTo(estimate.capacityBytes);
+    materializedLease.shrinkTo(capacityBytes);
     governor.observe("body_materialize", performance.now() - materializeStarted, source.byteLength);
     const lease = materializedLease;
     materializedLease = null;
-    return { buffer, encoding, originalByteLength, lease, retainedBytes: estimate.retainedBytes };
+    return { buffer, encoding, originalByteLength, lease, retainedBytes };
   } finally {
     await Promise.allSettled([
       raw.dispose(() => rawLease.release()),

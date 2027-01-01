@@ -11,7 +11,7 @@ const paths = new Set(["/v1/chat/completions", "/v1/responses", "/v1/messages"])
 // keep the uncompressed request. Never retry a dispatched POST to negotiate a codec.
 export async function encodeUpstreamJson(
   url: string,
-  init: RequestInit,
+  init: Omit<RequestInit, "body"> & { body?: unknown },
   origins: readonly string[],
   governor: MemoryGovernor
 ) {

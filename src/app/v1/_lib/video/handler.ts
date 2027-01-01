@@ -57,7 +57,8 @@ async function submit(actor: VideoActor, request: Request) {
   }
   preflighting.add(actor.user.id);
   const stop = new AbortController();
-  const signal = AbortSignal.any([request.signal, stop.signal, AbortSignal.timeout(330_000)]);
+  // The upload deadlines bound the sender, and the provider client bounds the reply.
+  const signal = AbortSignal.any([request.signal, stop.signal]);
   let reservation: Promise<VideoJob> | undefined;
   let handedOff = false;
   let refused = false;

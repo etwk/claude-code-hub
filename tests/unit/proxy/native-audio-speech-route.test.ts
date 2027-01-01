@@ -4,6 +4,7 @@ import { ProxyForwarder } from "@/app/v1/_lib/proxy/forwarder";
 import { ProxyMessageService } from "@/app/v1/_lib/proxy/message-service";
 import { ProxyProviderResolver } from "@/app/v1/_lib/proxy/provider-selector";
 import { ProxyRateLimitGuard } from "@/app/v1/_lib/proxy/rate-limit-guard";
+import { ByteViews } from "@/app/v1/_lib/proxy/raw-json-model";
 import type * as RequestBodyCodec from "@/app/v1/_lib/proxy/request-body-codec";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { ProxySessionGuard } from "@/app/v1/_lib/proxy/session-guard";
@@ -116,9 +117,19 @@ const workerProvider = {
   key: "worker-key",
   modelRedirects: null,
 } as Provider;
+type UpstreamInit = Omit<RequestInit, "body"> & { body?: BodyInit | ByteViews | null };
 const forwarder = ProxyForwarder as unknown as {
-  fetchWithoutAutoDecode(url: string, init: RequestInit): Promise<Response>;
+  fetchWithoutAutoDecode(url: string, init: UpstreamInit): Promise<Response>;
 };
+
+/** The request as the provider receives it: the body is the bytes on the wire. */
+function upstreamRequest(url: string, init: UpstreamInit) {
+  const { body } = init;
+  return new Request(url, {
+    ...init,
+    body: body instanceof ByteViews ? Buffer.concat(body.parts) : body,
+  });
+}
 
 function post(body = JSON.stringify(payload), key: string | null = "client-key") {
   const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
@@ -166,7 +177,7 @@ describe("native audio speech public API", () => {
     const mediaType = "audio/pcm;rate=24000";
     const outgoing: Array<{ url: string; body: unknown; headers: Headers }> = [];
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
-      const request = new Request(url, init);
+      const request = upstreamRequest(url, init);
       outgoing.push({ url, body: await request.clone().json(), headers: request.headers });
       if (new URL(url).hostname === "layer-one.example.test") {
         return v1App.fetch(request);
@@ -214,13 +225,104 @@ describe("native audio speech public API", () => {
     }
   });
 
+  it("forwards voice recordings as received across two hops, and never decodes them", async () => {
+    // 1 MiB each: far more than any field the hub reads.
+    const recording = `data:audio/wav;base64,${"UklGRiQAAABXQVZF".repeat(64 * 1024)}`;
+    const text = `{"model":"tts-public", "input":"Two words.",\n "ref_audio":${JSON.stringify(
+      recording
+    )},\n "references":[{"audio":${JSON.stringify(recording)},"text":"hi"}]}`;
+    const wire: Array<{ body: Buffer; length: string | null }> = [];
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
+      if (!(init.body instanceof ByteViews)) throw new Error("Expected views of the request");
+      wire.push({
+        body: Buffer.concat(init.body.parts),
+        length: new Headers(init.headers).get("content-length"),
+      });
+      if (new URL(url).hostname === "layer-one.example.test") {
+        const reply = await v1App.fetch(upstreamRequest(url, init));
+        // Without a request record each hop names its reply task by the clock, and a task
+        // registered in the same millisecond cancels the other: keep the hops a tick apart.
+        await new Promise((resolve) => setTimeout(resolve, 2));
+        return reply;
+      }
+      return new Response(new Uint8Array([0x52, 0x49]), {
+        headers: { "content-type": "audio/wav" },
+      });
+    });
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
+    const parse = vi.spyOn(JSON, "parse");
+    const largest = (calls: unknown[][]) =>
+      Math.max(0, ...calls.map(([input]) => (input as { length?: number })?.length ?? 0));
+    try {
+      const response = await post(text);
+      expect(response.status).toBe(200);
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(new Uint8Array([0x52, 0x49]));
+      expect(decode).toHaveBeenCalled();
+      expect(largest(decode.mock.calls)).toBeLessThan(recording.length);
+      expect(largest(parse.mock.calls)).toBeLessThan(recording.length);
+    } finally {
+      decode.mockRestore();
+      parse.mockRestore();
+    }
+    // Filters and the model redirect changed small fields; every other byte is as sent.
+    const sent = `${text
+      .replace('"tts-public"', '"tts-upstream"')
+      .replace('"Two words."', '"Three syllables."')
+      .slice(0, -1)},"speed":1.25}`;
+    expect(wire).toHaveLength(2);
+    for (const { body, length } of wire) {
+      expect(body.toString()).toBe(sent);
+      expect(length).toBe(String(Buffer.byteLength(sent)));
+    }
+  });
+
+  it("forwards bytes a last-wins decoder reads as the model and input the hub routed and billed", async () => {
+    // Escaped keys are the fields they decode to; the same names nested are not top-level fields.
+    const recording = `data:audio/wav;base64,${"UklGRiQAAABXQVZF".repeat(8 * 1024)}`;
+    const text =
+      `{"options":{"model":"restricted","input":"nested"},"m\\u006fdel":"tts-public",` +
+      `"list":[{"model":"restricted"},{"input":"nested"}],"inp\\u0075t":"Two words.",` +
+      `"ref_audio":${JSON.stringify(recording)}}`;
+    const wire: Buffer[] = [];
+    vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
+      if (!(init.body instanceof ByteViews)) throw new Error("Expected views of the request");
+      wire.push(Buffer.concat(init.body.parts));
+      if (new URL(url).hostname === "layer-one.example.test") {
+        const reply = await v1App.fetch(upstreamRequest(url, init));
+        await new Promise((resolve) => setTimeout(resolve, 2)); // as above
+        return reply;
+      }
+      return new Response(new Uint8Array([0x52, 0x49]), {
+        headers: { "content-type": "audio/wav" },
+      });
+    });
+    const response = await post(text);
+    expect(response.status).toBe(200);
+    await response.arrayBuffer();
+
+    const hops = vi.mocked(requestFilterEngine.applyFinal).mock.calls.map(([session]) => session);
+    expect(hops).toHaveLength(2);
+    expect(wire).toHaveLength(2);
+    for (const [index, bytes] of wire.entries()) {
+      const read = JSON.parse(bytes.toString());
+      // What each hop routed to and billed for is what the next hop reads.
+      expect(hops[index].request.model).toBe("tts-upstream");
+      expect(read.model).toBe(hops[index].request.model);
+      expect(read.input).toBe("Three syllables.");
+      expect(read.input).toBe(hops[index].request.message.input);
+      expect(read.options).toEqual({ model: "restricted", input: "nested" });
+      expect(read.list).toEqual([{ model: "restricted" }, { input: "nested" }]);
+      expect(read.ref_audio).toBe(recording);
+    }
+  });
+
   it.each([400, 413, 422])(
     "tells the client why its speech input was rejected with %i, across two hops and without retrying",
     async (status) => {
       const reason = "reference must be 1 to 30 seconds of speech.";
       vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) =>
         new URL(url).hostname === "layer-one.example.test"
-          ? v1App.fetch(new Request(url, init))
+          ? v1App.fetch(upstreamRequest(url, init))
           : Response.json(
               {
                 error: { message: reason, type: "invalid_request_error", param: "reference" },
@@ -244,7 +346,7 @@ describe("native audio speech public API", () => {
     const reason = "Request body is larger than 2 MB.";
     let forwarded: { reference?: unknown } = {};
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
-      forwarded = await new Request(url, init).json();
+      forwarded = await upstreamRequest(url, init).json();
       return Response.json({ error: { message: reason } }, { status: 413 });
     });
     const response = await post(JSON.stringify({ ...payload, reference: sample }));
@@ -272,7 +374,7 @@ describe("native audio speech public API", () => {
     onTestFinished(() => source.error(new Error("Speech test ended")));
     let forwarded: unknown;
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
-      forwarded = await new Request(url, init).json();
+      forwarded = await upstreamRequest(url, init).json();
       return new Response(upstream, { headers: { "content-type": "application/json" } });
     });
 
@@ -325,7 +427,7 @@ describe("native audio speech public API", () => {
     });
     const forwarded: unknown[] = [];
     vi.mocked(forwarder.fetchWithoutAutoDecode).mockImplementation(async (url, init) => {
-      forwarded.push(await new Request(url, init).json());
+      forwarded.push(await upstreamRequest(url, init).json());
       return Response.json({ error: { message: "speech unavailable" } });
     });
     const response = await post(JSON.stringify(timestamped));
@@ -431,6 +533,9 @@ describe("native audio speech public API", () => {
         /input must be a non-empty string/,
       ],
       ["[]", 400, /JSON object/],
+      ['{"model":"tts-public","input":"a","input":"b"}', 400, /repeat a top-level field/],
+      ['{"model":"tts-public","m\\u006fdel":"restricted","input":"a"}', 400, /repeat a top-level/],
+      ['{"model":"tts-public","input":"a","inp\\u0075t":"b"}', 400, /repeat a top-level field/],
       [
         JSON.stringify({ ...payload, input: "a".repeat(4 * 1024 * 1024) }),
         413,

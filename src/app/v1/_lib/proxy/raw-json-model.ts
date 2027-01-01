@@ -1,7 +1,505 @@
+import { isUtf8 } from "node:buffer";
+import { isDeepStrictEqual } from "node:util";
 import type { ResponseInputRectifierAction } from "./response-input-rectifier";
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Decodes members, never a whole body: a U+FEFF that starts a key is part of the key.
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
+
+/** One top-level member of a JSON object, as byte offsets into its body. */
+export interface RawJsonMember {
+  readonly key: string;
+  /** The key's opening quote. */
+  readonly keyStart: number;
+  readonly valueStart: number;
+  /** Exclusive. */
+  readonly valueEnd: number;
+}
+
+/** A body that is exactly one JSON object: its top-level members and where it closes. */
+export interface RawJsonObject {
+  readonly bytes: Uint8Array;
+  /** The JSON text begins here, after a UTF-8 byte order mark if one was sent. */
+  readonly start: number;
+  /** The closing brace. */
+  readonly close: number;
+  readonly members: readonly RawJsonMember[];
+}
+
+/**
+ * Validate a body as one JSON object (RFC 8259) without decoding its values, and index its
+ * top-level members. Returns null for anything else. Bytes from 0x80 are accepted only inside
+ * strings; whether they are UTF-8 is the caller's check. Duplicate keys are listed as sent.
+ */
+export function scanJsonObject(bytes: Uint8Array): RawJsonObject | null {
+  const members: RawJsonMember[] = [];
+  const scanned = scanMembers(bytes, (keyStart, keyEnd, valueStart, valueEnd) => {
+    members.push({ key: decodeKey(bytes, keyStart, keyEnd), keyStart, valueStart, valueEnd });
+    return true;
+  });
+  return scanned && scanned !== "stopped" ? { bytes, ...scanned, members } : null;
+}
+
+/**
+ * The scan behind scanJsonObject, which hands each top-level member to `visit` as it is found
+ * (key from its opening quote to after its closing one, then the value); a visit that returns
+ * false stops the scan. Nothing is held per member but what `visit` keeps.
+ */
+function scanMembers(
+  bytes: Uint8Array,
+  visit: (keyStart: number, keyEnd: number, valueStart: number, valueEnd: number) => boolean
+): { start: number; close: number } | "stopped" | null {
+  // TextDecoder drops a leading byte order mark before JSON.parse; so does this scan.
+  const start = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
+  let offset = skipWhitespace(bytes, start);
+  if (bytes[offset] !== 0x7b) return null;
+  offset = skipWhitespace(bytes, offset + 1);
+  if (bytes[offset] !== 0x7d) {
+    const stack = new NestingStack();
+    while (true) {
+      const keyStart = offset;
+      const keyEnd = skipString(bytes, keyStart);
+      if (keyEnd < 0) return null;
+      offset = skipWhitespace(bytes, keyEnd);
+      if (bytes[offset] !== 0x3a) return null;
+      const valueStart = skipWhitespace(bytes, offset + 1);
+      const valueEnd = skipValue(bytes, valueStart, stack);
+      if (valueEnd < 0) return null;
+      if (!visit(keyStart, keyEnd, valueStart, valueEnd)) return "stopped";
+      offset = skipWhitespace(bytes, valueEnd);
+      if (bytes[offset] === 0x7d) break;
+      if (bytes[offset] !== 0x2c) return null;
+      offset = skipWhitespace(bytes, offset + 1);
+    }
+  }
+  if (skipWhitespace(bytes, offset + 1) !== bytes.length) return null;
+  return { start, close: offset };
+}
+
+/** Open containers, a bit each (set for an object), so any depth costs an eighth of a byte. */
+class NestingStack {
+  private bits = new Uint8Array(64);
+  depth = 0;
+
+  push(object: boolean): void {
+    const index = this.depth >> 3;
+    if (index === this.bits.length) {
+      const grown = new Uint8Array(this.bits.length * 2);
+      grown.set(this.bits);
+      this.bits = grown;
+    }
+    const mask = 1 << (this.depth & 7);
+    this.bits[index] = object ? this.bits[index] | mask : this.bits[index] & ~mask;
+    this.depth++;
+  }
+
+  /** The closing byte the innermost open container expects. */
+  get closer(): number {
+    const top = this.depth - 1;
+    return this.bits[top >> 3] & (1 << (top & 7)) ? 0x7d : 0x5d;
+  }
+}
+
+const HEX = new Uint8Array(256);
+for (const digit of "0123456789abcdefABCDEF") HEX[digit.charCodeAt(0)] = 1;
+const ESCAPES = new Uint8Array(256);
+for (const escape of '"\\/bfnrt') ESCAPES[escape.charCodeAt(0)] = 1;
+
+function skipWhitespace(bytes: Uint8Array, offset: number): number {
+  let byte = bytes[offset];
+  while (byte === 0x20 || byte === 0x0a || byte === 0x0d || byte === 0x09) byte = bytes[++offset];
+  return offset;
+}
+
+/** The offset after a string's closing quote, or -1. */
+function skipString(bytes: Uint8Array, start: number): number {
+  if (bytes[start] !== 0x22) return -1;
+  const length = bytes.length;
+  for (let offset = start + 1; offset < length; offset++) {
+    const byte = bytes[offset];
+    if (byte === 0x22) return offset + 1;
+    if (byte === 0x5c) {
+      const escape = bytes[++offset];
+      if (escape === 0x75) {
+        if (
+          !HEX[bytes[offset + 1]] ||
+          !HEX[bytes[offset + 2]] ||
+          !HEX[bytes[offset + 3]] ||
+          !HEX[bytes[offset + 4]]
+        ) {
+          return -1;
+        }
+        offset += 4;
+      } else if (!ESCAPES[escape]) {
+        return -1;
+      }
+    } else if (byte < 0x20) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+function skipDigits(bytes: Uint8Array, offset: number): number {
+  let byte = bytes[offset];
+  while (byte >= 0x30 && byte <= 0x39) byte = bytes[++offset];
+  return offset;
+}
+
+function skipNumber(bytes: Uint8Array, start: number): number {
+  let offset = bytes[start] === 0x2d ? start + 1 : start;
+  if (bytes[offset] === 0x30) offset++;
+  else if (bytes[offset] >= 0x31 && bytes[offset] <= 0x39) offset = skipDigits(bytes, offset);
+  else return -1;
+  if (bytes[offset] === 0x2e) {
+    const fraction = skipDigits(bytes, offset + 1);
+    if (fraction === offset + 1) return -1;
+    offset = fraction;
+  }
+  if (bytes[offset] === 0x65 || bytes[offset] === 0x45) {
+    offset++;
+    if (bytes[offset] === 0x2b || bytes[offset] === 0x2d) offset++;
+    const exponent = skipDigits(bytes, offset);
+    if (exponent === offset) return -1;
+    offset = exponent;
+  }
+  return offset;
+}
+
+function skipLiteral(bytes: Uint8Array, start: number, literal: string): number {
+  for (let index = 0; index < literal.length; index++) {
+    if (bytes[start + index] !== literal.charCodeAt(index)) return -1;
+  }
+  return start + literal.length;
+}
+
+/** A key, then its colon: the offset of the member's value, or -1. */
+function skipKey(bytes: Uint8Array, start: number): number {
+  const end = skipString(bytes, start);
+  if (end < 0) return -1;
+  const colon = skipWhitespace(bytes, end);
+  return bytes[colon] === 0x3a ? skipWhitespace(bytes, colon + 1) : -1;
+}
+
+/** The offset after one complete JSON value, or -1. Iterative: nesting depth is not bounded. */
+function skipValue(bytes: Uint8Array, start: number, stack: NestingStack): number {
+  let offset = start;
+  while (true) {
+    const byte = bytes[offset];
+    if (byte === 0x7b || byte === 0x5b) {
+      const closer = byte === 0x7b ? 0x7d : 0x5d;
+      offset = skipWhitespace(bytes, offset + 1);
+      if (bytes[offset] !== closer) {
+        stack.push(byte === 0x7b);
+        offset = byte === 0x7b ? skipKey(bytes, offset) : offset;
+        if (offset < 0) return -1;
+        continue;
+      }
+      offset++;
+    } else if (byte === 0x22) {
+      offset = skipString(bytes, offset);
+    } else if (byte === 0x74) {
+      offset = skipLiteral(bytes, offset, "true");
+    } else if (byte === 0x66) {
+      offset = skipLiteral(bytes, offset, "false");
+    } else if (byte === 0x6e) {
+      offset = skipLiteral(bytes, offset, "null");
+    } else {
+      offset = skipNumber(bytes, offset);
+    }
+    if (offset < 0) return -1;
+    // After a value: close containers until one continues with a comma.
+    while (stack.depth > 0) {
+      offset = skipWhitespace(bytes, offset);
+      const closer = stack.closer;
+      if (bytes[offset] === closer) {
+        stack.depth--;
+        offset++;
+        continue;
+      }
+      if (bytes[offset] !== 0x2c) return -1;
+      offset = skipWhitespace(bytes, offset + 1);
+      if (closer === 0x7d) offset = skipKey(bytes, offset);
+      if (offset < 0) return -1;
+      break;
+    }
+    if (stack.depth === 0) return offset;
+  }
+}
+
+function decodeKey(bytes: Uint8Array, start: number, end: number): string {
+  const inner = bytes.subarray(start + 1, end - 1);
+  return inner.includes(0x5c)
+    ? JSON.parse(decoder.decode(bytes.subarray(start, end)))
+    : decoder.decode(inner);
+}
+
+const OPAQUE_MESSAGE = "A request value forwarded as received cannot be copied or changed";
+function refuse(): never {
+  throw new TypeError(OPAQUE_MESSAGE);
+}
+// structuredClone refuses any proxy. Reading a property finds nothing, as for any field the hub
+// does not act on.
+const OPAQUE: ProxyHandler<RawJsonValue> = {
+  ownKeys: refuse,
+  set: refuse,
+  deleteProperty: refuse,
+  defineProperty: refuse,
+};
+/** A JSON value's type by its first character; anything else is a number. */
+const JSON_TYPES: Record<string, RawJsonValue["type"]> = {
+  "{": "object",
+  "[": "array",
+  '"': "string",
+  t: "boolean",
+  f: "boolean",
+  n: "null",
+};
+
+/**
+ * A top-level value the hub forwards as received and never decodes. Request filters may
+ * remove it or replace it whole; nothing can look inside it. Copying, listing, serializing or
+ * changing it throws, so a code path that does not know it cannot lose or corrupt it.
+ */
+export class RawJsonValue {
+  readonly type: "object" | "array" | "string" | "number" | "boolean" | "null";
+
+  private constructor(
+    first: number,
+    readonly byteLength: number
+  ) {
+    this.type = JSON_TYPES[String.fromCharCode(first)] ?? "number";
+    Object.freeze(this);
+  }
+
+  /** @internal Created only by RawJsonBody. */
+  static of(first: number, byteLength: number): RawJsonValue {
+    return new Proxy(new RawJsonValue(first, byteLength), OPAQUE);
+  }
+
+  toJSON(): never {
+    return refuse();
+  }
+}
+
+/** The JSON type of a top-level request value, parsed or forwarded as received. */
+export function jsonTypeOf(value: unknown): string {
+  if (value instanceof RawJsonValue) return value.type;
+  if (value === null) return "null";
+  return Array.isArray(value) ? "array" : typeof value;
+}
+
+/** Copy a message for one provider attempt: parsed values deeply, held values by identity. */
+export function cloneRawJsonMessage(message: Record<string, unknown>): Record<string, unknown> {
+  const copy: Record<string, unknown> = {};
+  for (const key of Object.keys(message)) {
+    const value = message[key];
+    defineMember(copy, key, value instanceof RawJsonValue ? value : structuredClone(value));
+  }
+  return copy;
+}
+
+/** JSON.parse defines "__proto__" as an own key; plain assignment would set the prototype. */
+function defineMember(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, {
+    value,
+    writable: true,
+    enumerable: true,
+    configurable: true,
+  });
+}
+
+/**
+ * A top-level value longer than this is forwarded as received. A value is a representation
+ * choice, not a limit: nothing is refused for its size. Recordings and documents are
+ * megabytes; what filters and the hub act on (names, settings, text) is far smaller. A parsed
+ * value costs about eight times its bytes while parsing and four while held
+ * (AllocationEstimate), so a body of many values of this size is accounted as parsed.
+ */
+const FORWARD_AS_RECEIVED_BYTES = 64 * 1024;
+
+/** Body bytes sent without a copy: views of the received body and of spliced members. */
+export class ByteViews {
+  readonly byteLength: number;
+
+  constructor(readonly parts: readonly Uint8Array[]) {
+    this.byteLength = parts.reduce((size, part) => size + part.byteLength, 0);
+  }
+}
+
+/**
+ * A JSON request body the hub forwards as received. The hub parses keys and the values it
+ * reads; every other value longer than FORWARD_AS_RECEIVED_BYTES stays bytes, is never
+ * decoded, and goes upstream from the received buffer. Immutable; shared by all attempts.
+ * Its index, a key and three offsets a member, is charged to the body's lease before it is
+ * built (AllocationEstimate.indexedBytes: at least 64 bytes a member).
+ */
+export class RawJsonBody {
+  private constructor(
+    private readonly bytes: Uint8Array,
+    /** The JSON text begins here, after a UTF-8 byte order mark if one was sent. */
+    private readonly start: number,
+    /** The closing brace. */
+    private readonly close: number,
+    /** Top-level keys in order, each once. */
+    private readonly keys: ReadonlySet<string>,
+    /** Per member, in order: where its key starts, and where its value starts and ends. */
+    private readonly spans: readonly number[],
+    /** The values forwarded as received, by member index, in member order. */
+    private readonly held: ReadonlyMap<number, RawJsonValue>
+  ) {}
+
+  /**
+   * The body, unless it is not exactly one UTF-8 JSON object or repeats a top-level key. This
+   * runs before authentication, and bytes forwarded as received must mean to the provider what
+   * they meant to the hub. `read` values are always parsed.
+   */
+  static from(
+    bytes: Uint8Array,
+    read: ReadonlySet<string>
+  ): RawJsonBody | "not_json_object" | "duplicate_key" {
+    if (!isUtf8(bytes)) return "not_json_object";
+    const keys = new Set<string>();
+    const spans: number[] = [];
+    const held = new Map<number, RawJsonValue>();
+    const scanned = scanMembers(bytes, (keyStart, keyEnd, valueStart, valueEnd) => {
+      const key = decodeKey(bytes, keyStart, keyEnd);
+      // The first repeat ends the scan. One key sent millions of times gzips to kilobytes; none
+      // of it is indexed.
+      if (keys.has(key)) return false;
+      const size = valueEnd - valueStart;
+      if (size > FORWARD_AS_RECEIVED_BYTES && !read.has(key)) {
+        held.set(keys.size, RawJsonValue.of(bytes[valueStart], size));
+      }
+      keys.add(key);
+      spans.push(keyStart, valueStart, valueEnd);
+      return true;
+    });
+    if (scanned === "stopped") return "duplicate_key";
+    if (!scanned) return "not_json_object";
+    return new RawJsonBody(bytes, scanned.start, scanned.close, keys, spans, held);
+  }
+
+  /** Every byte the hub decodes: the object's structure, its keys and the values it parses. */
+  forEachParsedRange(visit: (bytes: Uint8Array) => void): void {
+    let from = this.start;
+    // Held values are indexed in the order of their members.
+    for (const index of this.held.keys()) {
+      visit(this.bytes.subarray(from, this.spans[index * 3 + 1]));
+      from = this.spans[index * 3 + 2];
+    }
+    visit(this.bytes.subarray(from));
+  }
+
+  /** Top-level values: parsed, or the RawJsonValue for a value forwarded as received. */
+  message(): Record<string, unknown> {
+    const text: string[] = [];
+    this.forEachParsedRange((range) => text.push(decoder.decode(range)));
+    // One parse of the body with a placeholder where each held value was. Every key is then an
+    // own property, "__proto__" too, so assigning a held value replaces its placeholder.
+    const message: Record<string, unknown> = JSON.parse(text.join("0"));
+    let index = 0;
+    for (const key of this.keys) {
+      const value = this.held.get(index++);
+      if (value) message[key] = value;
+    }
+    return message;
+  }
+
+  private parse(index: number): unknown {
+    const value = this.bytes.subarray(this.spans[index * 3 + 1], this.spans[index * 3 + 2]);
+    return JSON.parse(decoder.decode(value));
+  }
+
+  /**
+   * The received bytes, with only the members `message` changed spliced: a member whose value
+   * is unchanged keeps its exact bytes, a removed one is dropped with its separator, and new
+   * ones are appended. Unchanged, this is one view of the received body.
+   */
+  serialize(message: Record<string, unknown>): ByteViews {
+    const { bytes, keys, spans } = this;
+    const out = new SpanWriter(bytes);
+    let first = true;
+    out.copy(this.start, keys.size ? spans[0] : this.close);
+    let index = -1;
+    for (const key of keys) {
+      index++;
+      const keyStart = spans[index * 3];
+      const valueStart = spans[index * 3 + 1];
+      const value = Object.hasOwn(message, key) ? message[key] : undefined;
+      const held = this.held.get(index);
+      // The value's new JSON text, or undefined to send the bytes received.
+      let spliced: string | undefined;
+      if (value instanceof RawJsonValue) {
+        if (value !== held) throw new TypeError("A forwarded value moved to another member");
+      } else if (held || !isUnchanged(value, this.parse(index))) {
+        spliced = JSON.stringify(value);
+        // JSON.stringify drops a member whose value has no JSON form, as a removed one; so does this.
+        if (spliced === undefined) continue;
+      }
+      if (!first) out.copy(spans[index * 3 - 1], keyStart);
+      first = false;
+      if (spliced === undefined) {
+        out.copy(keyStart, spans[index * 3 + 2]);
+      } else {
+        out.copy(keyStart, valueStart);
+        out.insert(encoder.encode(spliced));
+      }
+    }
+    // Keys the message added go after the received members.
+    for (const key of Object.keys(message)) {
+      if (keys.has(key)) continue;
+      const value = JSON.stringify(message[key]);
+      if (value === undefined) continue;
+      out.insert(encoder.encode(`${first ? "" : ","}${JSON.stringify(key)}:${value}`));
+      first = false;
+    }
+    out.copy(keys.size ? spans[spans.length - 1] : this.close, bytes.length);
+    return out.finish();
+  }
+}
+
+/** Whether a message value is still the one parsed; Object.is first, as most values are. */
+function isUnchanged(value: unknown, parsed: unknown): boolean {
+  return Object.is(value, parsed) || isDeepStrictEqual(value, parsed);
+}
+
+/** Collects views of one buffer, merging adjacent ranges, with inserted bytes between them. */
+class SpanWriter {
+  private readonly parts: Uint8Array[] = [];
+  /** The range being merged, not yet a view; empty when both are -1. */
+  private rangeStart = -1;
+  private rangeEnd = -1;
+
+  constructor(private readonly bytes: Uint8Array) {}
+
+  copy(start: number, end: number): void {
+    if (start === end) return;
+    if (start !== this.rangeEnd) {
+      this.flush();
+      this.rangeStart = start;
+    }
+    this.rangeEnd = end;
+  }
+
+  insert(bytes: Uint8Array): void {
+    this.flush();
+    this.parts.push(bytes);
+  }
+
+  finish(): ByteViews {
+    this.flush();
+    return new ByteViews(this.parts);
+  }
+
+  private flush(): void {
+    if (this.rangeStart !== this.rangeEnd) {
+      this.parts.push(this.bytes.subarray(this.rangeStart, this.rangeEnd));
+    }
+    this.rangeStart = -1;
+    this.rangeEnd = -1;
+  }
+}
 
 /**
  * Rewrite routing fields in JSON already validated by the request parser.
@@ -39,136 +537,37 @@ function rewriteRawJsonField(
   replacementFor: (value: Uint8Array) => readonly Uint8Array[]
 ): ArrayBuffer {
   const bytes = new Uint8Array(buffer);
-  let removedBytes = 0;
-  let matches = 0;
-  let lastKeyStart = 0;
-  let lastStart = 0;
-  let lastEnd = 0;
-  visitFieldValues(bytes, key, (start, end, keyStart) => {
-    if (key === "model") removedBytes += end - start;
-    else if (matches > 0) removedBytes += skipWhitespace(bytes, lastEnd) + 1 - lastKeyStart;
-    matches++;
-    lastKeyStart = keyStart;
-    lastStart = start;
-    lastEnd = end;
-  });
-  if (matches === 0) {
+  const fields = scanJsonObject(bytes)?.members.filter((member) => member.key === key) ?? [];
+  if (fields.length === 0) {
     throw new Error(`Expected a top-level ${key} in validated raw JSON`);
   }
-
-  const replacement = replacementFor(bytes.subarray(lastStart, lastEnd));
+  const last = fields[fields.length - 1];
+  const replacement = replacementFor(bytes.subarray(last.valueStart, last.valueEnd));
   const replacementLength = replacement.reduce((size, part) => size + part.length, 0);
-  const length =
-    key === "model"
-      ? bytes.length - removedBytes + matches * replacementLength
-      : bytes.length - removedBytes - (lastEnd - lastStart) + replacementLength;
+  // Every model key must agree for routing, so each is rewritten. Keep the last input (as
+  // JSON.parse does), dropping earlier duplicates with their commas to avoid amplifying it.
+  const edits = fields.map((field) =>
+    key === "model" || field === last
+      ? { start: field.valueStart, end: field.valueEnd, parts: replacement }
+      : { start: field.keyStart, end: skipWhitespace(bytes, field.valueEnd) + 1, parts: [] }
+  );
+  const length = edits.reduce(
+    (size, edit) =>
+      size - (edit.end - edit.start) + (edit.parts === replacement ? replacementLength : 0),
+    bytes.length
+  );
   const result = new Uint8Array(length);
   let sourceOffset = 0;
   let targetOffset = 0;
-  // Keep the last input (as JSON.parse does), dropping earlier duplicates to
-  // avoid amplifying a large input. Every model key must agree for routing.
-  visitFieldValues(bytes, key, (start, end, keyStart) => {
-    if (key === "input" && start !== lastStart) {
-      result.set(bytes.subarray(sourceOffset, keyStart), targetOffset);
-      targetOffset += keyStart - sourceOffset;
-      sourceOffset = skipWhitespace(bytes, end) + 1;
-      return;
-    }
-    result.set(bytes.subarray(sourceOffset, start), targetOffset);
-    targetOffset += start - sourceOffset;
-    for (const part of replacement) {
+  for (const edit of edits) {
+    result.set(bytes.subarray(sourceOffset, edit.start), targetOffset);
+    targetOffset += edit.start - sourceOffset;
+    for (const part of edit.parts) {
       result.set(part, targetOffset);
       targetOffset += part.length;
     }
-    sourceOffset = end;
-  });
+    sourceOffset = edit.end;
+  }
   result.set(bytes.subarray(sourceOffset), targetOffset);
   return result.buffer;
-}
-
-/** Reject ambiguously routed native uploads before forwarding raw JSON to another parser. */
-export function hasDuplicateRawJsonModel(buffer: ArrayBuffer): boolean {
-  let models = 0;
-  visitFieldValues(new Uint8Array(buffer), "model", () => models++);
-  return models > 1;
-}
-
-function visitFieldValues(
-  bytes: Uint8Array,
-  key: "model" | "input",
-  visit: (start: number, end: number, keyStart: number) => void
-): void {
-  // TextDecoder accepts a UTF-8 BOM at the parsing boundary; preserve it here.
-  const bom = bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf ? 3 : 0;
-  let offset = skipWhitespace(bytes, bom) + 1; // Root opening brace.
-  while (true) {
-    offset = skipWhitespace(bytes, offset);
-    if (bytes[offset] === 0x7d) return;
-    const keyStart = offset;
-    const keyEnd = skipString(bytes, keyStart);
-    const start = skipWhitespace(bytes, skipWhitespace(bytes, keyEnd) + 1); // Colon.
-    const end = skipValue(bytes, start);
-    if (matchesKey(bytes, keyStart, keyEnd, key)) visit(start, end, keyStart);
-    offset = skipWhitespace(bytes, end);
-    if (bytes[offset] === 0x7d) return;
-    offset++; // Comma.
-  }
-}
-
-function matchesKey(bytes: Uint8Array, start: number, end: number, key: string): boolean {
-  // Five ASCII letters, each optionally represented as a six-byte Unicode escape.
-  if (end - start < 7 || end - start > 32) return false;
-  if (end - start === 7) {
-    for (let i = 0; i < key.length; i++) {
-      if (bytes[start + 1 + i] !== key.charCodeAt(i)) return false;
-    }
-    return true;
-  }
-  for (let offset = start + 1; offset < end - 1; offset++) {
-    if (bytes[offset] === 0x5c) {
-      return JSON.parse(decoder.decode(bytes.subarray(start, end))) === key;
-    }
-  }
-  return false;
-}
-
-function skipWhitespace(bytes: Uint8Array, offset: number): number {
-  while (
-    bytes[offset] === 0x20 ||
-    bytes[offset] === 0x09 ||
-    bytes[offset] === 0x0a ||
-    bytes[offset] === 0x0d
-  ) {
-    offset++;
-  }
-  return offset;
-}
-
-function skipString(bytes: Uint8Array, start: number): number {
-  for (let offset = start + 1; offset < bytes.length; offset++) {
-    if (bytes[offset] === 0x5c) offset++;
-    else if (bytes[offset] === 0x22) return offset + 1;
-  }
-  throw new Error("Expected a terminated string in validated raw JSON");
-}
-
-function skipValue(bytes: Uint8Array, start: number): number {
-  let depth = 0;
-  for (let offset = start; offset < bytes.length; offset++) {
-    const byte = bytes[offset];
-    if (byte === 0x22) {
-      offset = skipString(bytes, offset) - 1;
-    } else if (byte === 0x7b || byte === 0x5b) {
-      depth++;
-    } else if (byte === 0x7d || byte === 0x5d) {
-      if (depth === 0) return offset;
-      if (--depth === 0) return offset + 1;
-    } else if (
-      depth === 0 &&
-      (byte === 0x2c || byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d)
-    ) {
-      return offset;
-    }
-  }
-  return bytes.length;
 }
