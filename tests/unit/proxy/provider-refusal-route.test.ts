@@ -86,6 +86,12 @@ const postSpeech = (body: unknown = speech) =>
     body: JSON.stringify(body),
   });
 
+/** A body as fetch takes it. A gateway may send views of the bytes it received. */
+function sendable(body: RequestInit["body"]): RequestInit["body"] {
+  const parts = (body as { parts?: unknown } | null | undefined)?.parts;
+  return Array.isArray(parts) ? Buffer.concat(parts as Uint8Array[]) : body;
+}
+
 /** Plays the backend; every hop's requests go through the real gateway. */
 function backendAnswers(answer: (url: URL) => Response | Promise<Response>) {
   const asked: string[] = [];
@@ -93,7 +99,7 @@ function backendAnswers(answer: (url: URL) => Response | Promise<Response>) {
     const target = new URL(url);
     asked.push(target.hostname);
     return target.hostname === "inner.example.test"
-      ? v1App.fetch(new Request(url, init))
+      ? v1App.fetch(new Request(url, { ...init, body: sendable(init.body) }))
       : answer(target);
   });
   return asked;
