@@ -91,5 +91,5 @@ export async function syncVideo(job: VideoJob, data: Record<string, unknown>) {
 export async function refreshVideo(provider: Provider, job: VideoJob, signal: AbortSignal) {
   if (!job.upstreamId) throw invalidVideoResponse();
   const response = await fetchVideo(provider, `/v1/videos/${job.upstreamId}`, { signal });
-  return syncVideo(job, await readVideoJson(response));
+  return syncVideo(job, await readVideoJson(response, provider));
 }

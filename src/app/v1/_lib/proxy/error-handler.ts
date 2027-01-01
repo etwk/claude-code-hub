@@ -27,7 +27,7 @@ import {
   type RateLimitError,
   UNKNOWN_PROXY_ERROR_MESSAGE,
 } from "./errors";
-import { recordLocalCapacityRejection } from "./local-capacity-log";
+import { recordLocalCapacityRejection } from "./refusal-log";
 import { ProxyResponses } from "./responses";
 import type { ProxySession } from "./session";
 
@@ -123,11 +123,14 @@ export function resolveFinalClientErrorMessage({
   currentFallbackMessage,
   settings,
   override,
+  requestBody,
 }: {
   error: unknown;
   currentFallbackMessage: string;
   settings?: Pick<SystemSettings, "passThroughUpstreamErrorMessage"> | null;
   override?: ErrorOverrideForMessageResolver;
+  /** The caller's body, whose own field names an upstream reason may name. */
+  requestBody?: unknown;
 }): string {
   if (override?.response) {
     return currentFallbackMessage;
@@ -154,6 +157,7 @@ export function resolveFinalClientErrorMessage({
         candidateMessage: error.upstreamError?.safeClientMessageCandidate,
         candidateMessages: [error.upstreamError?.body, error.message],
         providerName: error.upstreamError?.providerName ?? null,
+        requestBody,
       }) ?? fallback
     );
   }
@@ -315,6 +319,10 @@ export class ProxyErrorHandler {
       traceErrorMessage: string,
       options: { traceFinalResponseBody?: boolean } = {}
     ) => {
+      // The upstream said asking again would not help, so asking this gateway again would not.
+      if (error instanceof ProxyError && error.upstreamError?.shouldRetry === false) {
+        response.headers.set("x-should-retry", "false");
+      }
       const finalResponse = await attachSessionIdToErrorResponse(session.sessionId, response);
       let responseText: string | undefined;
       if (options.traceFinalResponseBody) {
@@ -346,7 +354,10 @@ export class ProxyErrorHandler {
 
     // 检测是否有覆写配置（响应体或状态码）
     // 使用异步版本确保错误规则已加载
-    if (error instanceof Error && !databaseError) {
+    // A reason relayed from an upstream that was asked for its reason only is already the
+    // specific one: a rule still classifies it, but does not reword it or change its status.
+    const isRelayedReason = error instanceof ProxyError && error.upstreamError?.reasonOnly === true;
+    if (error instanceof Error && !databaseError && !isRelayedReason) {
       const override = await getErrorOverrideAsync(error);
       if (override) {
         // 运行时校验覆写状态码范围（400-599），防止数据库脏数据导致 Response 抛 RangeError
@@ -387,6 +398,7 @@ export class ProxyErrorHandler {
                 error,
                 currentFallbackMessage: clientErrorMessage,
                 settings,
+                requestBody: session.request.message,
                 override: { response: null, statusCode: override.statusCode },
               });
               return await finalizeErrorResponse(
@@ -406,6 +418,7 @@ export class ProxyErrorHandler {
               error,
               currentFallbackMessage: clientErrorMessage,
               settings,
+              requestBody: session.request.message,
               override: { response: null, statusCode: null },
             });
             return await finalizeErrorResponse(
@@ -437,6 +450,7 @@ export class ProxyErrorHandler {
             error,
             currentFallbackMessage: clientErrorMessage,
             settings,
+            requestBody: session.request.message,
             override: hasExplicitOverrideMessage ? override : null,
           });
           const responseBody = {
@@ -494,6 +508,7 @@ export class ProxyErrorHandler {
           error,
           currentFallbackMessage: clientErrorMessage,
           settings,
+          requestBody: session.request.message,
           override: { response: null, statusCode: override.statusCode },
         });
 
@@ -597,6 +612,7 @@ export class ProxyErrorHandler {
       error,
       currentFallbackMessage: clientErrorMessage,
       settings,
+      requestBody: session.request.message,
       override: null,
     });
 

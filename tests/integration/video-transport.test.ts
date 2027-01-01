@@ -148,7 +148,7 @@ async function sendMaximum(multipart: boolean) {
     return inner.request(c.req.url, { ...init, body });
   });
   const response = await outer.request("http://localhost/v1/videos", init);
-  expect(await readVideoJson(response)).toEqual({
+  expect(await readVideoJson(response, provider)).toEqual({
     length: maxBytes,
     hash: expected.digest("hex"),
     contentType,

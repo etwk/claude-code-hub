@@ -3470,6 +3470,7 @@ export class ProxyForwarder {
     if (session.provider?.id != null) attemptedProviderIds.add(session.provider.id);
     await ProxyForwarder.clearSessionProviderBindings(session, attemptedProviderIds);
     throw ProxyForwarder.resolveHedgeTerminalError(
+      session,
       lastDispatchedError ?? lastError,
       null,
       dispatchedProviderIds.size
@@ -4986,14 +4987,13 @@ export class ProxyForwarder {
         throw await ProxyError.fromUpstreamResponse(
           response,
           { id: provider.id, name: provider.name },
-          // A speech refusal may echo the recording sent with the request: keep its reason only.
-          // The others may return raw media, or echo the upload.
-          isAudioSpeech
+          // A refusal of an upload may echo it, and a download's may be raw media: keep the
+          // reason only.
+          isAudioSpeech ||
+            session.isOpenAIImageMultipartRequest() ||
+            isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
             ? "reason"
-            : session.isOpenAIImageMultipartRequest() ||
-                isFileDownloadResponse(session.method, session.requestUrl.pathname, response)
-              ? "nothing"
-              : "all"
+            : "all"
         );
       } finally {
         clearScheduledResponseTimeout();
@@ -5695,6 +5695,7 @@ export class ProxyForwarder {
           terminalError === lastDispatchedError ? lastDispatchedErrorCategory : lastErrorCategory;
         await settleFailure(
           ProxyForwarder.resolveHedgeTerminalError(
+            session,
             terminalError,
             terminalErrorCategory,
             dispatchedProviderIds.size
@@ -5744,7 +5745,7 @@ export class ProxyForwarder {
             providerName: initialProvider.name,
           });
 
-          lastError = ProxyForwarder.buildAllProvidersUnavailableError(lastError);
+          lastError = ProxyForwarder.buildAllProvidersUnavailableError(session, lastError);
           lastErrorCategory = null;
           noMoreProviders = true;
           abortAllAttempts(undefined, "hedge_launch_failed");
@@ -6875,6 +6876,7 @@ export class ProxyForwarder {
       const terminalErrorCategory =
         terminalError === lastDispatchedError ? lastDispatchedErrorCategory : lastErrorCategory;
       return ProxyForwarder.resolveHedgeTerminalError(
+        session,
         terminalError,
         terminalErrorCategory,
         dispatchedProviders.size
@@ -8438,7 +8440,7 @@ export class ProxyForwarder {
             // Stop Discovery immediately so the same invalid request is not
             // fanned out or masked by a later generic fallback error.
             await settleFailure(
-              ProxyForwarder.resolveHedgeTerminalError(lastError, lastErrorCategory),
+              ProxyForwarder.resolveHedgeTerminalError(session, lastError, lastErrorCategory),
               { preserveBinding: true }
             );
             return;
@@ -9006,7 +9008,7 @@ export class ProxyForwarder {
         if (settled || committed) return;
         bindingWriteAllowed = false;
         coordinator.cancelRequest();
-        void settleFailure(ProxyForwarder.buildAllProvidersUnavailableError(null), {
+        void settleFailure(ProxyForwarder.buildAllProvidersUnavailableError(session, null), {
           preserveBinding: true,
         }).catch((error) => logger.warn("[Discovery] Lease ownership lost", { error }));
       },
@@ -9126,7 +9128,7 @@ export class ProxyForwarder {
     void retainRequestMemoryUntil(
       orchestrate().catch(async (error) => {
         const normalized = error instanceof Error ? error : new Error(String(error));
-        await settleFailure(ProxyForwarder.resolveHedgeTerminalError(normalized, null));
+        await settleFailure(ProxyForwarder.resolveHedgeTerminalError(session, normalized, null));
       }),
       "hedge-orchestrate"
     );
@@ -9477,7 +9479,10 @@ export class ProxyForwarder {
     return true;
   }
 
-  private static buildAllProvidersUnavailableError(finalError?: Error | null): ProxyError {
+  private static buildAllProvidersUnavailableError(
+    session: ProxySession,
+    finalError: Error | null
+  ): ProxyError {
     const safeClientMessageCandidate =
       finalError instanceof ProxyError &&
       (finalError.upstreamError?.rawBody ||
@@ -9489,6 +9494,7 @@ export class ProxyForwarder {
             candidateMessage: finalError.upstreamError?.safeClientMessageCandidate,
             candidateMessages: [finalError.upstreamError?.body, finalError.message],
             providerName: finalError.upstreamError?.providerName ?? null,
+            requestBody: session.request.message,
           }) ?? undefined)
         : undefined;
 
@@ -9499,6 +9505,7 @@ export class ProxyForwarder {
   }
 
   private static resolveHedgeTerminalError(
+    session: ProxySession,
     lastError: Error | null,
     lastErrorCategory: ErrorCategory | null,
     providersAttemptedCount: number = 0
@@ -9544,7 +9551,7 @@ export class ProxyForwarder {
       }
     }
 
-    return ProxyForwarder.buildAllProvidersUnavailableError(lastError);
+    return ProxyForwarder.buildAllProvidersUnavailableError(session, lastError);
   }
 
   private static async readFirstReadableChunk(

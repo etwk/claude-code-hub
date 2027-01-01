@@ -427,7 +427,9 @@ describe("music submission", () => {
     expect(response.status).toBe(status);
     expect(mocks.reject).not.toHaveBeenCalled();
     expect(mocks.release).toHaveBeenCalledOnce();
-    expect(JSON.stringify(await response.json())).not.toMatch(/trace|socket|music\.invalid/);
+    // A provider's reason is relayed, as on every route; where it came from and a transport
+    // failure are not.
+    expect(JSON.stringify(await response.json())).not.toMatch(/socket|music\.invalid/);
   });
 
   it.each([
@@ -513,12 +515,12 @@ describe("music jobs", () => {
       code: "music_not_cancellable",
       message: "Only queued songs can be cancelled.",
     });
-    // Another provider conflict is still a provider failure, without the provider's words.
+    // Another provider conflict is still a provider failure, in the provider's words.
     const other = await call(`/v1/music/${stale.id}/cancel`, { method: "POST" });
     expect(other.status).toBe(409);
     expect(await error(other)).toMatchObject({
       code: "other_conflict",
-      message: "Music provider request failed.",
+      message: "worker 3 claimed it",
     });
     expect(sent.map((entry) => entry.path)).toEqual([
       `/v1/music/${UPSTREAM}/cancel`,

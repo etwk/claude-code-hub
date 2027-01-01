@@ -37,6 +37,7 @@ function createSession(): any {
   return {
     sessionId: null,
     messageContext: null,
+    request: { message: {} },
     startTime: Date.now(),
     getProviderChain: () => [],
     getCurrentModel: () => null,

@@ -318,7 +318,9 @@ export function LogicTraceTab({
                 ? t("blocked.sensitiveWord")
                 : blockedBy === "local_capacity"
                   ? t("blocked.localCapacity")
-                  : blockedBy}
+                  : blockedBy === "request_intake"
+                    ? t("blocked.requestIntake")
+                    : blockedBy}
             </Badge>
           </div>
           {parsedBlockedReason && (

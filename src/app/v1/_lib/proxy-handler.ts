@@ -16,7 +16,11 @@ import { tryFakeStreamingPath } from "./proxy/fake-streaming/proxy-integration";
 import { detectClientFormat, detectFormatByEndpoint } from "./proxy/format-mapper";
 import { ProxyForwarder } from "./proxy/forwarder";
 import { GuardPipelineBuilder } from "./proxy/guard-pipeline";
-import { recordPreAuthLocalCapacityRejection } from "./proxy/local-capacity-log";
+import {
+  recordGuardRefusal,
+  recordIntakeRefusal,
+  recordPreAuthLocalCapacityRejection,
+} from "./proxy/refusal-log";
 import { ProxyResponseHandler } from "./proxy/response-handler";
 import { normalizeResponseInput } from "./proxy/response-input-rectifier";
 import { ProxyResponses } from "./proxy/responses";
@@ -135,7 +139,10 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
       if (!isReplayServe && !isHandledWarmup) {
         await trackObservedSession(session);
       }
-      return await attachSessionIdToErrorResponse(session.sessionId, early);
+      const response = await attachSessionIdToErrorResponse(session.sessionId, early);
+      // A replay serves an earlier reply, which has its own row; it is not a refusal.
+      if (response.status >= 400 && !isReplayServe) void recordGuardRefusal(session, response);
+      return response;
     }
 
     const observedSessionIdentity = await trackObservedSession(session);
@@ -202,7 +209,18 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
       databasePool: databaseError?.pool,
     });
     if (session) {
-      return await ProxyErrorHandler.handle(session, error);
+      const response = await ProxyErrorHandler.handle(session, error);
+      // Refused before forwarding and before the usage row exists. Local capacity and a
+      // caller that left have records of their own.
+      if (
+        session.forwardStartTime === null &&
+        !session.messageContext &&
+        !isLocalCapacityError(error) &&
+        response.status !== 499
+      ) {
+        void recordGuardRefusal(session, response);
+      }
+      return response;
     }
     if (isLocalCapacityError(error)) {
       // 正文准入在认证之前：没有 session 可写库，尽力按请求头归属，不阻塞 429 响应。
@@ -210,11 +228,13 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
       return buildLocalCapacityResponse();
     }
 
-    if (error instanceof ProxyError) {
-      return ProxyResponses.buildError(error.statusCode, error.getClientSafeMessage());
-    }
-
-    return ProxyResponses.buildError(500, UNKNOWN_PROXY_ERROR_MESSAGE);
+    const response =
+      error instanceof ProxyError
+        ? ProxyResponses.buildError(error.statusCode, error.getClientSafeMessage())
+        : ProxyResponses.buildError(500, UNKNOWN_PROXY_ERROR_MESSAGE);
+    // Refused while the request was read, before anything knew its caller.
+    void recordIntakeRefusal(c, response, handlerStartedAt);
+    return response;
   } finally {
     // 11. 只释放本次请求实际获得的计数，无论成功失败都执行。
     await releaseConcurrentCounts?.();

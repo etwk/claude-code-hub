@@ -244,6 +244,20 @@ describe("speech WebSocket gateway", () => {
     }
   );
 
+  it("relays the reason the gateway gave for refusing a speech request", async () => {
+    const reason = "input must be at most 4,096 characters. (cch_session_id: s1)";
+    const { open } = await serve((req, res) => {
+      req.resume();
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: reason, type: "invalid_request_error" } }));
+    });
+    const { client, events } = open();
+    await once(client, "open");
+    send(client, update, append, finish);
+    expect((await once(client, "close"))[0]).toBe(1008);
+    expect(events.at(-1)).toMatchObject({ type: "error", error: { message: reason } });
+  });
+
   it.each(["disconnect", "shutdown", "overflow"])(
     "aborts work and drops pending commits on %s",
     async (cause) => {

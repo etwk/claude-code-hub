@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { ProxyError } from "@/app/v1/_lib/proxy/errors";
+import { isRetryableSameProviderHttpError, ProxyError } from "@/app/v1/_lib/proxy/errors";
 
 const provider = { id: 7, name: "worker" };
 const reason = "reference must be 1 to 30 seconds of speech.";
@@ -24,6 +24,7 @@ describe("what is kept of an upstream error reply", () => {
       providerName: "worker",
       requestId: "upstream-1",
       safeClientMessageCandidate: reason,
+      reasonOnly: true,
     });
     expect(error.getDetailedErrorMessage()).toBe(
       `Provider worker returned 400: invalid_request_error: ${reason}`
@@ -36,7 +37,9 @@ describe("what is kept of an upstream error reply", () => {
       provider,
       "reason"
     );
-    expect(error.message).toBe(`${`${reason} ${echo}`.slice(0, 500)}...`);
+    // Cut once, to the bound the relay keeps, the ellipsis included.
+    expect(error.message).toBe(`${`${reason} ${echo}`.slice(0, 497)}...`);
+    expect(error.message).toHaveLength(500);
     expect(error.upstreamError?.safeClientMessageCandidate).toBe(error.message);
   });
 
@@ -63,7 +66,12 @@ describe("what is kept of an upstream error reply", () => {
       "reason"
     );
     expect(error.message).toBe("Provider returned HTTP 422");
-    expect(error.upstreamError).toEqual({ body: "", providerId: 7, providerName: "worker" });
+    expect(error.upstreamError).toEqual({
+      body: "",
+      providerId: 7,
+      providerName: "worker",
+      reasonOnly: true,
+    });
     expect(cancelled).toBe(true);
     expect(sent).toBeLessThan(128 * 1024);
   });
@@ -78,25 +86,54 @@ describe("what is kept of an upstream error reply", () => {
     expect(error.upstreamError?.safeClientMessageCandidate).toBeUndefined();
   });
 
-  it("keeps nothing of a reply that may be raw media, whatever it says", async () => {
+  it("leaves a reply unread that does not say it is JSON, whatever it holds", async () => {
+    let pulled = 0;
     let cancelled = false;
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        controller.enqueue(
-          new TextEncoder().encode(JSON.stringify({ error: { message: reason } }))
-        );
+    // Media may never end: reading it would never return.
+    const body = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulled++;
+          controller.enqueue(
+            new TextEncoder().encode(JSON.stringify({ error: { message: reason } }))
+          );
+        },
+        cancel() {
+          cancelled = true;
+        },
       },
-      cancel() {
-        cancelled = true;
-      },
-    });
+      { highWaterMark: 0 }
+    );
     const error = await ProxyError.fromUpstreamResponse(
-      new Response(body, { status: 404, headers: { "content-type": "application/json" } }),
+      new Response(body, { status: 404, headers: { "content-type": "application/octet-stream" } }),
       provider,
-      "nothing"
+      "reason"
     );
     expect(error.message).toBe("Provider returned HTTP 404");
-    expect(error.upstreamError).toEqual({ body: "", providerId: 7, providerName: "worker" });
+    expect(error.upstreamError?.safeClientMessageCandidate).toBeUndefined();
+    expect(pulled).toBe(0);
     expect(cancelled).toBe(true);
   });
+
+  it.each(["reason", "all"] as const)(
+    "notes an upstream's x-should-retry: false, and only that (%s)",
+    async (keep) => {
+      const refused = async (status: number, headers: Record<string, string>) =>
+        ProxyError.fromUpstreamResponse(
+          Response.json({ error: { message: "busy" } }, { status, headers }),
+          provider,
+          keep
+        );
+      for (const status of [408, 429, 503]) {
+        const told = await refused(status, { "x-should-retry": " FALSE " });
+        expect(told.upstreamError?.shouldRetry).toBe(false);
+        expect(isRetryableSameProviderHttpError(told)).toBe(false);
+        for (const headers of [{}, { "x-should-retry": "true" }, { "x-should-retry": "no" }]) {
+          const untold = await refused(status, headers);
+          expect(untold.upstreamError?.shouldRetry).toBeUndefined();
+          expect(isRetryableSameProviderHttpError(untold)).toBe(true);
+        }
+      }
+    }
+  );
 });

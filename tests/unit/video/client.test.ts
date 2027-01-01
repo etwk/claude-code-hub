@@ -1,12 +1,18 @@
 // @vitest-environment node
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { afterAll, beforeAll, expect, test } from "vitest";
+import { afterAll, beforeAll, expect, test, vi } from "vitest";
+
+const settings = vi.hoisted(() => ({ passThroughUpstreamErrorMessage: true }));
+vi.mock("@/lib/config/system-settings-cache", () => ({
+  getCachedSystemSettings: async () => settings,
+}));
+
 import { fetchVideo, readVideoJson } from "@/app/v1/_lib/video/client";
 import { VideoError } from "@/app/v1/_lib/video/types";
 import type { Provider } from "@/types/provider";
 
-const provider = { key: "local-test-caller" } as Provider;
+const provider = { key: "local-test-caller", name: "video-worker" } as Provider;
 const received: string[] = [];
 const media = new Uint8Array([0, 0xff, 0, 1, 0x80]);
 const server = createServer((req, res) => {
@@ -75,22 +81,51 @@ test("preserves a partial thumbnail and only download headers", async () => {
 
 test("preserves a provider 409 instead of looking for another provider", async () => {
   const response = await fetchVideo(provider, "/v1/videos/queued/content", {});
-  await expect(readVideoJson(response)).rejects.toMatchObject({
+  await expect(readVideoJson(response, provider)).rejects.toMatchObject({
     status: 409,
     code: "video_not_ready",
+    message: "Video is queued",
   });
 });
 
-test("returns a gateway-owned English error without reflecting provider input", async () => {
-  const response = Response.json(
-    { error: { code: "invalid_prompt", message: "无效输入 data:image/png;base64,private" } },
-    { status: 400 }
-  );
-  await expect(readVideoJson(response)).rejects.toMatchObject({
+test("relays a provider's reason for a refusal, as every proxied route does", async () => {
+  const refusal = (message: string, status = 400) =>
+    readVideoJson(
+      Response.json({ error: { code: "invalid_prompt", message } }, { status }),
+      provider
+    );
+  await expect(refusal("seconds must be 4, 8 or 12; got 10.")).rejects.toMatchObject({
     status: 400,
     code: "invalid_prompt",
+    message: "seconds must be 4, 8 or 12; got 10.",
+  });
+  // What the sanitizer removes for every route is removed here too.
+  await expect(
+    refusal("The queue is full at render-7.internal.example.", 503)
+  ).rejects.toMatchObject({ status: 503, message: "The queue is full" });
+  for (const hidden of [
+    "无效输入 data:image/png;base64,private",
+    "video-worker refused the prompt",
+    "Bearer sk-live-0123456789abcdef0123 was refused",
+  ]) {
+    await expect(refusal(hidden)).rejects.toMatchObject({
+      status: 400,
+      message: expect.not.stringMatching(/无效|video-worker|sk-live/),
+    });
+  }
+  await expect(refusal("无效输入 data:image/png;base64,private")).rejects.toMatchObject({
     message: "Video provider request failed.",
   });
+  // An operator who turned the relay off gets the gateway's words, as on every route.
+  settings.passThroughUpstreamErrorMessage = false;
+  try {
+    await expect(refusal("seconds must be 4, 8 or 12; got 10.")).rejects.toMatchObject({
+      status: 400,
+      message: "Video provider request failed.",
+    });
+  } finally {
+    settings.passThroughUpstreamErrorMessage = true;
+  }
 });
 
 test.each(["retry", "offline"])("does not replay a POST on %s", async (path) => {
@@ -155,10 +190,15 @@ test("control messages are bounded and non-JSON or malformed objects are rejecte
     "<html>",
     JSON.stringify({ prompt: "a".repeat(256 * 1024) }),
   ]) {
-    await expect(readVideoJson(new Response(payload))).rejects.toMatchObject({ status: 502 });
+    await expect(readVideoJson(new Response(payload), provider)).rejects.toMatchObject({
+      status: 502,
+    });
   }
   await expect(
-    readVideoJson(Response.json({ error: { message: "private details" } }, { status: 403 }))
+    readVideoJson(
+      Response.json({ error: { message: "private details" } }, { status: 403 }),
+      provider
+    )
   ).rejects.toMatchObject({ status: 502, message: "Video provider request failed." });
 });
 

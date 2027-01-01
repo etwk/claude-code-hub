@@ -1,7 +1,9 @@
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { request } from "undici";
+import { getCachedSystemSettings } from "@/lib/config/system-settings-cache";
 import type { Provider } from "@/types/provider";
+import { deriveClientSafeUpstreamErrorMessage } from "../proxy/client-error-message";
 import { JOB_WORDS, type JobKind, VideoError } from "./types";
 
 // Only control responses are JSON. Neither uploads nor media downloads enter this reader.
@@ -82,6 +84,7 @@ export async function fetchVideo(
 
 export async function readVideoJson(
   response: Response,
+  provider: Pick<Provider, "name">,
   kind: JobKind = "video"
 ): Promise<Record<string, unknown>> {
   const reader = response.body?.getReader();
@@ -108,14 +111,30 @@ export async function readVideoJson(
   if (!data || typeof data !== "object" || Array.isArray(data)) throw invalidVideoResponse(kind);
   const record = data as Record<string, unknown>;
   if (!response.ok) {
-    const error = record.error as { code?: unknown } | null;
-    // Provider messages can contain submitted media, credentials or non-English diagnostics.
+    const error = record.error as { code?: unknown; message?: unknown } | null;
     const code =
       typeof error?.code === "string" && /^[a-z0-9_]{1,64}$/.test(error.code)
         ? error.code
         : undefined;
-    const status = [401, 403].includes(response.status) ? 502 : response.status;
-    throw new VideoError(status, `${JOB_WORDS[kind].service} provider request failed.`, code);
+    // A refusal of the gateway's own credential is the gateway's to explain, not the caller's.
+    const credential = [401, 403].includes(response.status);
+    // Provider messages can contain submitted media, credentials or non-English diagnostics:
+    // the reason reaches the caller through the sanitizer every proxied route uses.
+    const settings = await getCachedSystemSettings().catch(() => null);
+    const reason =
+      !credential &&
+      (settings?.passThroughUpstreamErrorMessage ?? true) &&
+      typeof error?.message === "string"
+        ? deriveClientSafeUpstreamErrorMessage({
+            candidateMessage: error.message,
+            providerName: provider.name,
+          })
+        : null;
+    throw new VideoError(
+      credential ? 502 : response.status,
+      reason ?? `${JOB_WORDS[kind].service} provider request failed.`,
+      code
+    );
   }
   return record;
 }

@@ -252,6 +252,7 @@
         "type": "ブロックタイプ",
         "sensitiveWord": "機密語句ブロック",
         "localCapacity": "ローカル処理容量不足",
+        "requestIntake": "リクエスト読み取り時に拒否",
         "word": "機密語句",
         "matchType": "一致タイプ",
         "matchTypeContains": "部分一致",

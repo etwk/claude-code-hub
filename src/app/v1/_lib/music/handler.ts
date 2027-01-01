@@ -180,7 +180,7 @@ async function send(actor: VideoActor, request: Request, id: string, signal: Abo
       if (neverSent(error)) sent = false;
       throw error;
     });
-    const data = await readVideoJson(response, "music").catch((error: unknown) => {
+    const data = await readVideoJson(response, actor.provider, "music").catch((error: unknown) => {
       // The provider answers these before it stores a song.
       refused =
         error instanceof VideoError &&
@@ -215,7 +215,9 @@ async function cancelMusic(actor: VideoActor, job: VideoJob, signal: AbortSignal
     { method: "POST", signal },
     "music"
   );
-  const data = await readVideoJson(response, "music").catch(rethrowCancelRefusal("music"));
+  const data = await readVideoJson(response, actor.provider, "music").catch(
+    rethrowCancelRefusal("music")
+  );
   if (data.status !== "cancelled") throw invalidVideoResponse("music");
   return json(await syncMusic(job, data));
 }
@@ -240,7 +242,7 @@ async function deleteMusic(actor: VideoActor, job: VideoJob, signal: AbortSignal
       { method: "DELETE", signal },
       "music"
     );
-    const deleted = await readVideoJson(result, "music");
+    const deleted = await readVideoJson(result, actor.provider, "music");
     if (deleted.id !== locked.upstreamId || deleted.deleted !== true)
       throw invalidVideoResponse("music");
     await removeJob(locked);

@@ -152,7 +152,7 @@ export async function streamContent(
       if (contentRange) result.set("content-range", contentRange);
       return new Response(null, { status: 416, headers: result });
     }
-    if (!response.ok) await readVideoJson(response, kind);
+    if (!response.ok) await readVideoJson(response, actor.provider, kind);
     if (
       !response.body ||
       ![200, 206].includes(response.status) ||
