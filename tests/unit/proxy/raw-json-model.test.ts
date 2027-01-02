@@ -1,6 +1,9 @@
 import { isUtf8 } from "node:buffer";
 import { isDeepStrictEqual } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { computeFingerprintChain } from "@/app/v1/_lib/proxy/affinity/fingerprint";
+import { extractTextFromMessages } from "@/lib/message-extractor";
+import { stableStringify } from "@/lib/request-identity";
 import {
   type ByteViews,
   RawJsonBody,
@@ -167,6 +170,83 @@ describe("scanJsonObject", () => {
     expect(
       scanJsonObject(bytesOf(`{"a":${'[{"b":'.repeat(depth)}1${"}]".repeat(depth - 1)}}`))
     ).toBeNull();
+  });
+});
+
+describe("Indexed Chat Completions", () => {
+  const large = `data:image/png;base64,${"eA==".repeat(40_000)}`;
+  const source = ` { "model" : "alias", "messages": [{"role":"user","content":[{"type":"text","text":"check me"},{"type":"image_url","image_url":{"url":"${large}"}}]}],"seed":9007199254740993 }\n`;
+
+  it("keeps nested strings undecoded on a redirect and isolates subsequent attempts", () => {
+    const bytes = bytesOf(source);
+    const decode = vi.spyOn(TextDecoder.prototype, "decode");
+    try {
+      const raw = RawJsonBody.fromChat(bytes)!;
+      const initial = raw.message();
+      const next = raw.cloneMessage(initial);
+      next.model = "target";
+      const sent = raw.serialize(next);
+      expect(extractTextFromMessages(next)).toEqual(["check me"]);
+      expect(decode.mock.calls.every(([chunk]) => (chunk?.byteLength ?? 0) < 1024)).toBe(true);
+      expect(textOf(sent)).toBe(source.replace('"alias"', '"target"'));
+      expect(
+        sent.parts
+          .filter((part) => part.buffer !== bytes.buffer)
+          .map((part) => Buffer.from(part).toString())
+      ).toEqual(['"target"']);
+      const messages = next.messages as { content: { image_url: { url: string } }[] }[];
+      messages[0].content[1].image_url.url = "replacement";
+      expect(JSON.parse(textOf(raw.serialize(next))).messages[0].content[1].image_url.url).toBe(
+        "replacement"
+      );
+      expect(textOf(raw.serialize(initial))).toBe(source);
+    } finally {
+      decode.mockRestore();
+    }
+  });
+
+  it("exposes exactly the ordinary logical body to sensitive checks, replay and affinity", () => {
+    const prompt = `a\n"${large}é`;
+    const input = JSON.stringify({
+      model: "m",
+      messages: [{ role: "user", content: prompt }],
+      stream: true,
+    });
+    const parsed = JSON.parse(input);
+    const raw = RawJsonBody.fromChat(bytesOf(input))!;
+    const message = raw.message();
+    expect(extractTextFromMessages(message)).toEqual([prompt]);
+    expect(stableStringify(message)).toBe(stableStringify(parsed));
+    expect(computeFingerprintChain(message, "openai", 4)).toEqual(
+      computeFingerprintChain(parsed, "openai", 4)
+    );
+    expect(textOf(raw.serialize(message))).toBe(input);
+  });
+
+  it("uses native parsing for duplicate fields at any depth, invalid input and extreme nesting", () => {
+    for (const text of [
+      '{"messages":[],"messag\\u0065s":[]}',
+      '{"messages":[{"role":"user","r\\u006fle":"assistant"}]}',
+      '{"messages":[{"content":"bad\\q"}]}',
+      `{"messages":${"[".repeat(70)}0${"]".repeat(70)}}`,
+      '{"messages":[],"value":1e999}',
+    ])
+      expect(RawJsonBody.fromChat(bytesOf(text))).toBeNull();
+  });
+
+  it("matches the native parser across varied JSON and preserves unrelated bytes", () => {
+    const next = random(12);
+    for (let i = 0; i < 250; i++) {
+      const text = `{"messages":[${jsonText(next, 1)}],"model":"name"}`;
+      const raw = RawJsonBody.fromChat(bytesOf(text));
+      if (!raw) continue; // Duplicate fields use ordinary last-value-wins parsing.
+      const message = raw.message();
+      expect(message).toStrictEqual(JSON.parse(text));
+      message.stream_options = { include_usage: true };
+      expect(textOf(raw.serialize(message))).toBe(
+        `${text.slice(0, -1)},"stream_options":{"include_usage":true}}`
+      );
+    }
   });
 });
 

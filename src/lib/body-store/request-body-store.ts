@@ -36,12 +36,46 @@ const ADMISSION_WAIT_MS = 20000;
  */
 export type RequestBodyUse = "values" | "bytes";
 
-/** Parsing builds V8 heap objects; refuse one that would take most of the heap left. */
-function assertHeapRoom(bytes: number): void {
+// The governor shares a RAM budget across workers. A single worker can run out of V8 heap
+// well before that budget is spent, and concurrent disk reads all see the same free heap.
+// Account for outstanding large parses synchronously, before reading them back from disk.
+const heapKey = Symbol.for("cch.requestHeap");
+const heapState = globalThis as typeof globalThis & { [heapKey]?: { reserved: number } };
+const heapBudget = (heapState[heapKey] ??= { reserved: 0 });
+
+function guardHeap(lease: MemoryLease, peak: number, retained: number): MemoryLease {
+  if (!getMemoryGovernor().enabled) return lease;
   const heap = getHeapStatistics();
-  if (getMemoryGovernor().enabled && bytes > (heap.heap_size_limit - heap.used_heap_size) * 0.5) {
+  // Small work still gets the physical headroom check but isn't queued behind bulk work.
+  const bulk = peak >= 1024 * 1024;
+  if (
+    peak > (heap.heap_size_limit - heap.used_heap_size) / 2 ||
+    (bulk && peak + heapBudget.reserved > heap.heap_size_limit / 2)
+  ) {
     throw new LocalCapacityError();
   }
+  if (!bulk) return lease;
+  let charged = peak;
+  heapBudget.reserved += charged;
+  return {
+    get reservedBytes() {
+      return lease.reservedBytes;
+    },
+    tryGrow: lease.tryGrow,
+    tryGrowAsync: lease.tryGrowAsync,
+    shrinkTo(bytes) {
+      lease.shrinkTo(bytes);
+      if (charged > retained && bytes <= retained) {
+        heapBudget.reserved -= charged - retained;
+        charged = retained;
+      }
+    },
+    release() {
+      heapBudget.reserved -= charged;
+      charged = 0;
+      lease.release();
+    },
+  };
 }
 
 /**
@@ -58,9 +92,14 @@ export async function reserveParsedValues(
     ADMISSION_WAIT_MS,
     "body_materialize"
   );
-  retainRequestMemory(request, lease);
-  assertHeapRoom(parsed.capacityBytes);
-  return lease;
+  try {
+    const guarded = guardHeap(lease, parsed.capacityBytes, parsed.retainedBytes);
+    retainRequestMemory(request, guarded);
+    return guarded;
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
 }
 
 /** 入站流只有一个消费者；大正文可重读落盘，解压逐块校验输出上限。 */
@@ -76,6 +115,7 @@ export async function loadRequestBody(
   lease: MemoryLease;
   /** 调用方完成解析后应把 lease 收缩到该值。 */
   retainedBytes: number;
+  structureBytes: number;
 }> {
   const governor = getMemoryGovernor();
   const started = performance.now();
@@ -247,13 +287,24 @@ export async function loadRequestBody(
       materializedLease.shrinkTo(capacityBytes);
       source.restoreMemoryAfterAdmission();
     }
-    assertHeapRoom(values ? capacityBytes : estimate.structureBytes);
+    materializedLease = guardHeap(
+      materializedLease,
+      values ? capacityBytes : estimate.structureBytes,
+      values ? retainedBytes : estimate.structureBytes
+    );
     const buffer = await source.arrayBuffer();
     materializedLease.shrinkTo(capacityBytes);
     governor.observe("body_materialize", performance.now() - materializeStarted, source.byteLength);
     const lease = materializedLease;
     materializedLease = null;
-    return { buffer, encoding, originalByteLength, lease, retainedBytes };
+    return {
+      buffer,
+      encoding,
+      originalByteLength,
+      lease,
+      retainedBytes,
+      structureBytes: estimate.structureBytes,
+    };
   } finally {
     await Promise.allSettled([
       raw.dispose(() => rawLease.release()),

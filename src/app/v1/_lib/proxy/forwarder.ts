@@ -36,7 +36,8 @@ import { recordEndpointFailure, recordEndpointSuccess } from "@/lib/endpoint-cir
 import { applyGeminiGoogleSearchOverrideWithAudit } from "@/lib/gemini/provider-overrides";
 import { isLangfuseEnabled } from "@/lib/langfuse";
 import { logger } from "@/lib/logger";
-import { getMemoryGovernor, isLocalCapacityError } from "@/lib/memory/governor";
+import { getMemoryGovernor } from "@/lib/memory/governor";
+import { LOCAL_CAPACITY_ERROR_CODE } from "@/lib/memory/http";
 import {
   retainCurrentRequestMemory,
   retainRequestMemoryUntil,
@@ -134,6 +135,7 @@ import {
   isClientAbortError,
   isEmptyResponseError,
   isHttp2Error,
+  isLocalCapacityRejection,
   isProviderLocalModelUnavailableError,
   isRetryableSameProviderHttpError,
   isRetryableUpstreamStorageCapacityError,
@@ -162,7 +164,7 @@ import {
 } from "./openai-image-compat";
 import { ProxyProviderRequestFilter } from "./provider-request-filter";
 import { ProxyProviderResolver } from "./provider-selector";
-import { ByteViews, RawJsonValue } from "./raw-json-model";
+import { ByteViews, isByteBackedString, RawJsonValue } from "./raw-json-model";
 import { abortReplayOwnership, releaseReplayOwnership } from "./replay/replay-spool";
 import {
   isFileDownloadResponse,
@@ -1113,7 +1115,12 @@ function buildEndpointAttemptKey(endpointId: number | null, endpointUrl: string)
  * (never with the routing baseline). Scan for private keys and copy changed
  * ancestors in the same pass. Opaque native fields are not traversed.
  */
-function filterPrivateParameters(obj: unknown, recursive: boolean, detach: boolean): unknown {
+function filterPrivateParameters(
+  obj: unknown,
+  recursive: boolean,
+  detach: boolean,
+  lazy = false
+): unknown {
   if (typeof obj !== "object" || obj === null) return obj;
   if (Array.isArray(obj)) {
     if (!recursive) return detach ? structuredClone(obj) : obj;
@@ -1121,7 +1128,7 @@ function filterPrivateParameters(obj: unknown, recursive: boolean, detach: boole
     let copy: unknown[] | undefined;
     for (let i = 0; i < obj.length; i++) {
       if (!(i in obj)) continue;
-      const value = filterPrivateParameters(obj[i], true, false);
+      const value = filterPrivateParameters(obj[i], true, false, lazy);
       if (!Object.is(value, obj[i])) (copy ??= obj.slice())[i] = value;
     }
     return copy ?? obj;
@@ -1137,9 +1144,12 @@ function filterPrivateParameters(obj: unknown, recursive: boolean, detach: boole
       (removedKeys ??= []).push(key);
       continue;
     }
+    // A validated string contains no private object members. A mutating final filter
+    // still receives a detached, materialized copy, and a private key was removed above.
+    if (lazy && !detach && isByteBackedString(source, key)) continue;
     const value = source[key];
     const clean = recursive
-      ? filterPrivateParameters(value, true, detach)
+      ? filterPrivateParameters(value, true, detach, lazy)
       : detach && typeof value === "object" && value !== null && !(value instanceof RawJsonValue)
         ? structuredClone(value)
         : value;
@@ -1165,9 +1175,13 @@ function hasNestedModelWrites(pathname: string): boolean {
 function prepareOutgoingBody(
   message: Record<string, unknown>,
   recursive: boolean,
-  detach: boolean
+  detach: boolean,
+  lazy = false
 ): Record<string, unknown> {
-  const filtered = filterPrivateParameters(message, recursive, detach) as Record<string, unknown>;
+  const filtered = filterPrivateParameters(message, recursive, detach, lazy) as Record<
+    string,
+    unknown
+  >;
   return filtered === message ? { ...filtered } : filtered;
 }
 
@@ -2314,7 +2328,7 @@ export class ProxyForwarder {
                   // response-handler 不会接手该响应：本层负责清理计时器与 agent 引用
                   runtime.clearResponseTimeout?.();
                   runtime.releaseAgent?.();
-                  if (isLocalCapacityError(gate.error)) throw gate.error;
+                  if (isLocalCapacityRejection(gate.error)) throw gate.error;
 
                   if (
                     gate.error instanceof StreamPrecommitError &&
@@ -2715,6 +2729,10 @@ export class ProxyForwarder {
           return response; // ⭐ 成功：立即返回，结束所有循环
         } catch (error) {
           lastError = error as Error;
+          if (isLocalCapacityRejection(lastError)) {
+            ProxyForwarder.releaseProviderSessionRef(session, currentProvider.id);
+            throw lastError;
+          }
           if (
             attemptDispatched ||
             (lastError instanceof ProxyError && lastError.upstreamError != null)
@@ -3992,7 +4010,9 @@ export class ProxyForwarder {
             !isAudioSpeech &&
               normalizedPath !== V1_ENDPOINT_PATHS.RERANK &&
               normalizedPath !== V1_ENDPOINT_PATHS.SYSTEMONE,
-            finalFilters?.mutatesBody === true || hasNestedModelWrites(requestPath)
+            finalFilters?.mutatesBody === true || hasNestedModelWrites(requestPath),
+            session.request.rawJson !== undefined &&
+              normalizedPath === V1_ENDPOINT_PATHS.CHAT_COMPLETIONS
           );
 
           // 将 metadata.user_id 注入放在私有参数过滤之后，避免受过滤逻辑影响。
@@ -4062,9 +4082,14 @@ export class ProxyForwarder {
             // The accepted reply format also follows what was sent (isAcceptedSpeechReply).
             session.request.message.timestamp_granularities = messageToSend.timestamp_granularities;
           }
-          // Audio multipart is serialized directly from text fields and opaque binary slices,
-          // and a speech body from the bytes received.
-          const rawJson = session.request.rawJson;
+          // A configured Zstd destination needs the ordinary string serializer. Otherwise
+          // splice only changed members into indexed JSON after the normal policy pipeline.
+          const indexedChat =
+            normalizedPath === V1_ENDPOINT_PATHS.CHAT_COMPLETIONS && session.request.rawJson;
+          const rawJson =
+            indexedChat && getEnvConfig().UPSTREAM_ZSTD_ORIGINS?.includes(new URL(proxyUrl).origin)
+              ? undefined
+              : session.request.rawJson;
           const bodyString =
             !rawJson &&
             (!audioMultipart || retainForwardedBody || process.env.NODE_ENV === "development")
@@ -4087,11 +4112,19 @@ export class ProxyForwarder {
           } else {
             requestBody = bodyString;
           }
-          session.forwardedRequestBody = retainForwardedBody
-            ? isAudioSpeech
-              ? session.request.log
-              : bodyString
-            : null;
+          if (indexedChat && requestBody instanceof ByteViews) {
+            session.forwardedRequestBody =
+              retainForwardedBody &&
+              (isLangfuseEnabled() || session.shouldPersistSessionRequestArtifacts())
+                ? Buffer.concat(requestBody.parts).toString("utf8")
+                : null;
+          } else {
+            session.forwardedRequestBody = retainForwardedBody
+              ? isAudioSpeech
+                ? session.request.log
+                : bodyString
+              : null;
+          }
           isStreaming =
             !isAudioSpeech &&
             !isSystemOneEndpointPath(requestPath) &&
@@ -4974,8 +5007,7 @@ export class ProxyForwarder {
       }
     }
 
-    // 检查 HTTP 错误状态（4xx/5xx 均视为失败，触发重试）
-    // 注意：用户要求所有 4xx 都重试，包括 401、403、429 等
+    // Convert non-success HTTP responses before the routing policy decides whether to retry.
     if (!response.ok) {
       // ⚠️ HTTP 错误：不要在读取响应体之前清除响应超时定时器
       // 原因：某些上游会在返回 4xx/5xx 后”卡住不结束 body”，
@@ -5318,8 +5350,9 @@ export class ProxyForwarder {
       settled = true;
       const attemptedProviderIds = new Set(launchedProviderIds);
       if (session.provider?.id != null) attemptedProviderIds.add(session.provider.id);
-      if (!isLocalCapacityError(error))
+      if (!isLocalCapacityRejection(error)) {
         await ProxyForwarder.clearSessionProviderBindings(session, attemptedProviderIds);
+      }
       resolveResult?.({ error });
     };
 
@@ -5495,7 +5528,11 @@ export class ProxyForwarder {
       });
     };
 
-    const abortAttempt = (attempt: StreamingHedgeAttempt, reason: string) => {
+    const abortAttempt = (
+      attempt: StreamingHedgeAttempt,
+      reason: string,
+      failureStatus?: number
+    ) => {
       if (attempt.settled) return;
       attempt.settled = true;
       if (attempt.thresholdTimer) {
@@ -5504,10 +5541,18 @@ export class ProxyForwarder {
       }
       attempts.delete(attempt);
       session.removeLiveActiveProvider(attempt.provider.id);
-      traceAttemptFinished(attempt, {
-        outcome: reason === "client_abort" ? "client_abort" : "cancelled",
-        cancellationKind: reason,
-      });
+      traceAttemptFinished(
+        attempt,
+        failureStatus === undefined
+          ? {
+              outcome: reason === "client_abort" ? "client_abort" : "cancelled",
+              cancellationKind: reason,
+            }
+          : { outcome: "failed", statusCode: failureStatus, reason }
+      );
+      if (reason === LOCAL_CAPACITY_ERROR_CODE) {
+        ProxyForwarder.releaseProviderSessionRef(session, attempt.provider.id);
+      }
 
       // 竞速输家计费开启：仅标记 + 记录决策链，不取消连接、不释放 agent。
       // 实际的后台 drain 由 runAttempt 的 .then 流程发起（它独占 reader，避免并发读）。
@@ -6015,6 +6060,16 @@ export class ProxyForwarder {
       }
       if (settled || winnerCommitted || attempt.settled) return;
 
+      // Settle a definitive capacity rejection before yielding to the classifier, a sibling
+      // winner, or downstream-abort health attribution.
+      if (isLocalCapacityRejection(error)) {
+        lastErrorCategory = ErrorCategory.LOCAL_OVERLOAD;
+        abortAttempt(attempt, LOCAL_CAPACITY_ERROR_CODE, 429);
+        abortAllAttempts(undefined, LOCAL_CAPACITY_ERROR_CODE);
+        await settleFailure(error);
+        return;
+      }
+
       // Claim the attempt's terminal race before awaiting asynchronous error classification. If
       // the downstream abort arrives while classification is in flight, the upstream error that
       // reached this handler first remains authoritative. A rectifier retry below reopens this
@@ -6090,11 +6145,6 @@ export class ProxyForwarder {
       }
 
       if (errorCategory === ErrorCategory.LOCAL_OVERLOAD) {
-        if (isLocalCapacityError(error)) {
-          abortAllAttempts(undefined, "local_capacity_exceeded");
-          await settleFailure(error);
-          return;
-        }
         const admission = findDbPoolAdmissionError(error);
         const safeAdmissionMessage = admission?.message ?? "Database pool admission exceeded";
         logger.warn("ProxyForwarder: Local database admission rejected during hedge", {
@@ -6771,7 +6821,7 @@ export class ProxyForwarder {
         session.setRoutingTraceSummary(
           hedgeMetrics.snapshot({
             outcome: lastErrorCategory === ErrorCategory.CLIENT_ABORT ? "client_abort" : "failed",
-            statusCode: isLocalCapacityError(result.error)
+            statusCode: isLocalCapacityRejection(result.error)
               ? 429
               : result.error instanceof ProxyError
                 ? result.error.statusCode
@@ -7390,7 +7440,11 @@ export class ProxyForwarder {
           });
         }
       }
-      const statusCode = error instanceof ProxyError ? error.statusCode : 503;
+      const statusCode = isLocalCapacityRejection(error)
+        ? 429
+        : error instanceof ProxyError
+          ? error.statusCode
+          : 503;
       session.setRoutingTraceSummary(
         discoveryMetrics.snapshot({
           outcome:
@@ -8144,6 +8198,11 @@ export class ProxyForwarder {
             dispatchedProviders.add(provider.id);
           }
           if (committed || settled || !attempt.pending) return;
+          if (isLocalCapacityRejection(error)) {
+            cleanupAttempt(attempt, null, { statusCode: 429, reason: LOCAL_CAPACITY_ERROR_CODE });
+            await settleFailure(error, { preserveBinding: true });
+            return;
+          }
           const stickyWaveForFallback =
             attempt.kind === "fallback"
               ? stickyTimeoutWaveReservation?.fallbackAttemptId === id
@@ -8200,11 +8259,6 @@ export class ProxyForwarder {
           }
 
           if (lastErrorCategory === ErrorCategory.LOCAL_OVERLOAD) {
-            if (isLocalCapacityError(lastError)) {
-              cleanupAttempt(attempt, null, { statusCode: 429, reason: "local_overload" });
-              await settleFailure(lastError, { preserveBinding: true });
-              return;
-            }
             const admission = findDbPoolAdmissionError(lastError);
             const safeAdmissionMessage = admission?.message ?? "Database pool admission exceeded";
             session.addProviderToChain(provider, {

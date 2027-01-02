@@ -1,6 +1,9 @@
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import path from "node:path";
+import { getHeapStatistics } from "node:v8";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+vi.mock("node:v8", { spy: true });
 
 vi.mock("@/drizzle/db", () => ({
   db: {
@@ -78,6 +81,34 @@ function estimateOf(bytes: Uint8Array): AllocationEstimate {
 }
 
 describe("解析后的请求额度按实际持有量占用", () => {
+  it("reserves overlapping V8 work before parsing and frees it when the response is cancelled", async () => {
+    const governor = installGovernor();
+    const heap = vi.mocked(getHeapStatistics);
+    const real = heap();
+    heap.mockReturnValue({ ...real, heap_size_limit: 20 * 1024 ** 2, used_heap_size: 0 });
+    const open = async (size: number) =>
+      withRequestMemoryLifetime(async () => {
+        const request = new Request("https://hub.test/v1/chat/completions", {
+          method: "POST",
+          body: JSON.stringify({
+            model: "m",
+            messages: [{ role: "user", content: "x".repeat(size) }],
+          }),
+        });
+        await ProxySession.fromContext(createContext(request));
+        return new Response("OK");
+      });
+    try {
+      const first = await open(1024 ** 2);
+      await expect(open(1024 ** 2)).rejects.toMatchObject({ statusCode: 429 });
+      expect(await (await open(512)).text()).toBe("OK");
+      await first.body!.cancel();
+      expect(await (await open(1024 ** 2)).text()).toBe("OK");
+      expect(governor.snapshot().usedBytes).toBe(0);
+    } finally {
+      heap.mockReset();
+    }
+  });
   it("持有量估算为原始字节、UTF-16 字符串、结构与出站副本，低于解析峰值", () => {
     const bytes = new TextEncoder().encode(
       JSON.stringify({ messages: [{ role: "user", content: "x".repeat(100_000) }] })

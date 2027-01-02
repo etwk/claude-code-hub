@@ -6,6 +6,8 @@ import type { MemoryLease } from "./governor";
 const DEFAULT_BACKGROUND_GRACE_MS = 150_000;
 const LOSER_DRAIN_MARGIN_MS = 30_000;
 
+type OwnedLease = Pick<MemoryLease, "reservedBytes" | "release">;
+
 interface LifetimeStatsState {
   active: number;
   forcedTotal: number;
@@ -38,7 +40,7 @@ function resolveBackgroundGraceMs(): number {
  */
 class RequestMemoryLifetime {
   private owners = 1;
-  private leases = new Set<MemoryLease>();
+  private leases = new Set<OwnedLease>();
   private retainers = new Map<object, string>();
   private disposers: Array<() => void> = [];
   private graceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -49,7 +51,7 @@ class RequestMemoryLifetime {
     stats.active++;
   }
 
-  add(lease: MemoryLease): boolean {
+  add(lease: OwnedLease): boolean {
     if (this.owners === 0) return false;
     this.leases.add(lease);
     return true;
@@ -185,7 +187,7 @@ export function getRequestMemoryLifetimeStats(): RequestMemoryLifetimeStats {
 globals[statsKey] = getRequestMemoryLifetimeStats;
 
 /** 返回 false 的独立调用方（或作用域已结束）仍可使用 GC 兜底；HTTP 入口总有明确所有者。 */
-export function attachRequestMemory(lease: MemoryLease): boolean {
+export function attachRequestMemory(lease: OwnedLease): boolean {
   return storage.getStore()?.add(lease) ?? false;
 }
 
@@ -281,11 +283,15 @@ export async function withRequestMemoryLifetime(
             cancel(reason) {
               beginCancel();
               return storage.run(lifetime, async () => {
+                // The cancellation itself may drain upstream or wait on a tee. It
+                // owns the leases until it settles, but is subject to the same grace.
+                const endCancellation = lifetime.retain("cancelled-response");
+                release();
                 try {
                   await reader.cancel(reason);
                 } finally {
                   reader.releaseLock();
-                  release();
+                  endCancellation();
                 }
               });
             },

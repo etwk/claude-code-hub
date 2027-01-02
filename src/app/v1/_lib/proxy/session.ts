@@ -15,11 +15,7 @@ import {
   normalizeEndpointPath,
   V1_ENDPOINT_PATHS,
 } from "@/app/v1/_lib/proxy/endpoint-paths";
-import {
-  cloneRawJsonMessage,
-  RawJsonBody,
-  rewriteRawJsonResponseInput,
-} from "@/app/v1/_lib/proxy/raw-json-model";
+import { RawJsonBody, rewriteRawJsonResponseInput } from "@/app/v1/_lib/proxy/raw-json-model";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
 import { MAX_DECOMPRESSED_REQUEST_BYTES } from "@/app/v1/_lib/proxy/request-body-codec";
 import { AllocationEstimate } from "@/lib/body-store/allocation-estimate";
@@ -162,7 +158,7 @@ export interface PricingModelOverride {
 export interface ProxyRequestPayload {
   message: Record<string, unknown>;
   buffer?: ArrayBuffer;
-  /** A JSON body forwarded as received (speech, OCR). It owns the bytes; `buffer` is unset. */
+  /** Original spans for chat, speech and OCR. Chat also exposes the same buffer for replay. */
   rawJson?: RawJsonBody;
   log: string;
   note?: string;
@@ -201,6 +197,8 @@ export class ProxySession {
   private readonly originalHeaders: Headers;
   readonly headerLog: string;
   readonly request: ProxyRequestPayload;
+  /** Size at intake, after decompression, before any provider or filter changes. */
+  readonly decodedRequestBodyBytes: number;
   readonly userAgent: string | null; // User-Agent（用于客户端类型分析）
   readonly clientAbortSignal: AbortSignal | null; // 客户端中断信号
   userName: string;
@@ -400,6 +398,8 @@ export class ProxySession {
     this.originalHeaders = new Headers(init.headers); // 原始 headers 的副本，用于检测过滤器修改
     this.headerLog = init.headerLog;
     this.request = init.request;
+    this.decodedRequestBodyBytes =
+      init.request.buffer?.byteLength ?? init.request.rawJson?.byteLength ?? 0;
     this.originalBodyHasModel = Object.hasOwn(init.request.message, "model");
     this.originalAnthropicThinking = extractNativeThinkingConfigFromRequestBody(
       init.request.message,
@@ -1472,7 +1472,7 @@ export class ProxySession {
     const message = baseline?.message ?? this.request.message;
     const pathname = baseline?.pathname ?? this.requestUrl.pathname;
     this.request.message = this.request.rawJson
-      ? cloneRawJsonMessage(message)
+      ? this.request.rawJson.cloneMessage(message)
       : structuredClone(message);
     if (!baseline) {
       // Transfer the pre-provider graph into the private, read-only baseline.
@@ -2189,6 +2189,30 @@ async function parseRequestBody(
   // 非 multipart：按 content-encoding（zstd/gzip/deflate/br）解压请求体，
   // 使下游模型解析、过滤、计费、日志与转发都基于明文。
   const requestBodyBuffer = loaded.buffer;
+  // Still a normal, fully guarded chat. Reserve for a full decode: any policy may read or
+  // transform the entire conversation. Index only large string-dominated objects; dense
+  // inputs are better served by the native parser than by keeping another object graph.
+  if (
+    normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.CHAT_COMPLETIONS &&
+    requestBodyBuffer.byteLength >= 1024 * 1024 &&
+    loaded.structureBytes <= requestBodyBuffer.byteLength / 4
+  ) {
+    const rawJson = RawJsonBody.fromChat(new Uint8Array(requestBodyBuffer));
+    if (rawJson) {
+      const message = rawJson.message();
+      loaded.lease.shrinkTo(loaded.retainedBytes);
+      return {
+        requestMessage: message,
+        requestBodyLog: "",
+        lazyLog: true,
+        requestBodyBuffer,
+        rawJson,
+        contentLength,
+        actualBodyBytes: receivedBodyBytes,
+        decodedContentEncoding: loaded.encoding ?? undefined,
+      };
+    }
+  }
   let requestBodyText = "";
   try {
     requestBodyText = new TextDecoder().decode(requestBodyBuffer);

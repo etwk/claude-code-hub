@@ -624,6 +624,7 @@ export async function addMessageRequestHedgeLoserCost(
 export type MessageRequestDetailsUpdate = {
   durationMs?: number;
   statusCode?: number;
+  blockedBy?: string;
   inputTokens?: number;
   outputTokens?: number;
   ttftMs?: number | null;
@@ -680,6 +681,9 @@ export async function updateMessageRequestDetails(
   }
   if (details.statusCode !== undefined) {
     updateData.statusCode = details.statusCode;
+  }
+  if (details.blockedBy !== undefined) {
+    updateData.blockedBy = details.blockedBy;
   }
   if (details.inputTokens !== undefined) {
     updateData.inputTokens = details.inputTokens;

@@ -215,6 +215,9 @@ export const EnvSchema = z.object({
   // 卡住的所有者标签；实际宽限不会短于 HEDGE_LOSER_DRAIN_TIMEOUT_MS + 30 秒。
   REQUEST_MEMORY_BACKGROUND_GRACE_MS: z.coerce.number().int().min(1000).default(150_000),
 
+  // Sum of decoded request bytes >= 1 MiB held by one authenticated key; independent of global admission.
+  CCH_LARGE_BODY_KEY_BUDGET_BYTES: optionalNumber(z.number().int().positive()),
+
   // 客户端断线后的 detached stream 使用进程级带权预算；内置 cluster 会先分摊容器总预算。
   DETACHED_STREAM_MAX_CONCURRENCY: z.coerce.number().int().min(1).max(4096).default(64),
   DETACHED_STREAM_BUDGET_BYTES: z.coerce

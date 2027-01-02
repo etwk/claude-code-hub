@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { resolveEndpointPolicy } from "@/app/v1/_lib/proxy/endpoint-policy";
 import { attachRequestMemory, withRequestMemoryLifetime } from "@/lib/memory/request-lifetime";
-import { MemoryGovernor } from "../../../server-lib/memory-governor";
+import { LocalCapacityError, MemoryGovernor } from "../../../server-lib/memory-governor";
 
 const mocks = vi.hoisted(() => ({
   pickRandomProviderWithExclusion: vi.fn(),
@@ -2718,6 +2718,143 @@ describe("ProxyForwarder - first-byte hedge scheduling", () => {
       })
     );
   });
+
+  test.each(["native", "relayed", "ordinary"] as const)(
+    "serial forwarding distinguishes a %s rejection from provider rate limiting",
+    async (kind) => {
+      vi.useFakeTimers();
+      const provider = createProvider({ firstByteTimeoutStreamingMs: 0, maxRetryAttempts: 2 });
+      const session = createSession();
+      session.request.message.stream = false;
+      setProviderWithSessionRef(session, provider);
+      const rejection =
+        kind === "native"
+          ? new LocalCapacityError()
+          : await UpstreamProxyError.fromUpstreamResponse(
+              Response.json(
+                {
+                  error: {
+                    code: kind === "relayed" ? "local_capacity_exceeded" : "rate_limit_error",
+                  },
+                },
+                { status: 429, headers: { "retry-after": "5" } }
+              ),
+              provider
+            );
+      const doForward = vi.spyOn(
+        ProxyForwarder as unknown as { doForward: (...args: unknown[]) => Promise<Response> },
+        "doForward"
+      );
+      doForward.mockRejectedValueOnce(rejection);
+      if (kind === "ordinary") {
+        doForward.mockRejectedValueOnce(rejection);
+        mocks.pickRandomProviderWithExclusion.mockResolvedValueOnce(null);
+      }
+
+      const result = ProxyForwarder.send(session).catch((error) => error);
+      await vi.advanceTimersByTimeAsync(200);
+      expect(await result).toBe(rejection);
+      if (kind === "ordinary") {
+        expect(doForward).toHaveBeenCalledTimes(2);
+        expect(mocks.recordFailure).toHaveBeenCalledWith(provider.id, rejection);
+        expect(mocks.pickRandomProviderWithExclusion).toHaveBeenCalledOnce();
+      } else {
+        expect(doForward).toHaveBeenCalledOnce();
+        expect(mocks.pickRandomProviderWithExclusion).not.toHaveBeenCalled();
+        expect(mocks.recordFailure).not.toHaveBeenCalled();
+        expect(mocks.recordEndpointFailure).not.toHaveBeenCalled();
+        expect(mocks.clearSessionProviders).not.toHaveBeenCalled();
+      }
+      expect(mocks.releaseProviderSession).toHaveBeenCalledExactlyOnceWith(
+        provider.id,
+        session.sessionId
+      );
+    }
+  );
+
+  test.each([false, true])(
+    "a capacity 429 cancels an active peer without health or binding mutations (discovery=%s)",
+    async (discoveryEnabled) => {
+      vi.useFakeTimers();
+      const provider = createProvider({ id: 1 });
+      const peer = createProvider({ id: 2 });
+      const session = createSession();
+      session.authState = {
+        success: true,
+        user: null,
+        key: { id: 24 },
+        apiKey: null,
+      } as typeof session.authState;
+      setProviderWithSessionRef(session, provider);
+      mocks.getCachedSystemSettings.mockResolvedValue({
+        discoveryEnabled,
+        discoveryConcurrency: 2,
+        legacyHedgeMaxInFlight: 2,
+        maxDiscoveryRounds: 2,
+        discoverySlaMs: 500,
+        racingTotalTimeoutMs: 2_000,
+        billHedgeLosers: true,
+      });
+      if (discoveryEnabled) mocks.pickDiscoveryProviders.mockResolvedValueOnce([peer]);
+      else mocks.pickRandomProviderWithExclusion.mockResolvedValueOnce(peer);
+
+      const rejection = await UpstreamProxyError.fromUpstreamResponse(
+        Response.json(
+          { error: { code: "local_capacity_exceeded" } },
+          { status: 429, headers: { "retry-after": "5" } }
+        ),
+        provider
+      );
+      const initial = Promise.withResolvers<Response>();
+      let peerSignal: AbortSignal | undefined;
+      const doForward = vi.spyOn(
+        ProxyForwarder as unknown as { doForward: (...args: unknown[]) => Promise<Response> },
+        "doForward"
+      );
+      doForward.mockImplementation(async (...args) => {
+        (args[7] as () => void)();
+        if ((args[1] as Provider).id === provider.id) return initial.promise;
+        const signal = args[6] as AbortSignal;
+        peerSignal = signal;
+        const { promise, reject } = Promise.withResolvers<Response>();
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        return promise;
+      });
+
+      const result = ProxyForwarder.send(session).catch((error) => error);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(doForward).toHaveBeenCalledTimes(2);
+      initial.reject(rejection);
+      expect(await result).toBe(rejection);
+      expect(peerSignal?.aborted).toBe(true);
+      expect(mocks.recordFailure).not.toHaveBeenCalled();
+      expect(mocks.recordEndpointFailure).not.toHaveBeenCalled();
+      expect(mocks.clearSessionProviders).not.toHaveBeenCalled();
+      expect(mocks.clearVersionedSessionProvider).not.toHaveBeenCalled();
+      expect(mocks.releaseProviderSession).toHaveBeenCalledTimes(2);
+      expect(mocks.releaseProviderSession).toHaveBeenCalledWith(provider.id, session.sessionId);
+      expect(mocks.releaseProviderSession).toHaveBeenCalledWith(peer.id, session.sessionId);
+      expect(mocks.pickDiscoveryProviders).toHaveBeenCalledTimes(discoveryEnabled ? 1 : 0);
+      expect(mocks.pickRandomProviderWithExclusion).toHaveBeenCalledTimes(discoveryEnabled ? 0 : 1);
+      const trace = session.finalizeRoutingTrace(rejection.statusCode);
+      expect(trace?.summary).toMatchObject({ outcome: "failed", statusCode: 429 });
+      expect(trace?.events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "attempt_finished",
+            provider: expect.objectContaining({ id: provider.id }),
+            outcome: "failed",
+            statusCode: 429,
+          }),
+          expect.objectContaining({
+            type: "attempt_finished",
+            provider: expect.objectContaining({ id: peer.id }),
+            outcome: "cancelled",
+          }),
+        ])
+      );
+    }
+  );
 
   test("local DB admission overload should stop hedge without circuit mutation or failover", async () => {
     const provider = createProvider({
