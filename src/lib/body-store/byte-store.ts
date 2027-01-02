@@ -1,9 +1,9 @@
 import { type FileHandle, mkdir, mkdtemp, open, rm, statfs } from "node:fs/promises";
 import path from "node:path";
-import { BufferedByteChunks } from "@/app/v1/_lib/proxy/buffered-byte-chunks";
 import { logger } from "@/lib/logger";
 import { getMemoryGovernor, LocalCapacityError, type MemoryLease } from "@/lib/memory/governor";
 import { getSpoolBudget, getSpoolRoot, spoolPrefix } from "../../../server-lib/spool-directory";
+import { GrowingBytes } from "./growing-bytes";
 
 export const STORE_SCRATCH_BYTES = 128 * 1024;
 const BLOCK_BYTES = 64 * 1024;
@@ -13,7 +13,7 @@ const warnedSpoolRoots = new Set<string>();
 
 /** 单一字节所有者。每次写入等待落盘完成，异步写队列不会积累正文副本。 */
 export class ByteStore {
-  private memory = new BufferedByteChunks(BLOCK_BYTES, BLOCK_BYTES);
+  private memory = new GrowingBytes(BLOCK_BYTES);
   private file: FileHandle | null = null;
   private directory: string | null = null;
   private diskLimit = 0;
@@ -119,7 +119,7 @@ export class ByteStore {
 
   stream(): ReadableStream<Uint8Array> {
     let position = 0;
-    const chunks = this.file ? [] : this.memoryChunks();
+    const chunks = this.file ? [] : this.memory.views();
     let index = 0;
     return new ReadableStream(
       {
@@ -137,7 +137,9 @@ export class ByteStore {
     );
   }
 
+  /** The whole body. One held in memory is handed over as it is, not copied; do not append after. */
   async arrayBuffer(): Promise<ArrayBuffer> {
+    if (!this.file) return this.memory.whole();
     const result = new Uint8Array(this.byteLength);
     const reader = this.stream().getReader();
     let offset = 0;
@@ -246,11 +248,6 @@ export class ByteStore {
       clearTimeout(timer);
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
-  }
-
-  private memoryChunks(): Uint8Array[] {
-    // 临时转移后立即归还同一组自有块，不创建无背压的 Request.tee 分支。
-    return this.memory.views();
   }
 
   private async readAt(position: number): Promise<Uint8Array> {

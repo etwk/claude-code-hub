@@ -181,7 +181,7 @@ describe("ProxyErrorHandler.handle client message", () => {
 
     expect(response.status).toBe(429);
     expect(responseText).toContain("Quota exceeded");
-    expect(responseText).toContain("cch_session_id: s_client_message");
+    expect(responseText).toContain("session_id: s_client_message");
     expect(responseText).not.toContain("sk-secret");
     expect(responseText).not.toContain("https://");
     expect(responseText).not.toContain("req_abc123");

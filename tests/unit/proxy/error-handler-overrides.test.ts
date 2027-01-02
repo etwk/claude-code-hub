@@ -91,7 +91,7 @@ describe("ProxyErrorHandler.handle overrides", () => {
     const responseText = await response.text();
 
     expect(response.status).toBe(429);
-    expect(responseText).toContain("masked quota message (cch_session_id: s_override)");
+    expect(responseText).toContain("masked quota message (session_id: s_override)");
     expect(responseText).toContain("provider_unavailable");
     expect(responseText).not.toContain("raw upstream failure");
     expect(responseText).not.toContain("req_upstream");
@@ -121,7 +121,7 @@ describe("ProxyErrorHandler.handle overrides", () => {
     const responseText = await response.text();
 
     expect(response.status).toBe(502);
-    expect(responseText).toContain("custom response (cch_session_id: s_override)");
+    expect(responseText).toContain("custom response (session_id: s_override)");
     expect(responseText).not.toContain("req_upstream");
   });
 
@@ -133,7 +133,7 @@ describe("ProxyErrorHandler.handle overrides", () => {
     const responseText = await response.text();
 
     expect(response.status).toBe(418);
-    expect(responseText).toContain("raw upstream failure (cch_session_id: s_override)");
+    expect(responseText).toContain("raw upstream failure (session_id: s_override)");
     expect(responseText).toContain('"request_id":"req_upstream"');
     expect(responseText).not.toContain("provider-a");
   });

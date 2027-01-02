@@ -21,6 +21,7 @@ import {
   recordIntakeRefusal,
   recordPreAuthLocalCapacityRejection,
 } from "./proxy/refusal-log";
+import { REPLAY_SERVED_HEADER } from "./proxy/replay/replay-identity";
 import { ProxyResponseHandler } from "./proxy/response-handler";
 import { normalizeResponseInput } from "./proxy/response-input-rectifier";
 import { ProxyResponses } from "./proxy/responses";
@@ -134,7 +135,7 @@ async function handleOwnedProxyRequest(c: Context): Promise<Response> {
     // Run guard chain; may return early Response
     const early = await pipeline.run(session);
     if (early) {
-      const isReplayServe = early.headers.has("x-cch-replay");
+      const isReplayServe = early.headers.has(REPLAY_SERVED_HEADER);
       const isHandledWarmup = early.status === 200 && session.isWarmupRequest();
       if (!isReplayServe && !isHandledWarmup) {
         await trackObservedSession(session);

@@ -7,7 +7,12 @@ import { getProxyRuntimeSettings } from "@/lib/system-settings/proxy-runtime";
 import { materializeReplayAuditFromSource } from "@/repository/message";
 import type { ProxySession } from "../session";
 import { restoreReplayResponseHeaders } from "./replay-headers";
-import { deriveReplayIdentity, REPLAY_BYPASS_HEADER, type ReplayIdentity } from "./replay-identity";
+import {
+  deriveReplayIdentity,
+  REPLAY_BYPASS_HEADER,
+  REPLAY_SERVED_HEADER,
+  type ReplayIdentity,
+} from "./replay-identity";
 import {
   getReplayStore,
   type ReplayMeta,
@@ -621,7 +626,7 @@ export class ProxyReplayGuard {
     if (mode === "live" || contentType.includes("text/event-stream")) {
       headers.set("cache-control", "no-cache");
     }
-    headers.set("x-cch-replay", mode);
+    headers.set(REPLAY_SERVED_HEADER, mode);
     return headers;
   }
 

@@ -431,7 +431,7 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
       expect(response?.status).toBe(200);
       expect(response?.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
       expect(response?.headers.get("cache-control")).toBe("no-cache");
-      expect(response?.headers.get("x-cch-replay")).toBe("completed");
+      expect(response?.headers.get("x-replay")).toBe("completed");
       await expect(response?.text()).resolves.toBe(`${firstPage.join("")}data: tail\n\n`);
 
       expect(storeControl.readChunks).toHaveBeenNthCalledWith(1, identity.replayId, 0, 64, 50);
@@ -494,7 +494,7 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
     expect(response?.headers.get("x-provider-request-id")).toBe("req-json");
     expect(response?.headers.get("connection")).toBeNull();
     expect(response?.headers.get("content-length")).toBeNull();
-    expect(response?.headers.get("x-cch-replay")).toBe("completed");
+    expect(response?.headers.get("x-replay")).toBe("completed");
     await expect(response?.text()).resolves.toBe('{"id":"resp_1","status":"completed"}');
   });
 
@@ -512,7 +512,7 @@ describe("ProxyReplayGuard：completed 全量重放", () => {
 
     const response = await ProxyReplayGuard.ensure(makeSession());
 
-    expect(response?.headers.get("x-cch-replay")).toBe("completed");
+    expect(response?.headers.get("x-replay")).toBe("completed");
     await expect(response?.text()).resolves.toBe("data: pg\n\n");
     expect(String(dbControl.rows[0].blockedReason)).toContain("pg_completed");
   });
@@ -640,7 +640,7 @@ describe("ProxyReplayGuard：owning attach-live 跟尾", () => {
 
     expect(response).not.toBeNull();
     expect(response?.status).toBe(200);
-    expect(response?.headers.get("x-cch-replay")).toBe("live");
+    expect(response?.headers.get("x-replay")).toBe("live");
     await expect(response?.text()).resolves.toBe("data: a\n\ndata: b\n\n");
 
     expect(dbControl.rows).toHaveLength(1);

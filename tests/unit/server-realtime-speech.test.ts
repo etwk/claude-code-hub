@@ -245,7 +245,7 @@ describe("speech WebSocket gateway", () => {
   );
 
   it("relays the reason the gateway gave for refusing a speech request", async () => {
-    const reason = "input must be at most 4,096 characters. (cch_session_id: s1)";
+    const reason = "input must be at most 4,096 characters. (session_id: s1)";
     const { open } = await serve((req, res) => {
       req.resume();
       res.writeHead(400, { "content-type": "application/json" });

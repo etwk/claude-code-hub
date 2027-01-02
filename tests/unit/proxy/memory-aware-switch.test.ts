@@ -125,6 +125,38 @@ describe("内存准入开关", () => {
     }
   });
 
+  it("holds a received body once: reading it whole copies nothing", async () => {
+    const restore = installGovernor(
+      new MemoryGovernor({ limit: 0, remote: false, monitor: false })
+    );
+    try {
+      const size = 48 * 1024 * 1024;
+      const chunk = new Uint8Array(64 * 1024).fill(97);
+      let sent = 0;
+      const request = new Request("http://localhost/v1/audio/speech", {
+        method: "POST",
+        body: new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent === size) return controller.close();
+            controller.enqueue(chunk);
+            sent += chunk.byteLength;
+          },
+        }),
+        duplex: "half",
+      } as RequestInit);
+      const before = process.memoryUsage().external;
+      const loaded = await loadRequestBody(request, true, undefined, "bytes");
+      const held = process.memoryUsage().external - before;
+      expect(loaded.buffer.byteLength).toBe(size);
+      expect(new Uint8Array(loaded.buffer).every((byte) => byte === 97)).toBe(true);
+      // Twice the size when the blocks received were joined into a second buffer.
+      expect(held).toBeLessThan(size * 1.25);
+      loaded.lease.release();
+    } finally {
+      restore();
+    }
+  });
+
   it("关闭时零额度也能读取并解压大正文", async () => {
     const restore = installGovernor(
       new MemoryGovernor({ limit: 0, remote: false, monitor: false })

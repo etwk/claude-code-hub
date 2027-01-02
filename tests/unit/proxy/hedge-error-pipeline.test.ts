@@ -138,7 +138,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
 
     const body = await res.json();
     expect(body.error.message).toBe(
-      "All providers are temporarily unavailable. Please try again later. (cch_session_id: s_hedge)"
+      "All providers are temporarily unavailable. Please try again later. (session_id: s_hedge)"
     );
     expect(body.error.message).not.toContain("invalid key");
     expect(body.error.details).toBeUndefined();
@@ -181,7 +181,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
     const body = await res.json();
 
     expect(body.error.message).toBe(
-      "All providers are temporarily unavailable. Please try again later. (cch_session_id: s_hedge)"
+      "All providers are temporarily unavailable. Please try again later. (session_id: s_hedge)"
     );
   });
 
@@ -207,7 +207,7 @@ describe("handleProxyRequest - hedge terminal error pipeline", async () => {
     expect(body).toEqual({
       error: {
         type: "invalid_request_error",
-        message: "hedge override (cch_session_id: s_hedge)",
+        message: "hedge override (session_id: s_hedge)",
         code: "provider_unavailable",
       },
     });

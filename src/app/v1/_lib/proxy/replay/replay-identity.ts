@@ -36,6 +36,8 @@ export interface ReplayIdentity {
 }
 
 export const REPLAY_BYPASS_HEADER = "x-cch-no-replay";
+/** On a reply served from a replay: "completed" or "live". Callers read it, so it names no software. */
+export const REPLAY_SERVED_HEADER = "x-replay";
 
 /** F2 有效开关：系统设置覆写优先（同步快照），null/无快照时跟随 env。 */
 export function isReplayEnabled(): boolean {

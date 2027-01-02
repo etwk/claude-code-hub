@@ -22,7 +22,7 @@ describe("ProxyErrorHandler.handle - session id on errors", () => {
     expect(res.headers.get("x-cch-session-id")).toBeNull();
 
     const body = await res.json();
-    expect(body.error.message).toBe("boom (cch_session_id: s_123)");
+    expect(body.error.message).toBe("boom (session_id: s_123)");
   });
 
   test("keeps fixed-window rate-limit headers while removing X-RateLimit-Type", async () => {
@@ -58,7 +58,7 @@ describe("ProxyErrorHandler.handle - session id on errors", () => {
     expect(res.headers.get("X-RateLimit-Type")).toBeNull();
 
     const body = await res.json();
-    expect(body.error.message).toBe("limit exceeded (cch_session_id: s_123)");
+    expect(body.error.message).toBe("limit exceeded (session_id: s_123)");
     expect(body.error.limit_type).toBe("daily_quota");
   });
 
@@ -88,7 +88,7 @@ describe("ProxyErrorHandler.handle - session id on errors", () => {
     expect(res.headers.get("X-RateLimit-Type")).toBeNull();
 
     const body = await res.json();
-    expect(body.error.message).toBe("too many requests (cch_session_id: s_123)");
+    expect(body.error.message).toBe("too many requests (session_id: s_123)");
     expect(body.error.limit_type).toBe("rpm");
   });
 });

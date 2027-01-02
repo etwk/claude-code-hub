@@ -14,7 +14,7 @@ describe("ProxyResponses.attachSessionIdToErrorResponse", () => {
     expect(decorated.headers.get("x-cch-session-id")).toBeNull();
 
     const body = await decorated.json();
-    expect(body.error.message).toBe("bad request (cch_session_id: s_123)");
+    expect(body.error.message).toBe("bad request (session_id: s_123)");
   });
 
   test("does nothing when sessionId is missing", async () => {
@@ -34,12 +34,12 @@ describe("ProxyResponses.attachSessionIdToErrorResponse", () => {
     expect(decorated).toBe(response);
   });
 
-  test("does not double-append when message already contains cch_session_id", async () => {
-    const response = ProxyResponses.buildError(400, "bad request (cch_session_id: s_123)");
+  test("does not double-append when message already contains session_id", async () => {
+    const response = ProxyResponses.buildError(400, "bad request (session_id: s_123)");
     const decorated = await attachSessionIdToErrorResponse("s_123", response);
 
     const body = await decorated.json();
-    expect(body.error.message).toBe("bad request (cch_session_id: s_123)");
+    expect(body.error.message).toBe("bad request (session_id: s_123)");
   });
 
   test("does not rewrite non-json error responses", async () => {
@@ -123,12 +123,18 @@ describe("attachSessionIdToErrorMessage", () => {
   });
 
   test("does not double-append when message already carries a session id", () => {
-    expect(attachSessionIdToErrorMessage("s_123", "boom (cch_session_id: s_999)")).toBe(
-      "boom (cch_session_id: s_999)"
+    expect(attachSessionIdToErrorMessage("s_123", "boom (session_id: s_999)")).toBe(
+      "boom (session_id: s_999)"
     );
   });
 
   test("appends session id suffix to plain messages", () => {
-    expect(attachSessionIdToErrorMessage("s_123", "boom")).toBe("boom (cch_session_id: s_123)");
+    expect(attachSessionIdToErrorMessage("s_123", "boom")).toBe("boom (session_id: s_123)");
+  });
+
+  test("adds the id to a reason that only mentions a session_id", () => {
+    expect(attachSessionIdToErrorMessage("s_123", "session_id: must be a string")).toBe(
+      "session_id: must be a string (session_id: s_123)"
+    );
   });
 });

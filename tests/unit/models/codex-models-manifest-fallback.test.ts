@@ -29,7 +29,7 @@ import { handleAvailableModels } from "@/app/v1/_lib/models/available-models";
 import { resolveApiKeyAuthOutcome } from "@/repository/key";
 import { findAllProviders } from "@/repository/provider";
 
-const CODEX_MODELS_ETAG = 'W/"cch-codex-bundled-v1"';
+const CODEX_MODELS_ETAG = 'W/"codex-bundled-v1"';
 
 function createApp() {
   const app = new Hono();

@@ -129,13 +129,13 @@ describe("handleProxyRequest concurrency ownership", () => {
         session.setSessionId("session-replay");
         return new Response("replayed", {
           status: 200,
-          headers: { "x-cch-replay": mode },
+          headers: { "x-replay": mode },
         });
       });
 
       const response = await handleProxyRequest(createContext());
 
-      expect(response.headers.get("x-cch-replay")).toBe(mode);
+      expect(response.headers.get("x-replay")).toBe(mode);
       expect(boundary.acquireConcurrentCounts).not.toHaveBeenCalled();
       expect(boundary.trackObservedSession).not.toHaveBeenCalled();
       expect(boundary.send).not.toHaveBeenCalled();
