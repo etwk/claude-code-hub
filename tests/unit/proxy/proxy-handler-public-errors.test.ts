@@ -202,7 +202,7 @@ describe("handleProxyRequest public error behavior", () => {
     expect(await response.json()).toEqual({
       error: {
         message:
-          "Upstream service is temporarily unavailable. Please try again later. (cch_session_id: session-forward-error)",
+          "Upstream service is temporarily unavailable. Please try again later. (session_id: session-forward-error)",
         type: "service_unavailable_error",
         code: "service_unavailable_error",
       },
@@ -288,7 +288,7 @@ describe("handleProxyRequest public error behavior", () => {
     const thrown = await handleProxyRequest(new Context(request()));
     // A replay of an earlier failed reply is served, not refused.
     boundary.runGuards.mockResolvedValueOnce(
-      new Response("data: {}\n\n", { status: 502, headers: { "x-cch-replay": "completed" } })
+      new Response("data: {}\n\n", { status: 502, headers: { "x-replay": "completed" } })
     );
     const replayed = await handleProxyRequest(new Context(request()));
 

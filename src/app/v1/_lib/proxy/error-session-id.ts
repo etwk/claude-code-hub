@@ -1,10 +1,16 @@
+/** The id a gateway behind this one attached. It names the request there; a second would not. */
+const ATTACHED_ID = /\(session_id: [^()\s]+\)$/;
+
+/**
+ * Name the session in a refusal, so that an operator can find the request. Callers read this:
+ * the label must not say which software answers.
+ */
 export function attachSessionIdToErrorMessage(
   sessionId: string | null | undefined,
   message: string
 ): string {
-  if (!sessionId) return message;
-  if (message.includes("cch_session_id:")) return message;
-  return `${message} (cch_session_id: ${sessionId})`;
+  if (!sessionId || ATTACHED_ID.test(message)) return message;
+  return `${message} (session_id: ${sessionId})`;
 }
 
 export async function attachSessionIdToErrorResponse(

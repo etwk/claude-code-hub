@@ -83,7 +83,7 @@ describe("ProxyErrorHandler.handle - upstream message passthrough", () => {
     expect(res.status).toBe(429);
     const body = await res.json();
     expect(body.error.message).toContain("Quota exceeded");
-    expect(body.error.message).toContain("(cch_session_id: s_passthrough)");
+    expect(body.error.message).toContain("(session_id: s_passthrough)");
     expect(body.error.message).not.toContain("sk-test");
     expect(body.error.message).not.toContain("https://");
     expect(body.error.message).not.toContain("api.vendor.example");
@@ -152,7 +152,7 @@ describe("ProxyErrorHandler.handle - upstream message passthrough", () => {
     const body = await res.json();
 
     expect(res.status).toBe(451);
-    expect(body.error.message).toBe("custom override (cch_session_id: s_passthrough)");
+    expect(body.error.message).toBe("custom override (session_id: s_passthrough)");
     expect(body.error.message).not.toContain("Quota exceeded");
   });
 

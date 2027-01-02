@@ -119,7 +119,7 @@ export class ProxyWarmupGuard {
 function buildWarmupResponseBody(model: string | null): Record<string, unknown> {
   return {
     model: model ?? "unknown",
-    id: `msg_cch_${crypto.randomBytes(8).toString("hex")}`,
+    id: `msg_${crypto.randomBytes(8).toString("hex")}`,
     type: "message",
     role: "assistant",
     content: [

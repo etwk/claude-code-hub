@@ -486,7 +486,7 @@ run("usage ledger integration", () => {
         for (let hit = 0; hit < 2; hit += 1) {
           const response = await ProxyReplayGuard.ensure(session);
           expect(response?.status).toBe(201);
-          expect(response?.headers.get("x-cch-replay")).toBe("completed");
+          expect(response?.headers.get("x-replay")).toBe("completed");
           await expect(response?.text()).resolves.toBe(completion.payload);
         }
 

@@ -41,7 +41,7 @@ export interface FetchedModel {
 const DEFAULT_MODELS_TIMEOUT_MS = 10000;
 
 /** Codex CLI 使用空远端清单时会回退到内置模型目录。 */
-const CODEX_MODELS_MANIFEST_ETAG = 'W/"cch-codex-bundled-v1"';
+const CODEX_MODELS_MANIFEST_ETAG = 'W/"codex-bundled-v1"';
 
 function matchesIfNoneMatch(value: string | undefined, etag: string): boolean {
   if (!value) return false;

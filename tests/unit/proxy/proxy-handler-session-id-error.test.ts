@@ -156,7 +156,7 @@ async function expectMessageSuffixOnly(
   expect(response.headers.get("x-cch-session-id")).toBeNull();
 
   const body = await response.json();
-  expect(body.error.message).toBe(`${expectedMessage} (cch_session_id: s_123)`);
+  expect(body.error.message).toBe(`${expectedMessage} (session_id: s_123)`);
 }
 
 import { Context } from "hono";
