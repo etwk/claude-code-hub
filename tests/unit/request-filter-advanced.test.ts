@@ -50,6 +50,37 @@ function createAdvancedFilter(
 // Insert Operations
 // =============================================================================
 
+test("final body filters can replace a byte-backed chat field without changing the retry baseline", async () => {
+  const url = `data:image/png;base64,${"a".repeat(100_000)}`;
+  const source = JSON.stringify({
+    model: "chat",
+    messages: [{ role: "user", content: [{ type: "image_url", image_url: { url } }] }],
+  });
+  const raw = RawJsonBody.fromChat(new TextEncoder().encode(source))!;
+  const baseline = raw.message();
+  const body = raw.cloneMessage(baseline);
+  requestFilterEngine.setFiltersForTest([
+    createAdvancedFilter([
+      { op: "set", scope: "body", path: "messages[0].content[0].image_url.url", value: "filtered" },
+    ]),
+  ]);
+  try {
+    await requestFilterEngine.applyFinal(
+      { provider: { id: 1, groupTag: null } } as Parameters<
+        typeof requestFilterEngine.applyFinal
+      >[0],
+      body,
+      new Headers()
+    );
+    expect(Buffer.concat(raw.serialize(body).parts).toString()).toBe(
+      source.replace(url, "filtered")
+    );
+    expect(Buffer.concat(raw.serialize(baseline).parts).toString()).toBe(source);
+  } finally {
+    requestFilterEngine.setFiltersForTest([]);
+  }
+});
+
 describe("Advanced Mode - Insert Operations", () => {
   beforeEach(() => {
     filterId = 0;

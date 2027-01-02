@@ -164,6 +164,22 @@ describe("请求内存确定性回收", () => {
     await unread.body!.cancel();
   });
 
+  it("bounds lease ownership when post-handoff cancellation never settles", async () => {
+    vi.useFakeTimers();
+    const governor = new MemoryGovernor({ remote: false, monitor: false });
+    const canceled = Promise.withResolvers<void>();
+    const response = await withRequestMemoryLifetime(async () => {
+      attachRequestMemory(governor.tryLease(100)!);
+      return new Response(new ReadableStream({ cancel: () => canceled.promise }));
+    });
+    const cancellation = response.body!.cancel();
+    expect(governor.snapshot().usedBytes).toBe(100);
+    await vi.advanceTimersByTimeAsync(151_000);
+    expect(governor.snapshot().usedBytes).toBe(0);
+    canceled.resolve();
+    await cancellation;
+  });
+
   it("does not release on reader.closed before source cancellation settles", async () => {
     const governor = new MemoryGovernor({ remote: false, monitor: false });
     const canceled = Promise.withResolvers<void>();

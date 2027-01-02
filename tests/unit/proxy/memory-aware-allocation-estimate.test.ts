@@ -2,6 +2,18 @@ import { describe, expect, it } from "vitest";
 import { AllocationEstimate } from "@/lib/body-store/allocation-estimate";
 
 describe("请求物化容量估算", () => {
+  it("discounts only view-backed object values across escaped and split input", () => {
+    const large = '"{\\'.repeat(5000);
+    const token = JSON.stringify(large);
+    const bytes = new TextEncoder().encode(
+      `{"model":${token},"messages":[${token},{${token} : \n ${token}}]}`
+    );
+    for (const width of [3, 4096, bytes.length]) {
+      const estimate = new AllocationEstimate();
+      for (let i = 0; i < bytes.length; i += width) estimate.feed(bytes.subarray(i, i + width));
+      expect(estimate.deferredChatBytes).toBe(token.length);
+    }
+  });
   it("同样长度的小对象集合比长文本需要更多容量", () => {
     const objects = new TextEncoder().encode(
       JSON.stringify(Array.from({ length: 1000 }, () => ({})))

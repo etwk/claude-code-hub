@@ -1,5 +1,12 @@
-import { describe, expect, it } from "vitest";
-import { isRetryableSameProviderHttpError, ProxyError } from "@/app/v1/_lib/proxy/errors";
+import { describe, expect, it, vi } from "vitest";
+import {
+  categorizeErrorAsync,
+  ErrorCategory,
+  isRetryableSameProviderHttpError,
+  ProxyError,
+} from "@/app/v1/_lib/proxy/errors";
+
+vi.mock("@/repository/error-rules", () => ({ getActiveErrorRules: async () => [] }));
 
 const provider = { id: 7, name: "worker" };
 const reason = "reference must be 1 to 30 seconds of speech.";
@@ -113,6 +120,45 @@ describe("what is kept of an upstream error reply", () => {
     expect(error.upstreamError?.safeClientMessageCandidate).toBeUndefined();
     expect(pulled).toBe(0);
     expect(cancelled).toBe(true);
+  });
+
+  describe.each(["reason", "all"] as const)("structured capacity 429 (%s)", (keep) => {
+    it.each(["type", "code"])("treats the exact error.%s as terminal", async (field) => {
+      const error = await ProxyError.fromUpstreamResponse(
+        Response.json({ error: { [field]: "local_capacity_exceeded" } }, { status: 429 }),
+        provider,
+        keep
+      );
+      expect(await categorizeErrorAsync(error)).toBe(ErrorCategory.LOCAL_OVERLOAD);
+      expect(isRetryableSameProviderHttpError(error)).toBe(false);
+    });
+
+    it.each([
+      { error: { code: "rate_limit_exceeded", message: "local_capacity_exceeded" } },
+      { error: { code: "local_capacity_exceeded_other", message: "rate limited" } },
+      { error: { details: { code: "local_capacity_exceeded" }, message: "rate limited" } },
+      { code: "local_capacity_exceeded", error: { message: "rate limited" } },
+    ])(
+      "keeps an ordinary 429 retryable even with Retry-After and a lookalike body",
+      async (body) => {
+        const error = await ProxyError.fromUpstreamResponse(
+          Response.json(body, { status: 429, headers: { "retry-after": "7" } }),
+          provider,
+          keep
+        );
+        expect(await categorizeErrorAsync(error)).toBe(ErrorCategory.PROVIDER_ERROR);
+        expect(isRetryableSameProviderHttpError(error)).toBe(true);
+      }
+    );
+
+    it("does not reinterpret a different HTTP status", async () => {
+      const error = await ProxyError.fromUpstreamResponse(
+        refusal({ error: { code: "local_capacity_exceeded" } }, 503),
+        provider,
+        keep
+      );
+      expect(await categorizeErrorAsync(error)).toBe(ErrorCategory.PROVIDER_ERROR);
+    });
   });
 
   it.each(["reason", "all"] as const)(

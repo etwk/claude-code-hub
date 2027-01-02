@@ -22,12 +22,13 @@ import {
   getErrorOverrideAsync,
   isClientAbortError,
   isEmptyResponseError,
+  isLocalCapacityRejection,
   isRateLimitError,
   ProxyError,
   type RateLimitError,
   UNKNOWN_PROXY_ERROR_MESSAGE,
 } from "./errors";
-import { recordLocalCapacityRejection } from "./refusal-log";
+import { LOCAL_CAPACITY_BLOCKED_BY, recordLocalCapacityRejection } from "./refusal-log";
 import { ProxyResponses } from "./responses";
 import type { ProxySession } from "./session";
 
@@ -179,18 +180,27 @@ function getRateLimitStatusCode(limitType: string): number {
 
 export class ProxyErrorHandler {
   static async handle(session: ProxySession, error: unknown): Promise<Response> {
-    if (isLocalCapacityError(error)) {
-      const response = buildLocalCapacityResponse();
+    if (error instanceof Error && isLocalCapacityRejection(error)) {
+      const upstream = error instanceof ProxyError ? error.upstreamError : undefined;
+      const response = buildLocalCapacityResponse(upstream?.localCapacityRetryAfter);
+      if (upstream?.shouldRetry === false) {
+        response.headers.set("x-should-retry", "false");
+      }
       ProxyErrorHandler.emitErrorTrace(session, {
         error,
         errorMessage: error.message,
         statusCode: 429,
       });
       if (session.messageContext) {
-        await ProxyErrorHandler.logErrorToDatabase(session, error.message, 429, null).catch(
-          () => undefined
-        );
-      } else {
+        // Persist the exclusion with the terminal status so the availability trigger sees both.
+        await ProxyErrorHandler.logErrorToDatabase(
+          session,
+          error.message,
+          429,
+          null,
+          LOCAL_CAPACITY_BLOCKED_BY
+        ).catch(() => undefined);
+      } else if (isLocalCapacityError(error)) {
         // message_request 行在守卫链末尾才创建；此前的容量拒绝按被拦截请求补一行，仪表盘才可见。
         const { user, apiKey } = session.authState ?? {};
         if (user && apiKey) {
@@ -207,9 +217,6 @@ export class ProxyErrorHandler {
             clientIp: session.clientIp,
           });
         }
-        await ProxyErrorHandler.logErrorToDatabase(session, error.message, 429, null).catch(
-          () => undefined
-        );
       }
       return await attachSessionIdToErrorResponse(session.sessionId, response);
     }
@@ -712,7 +719,8 @@ export class ProxyErrorHandler {
     session: ProxySession,
     errorMessage: string,
     statusCode: number,
-    rateLimitMetadata: Record<string, unknown> | null
+    rateLimitMetadata: Record<string, unknown> | null,
+    blockedBy?: string
   ): Promise<void> {
     if (!session.messageContext) {
       return;
@@ -734,6 +742,7 @@ export class ProxyErrorHandler {
         providerChain: session.getProviderChain(),
         routingTrace: session.finalizeRoutingTrace(statusCode),
         statusCode: statusCode,
+        ...(blockedBy !== undefined ? { blockedBy } : {}),
         model: session.getCurrentModel() ?? undefined,
         providerId: session.provider?.id, // 更新重试切换后的最终供应商 ID
         context1mApplied: session.getContext1mApplied(),

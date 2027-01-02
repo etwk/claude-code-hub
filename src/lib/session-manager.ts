@@ -4,6 +4,7 @@ import { Buffer } from "node:buffer";
 import crypto from "node:crypto";
 import { extractCodexSessionId } from "@/app/v1/_lib/codex/session-extractor";
 import { sanitizeHeaders, sanitizeUrl } from "@/app/v1/_lib/proxy/errors";
+import { chatStringChunks } from "@/app/v1/_lib/proxy/raw-json-model";
 import { RESERVED_INTERNAL_HEADERS } from "@/app/v1/_lib/responses-ws/internal-secret";
 import {
   normalizeClaudeClientSessionId,
@@ -839,63 +840,90 @@ export class SessionManager {
       return null;
     }
 
-    // 计算范围：前 N 条（N = min(length, 3)）
-    const count = Math.min(messages.length, 3);
-    const contents: string[] = [];
+    const hash = crypto.createHash("sha256");
+    let messageCount = 0;
+    let totalChars = 0;
+    let trailingHigh = "";
+    const append = (chunk: string) => {
+      if (!chunk.length) return;
+      totalChars += chunk.length;
 
+      // Encode the joined string, not each chunk in isolation: adjacent text fields
+      // can form a surrogate pair, including across empty fields.
+      let start = 0;
+      if (trailingHigh) {
+        const first = chunk.charCodeAt(0);
+        if (first >= 0xdc00 && first <= 0xdfff) {
+          hash.update(trailingHigh + chunk[0], "utf8");
+          start = 1;
+        } else {
+          hash.update(trailingHigh, "utf8");
+        }
+        trailingHigh = "";
+      }
+      let end = chunk.length;
+      const last = chunk.charCodeAt(end - 1);
+      if (last >= 0xd800 && last <= 0xdbff) trailingHigh = chunk[--end];
+      if (start < end) hash.update(chunk.slice(start, end), "utf8");
+    };
+
+    let preview = "";
+    const appendContent = (chunk: string) => {
+      append(chunk);
+      if (preview.length < 100) preview += chunk.slice(0, 100 - preview.length);
+    };
+
+    const count = Math.min(messages.length, 3);
     for (let i = 0; i < count; i++) {
       const message = messages[i];
-      if (message && typeof message === "object") {
-        const messageObj = message as Record<string, unknown>;
-        const content = messageObj.content;
+      if (!message || typeof message !== "object") continue;
 
-        if (typeof content === "string") {
-          contents.push(content);
-          logger.trace("SessionManager: Message content (string)", {
-            index: i,
-            preview: content.substring(0, 100),
-          });
-        } else if (Array.isArray(content)) {
-          // 支持多模态 content（数组格式）
-          const textParts = content
-            .filter(
-              (item) =>
-                item &&
-                typeof item === "object" &&
-                (item as Record<string, unknown>).type === "text"
-            )
-            .map((item) => (item as Record<string, unknown>).text);
-          const joined = textParts.join("");
-          contents.push(joined);
-          logger.trace("SessionManager: Message content (array)", {
-            index: i,
-            preview: joined.substring(0, 100),
-          });
-        } else {
-          logger.trace("SessionManager: Message content type (skipped)", {
-            index: i,
-            type: typeof content,
-          });
-        }
+      const contentChunks = chatStringChunks(message, "content");
+      const content = contentChunks ? undefined : (message as Record<string, unknown>).content;
+      const isArray = Array.isArray(content);
+      if (!contentChunks && typeof content !== "string" && !isArray) {
+        logger.trace("SessionManager: Message content type (skipped)", {
+          index: i,
+          type: typeof content,
+        });
+        continue;
       }
+
+      if (messageCount++ > 0) append("|");
+      preview = "";
+      if (contentChunks) {
+        for (const chunk of contentChunks) appendContent(chunk);
+      } else if (isArray) {
+        for (const item of content) {
+          if (!item || typeof item !== "object" || item.type !== "text") continue;
+          const textChunks = chatStringChunks(item, "text");
+          if (textChunks) {
+            for (const chunk of textChunks) appendContent(chunk);
+          } else {
+            const text: unknown = item.text;
+            // Array.join treats nullish entries as empty and applies ToString to the rest.
+            if (text != null) appendContent(`${text}`);
+          }
+        }
+      } else {
+        appendContent(content as string);
+      }
+      logger.trace(
+        isArray
+          ? "SessionManager: Message content (array)"
+          : "SessionManager: Message content (string)",
+        { index: i, preview }
+      );
     }
 
-    if (contents.length === 0) {
+    if (messageCount === 0) {
       logger.trace("SessionManager: calculateMessagesHash - no valid contents extracted");
       return null;
     }
 
-    // 拼接并计算 SHA-256 哈希
-    const combined = contents.join("|");
-    const hash = crypto.createHash("sha256").update(combined, "utf8").digest("hex");
-
-    // 截取前 16 字符（足够区分，节省存储）
-    const shortHash = hash.substring(0, 16);
-    logger.trace("SessionManager: Calculated hash", {
-      hash: shortHash,
-      messageCount: contents.length,
-      totalChars: combined.length,
-    });
+    if (trailingHigh) hash.update(trailingHigh, "utf8");
+    const shortHash = hash.digest("hex").substring(0, 16);
+    logger.trace("SessionManager: Calculated hash", { hash: shortHash, messageCount, totalChars });
 
     return shortHash;
   }

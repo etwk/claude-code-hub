@@ -10,6 +10,7 @@ import { isDbPoolAdmissionError } from "@/drizzle/admitted-client";
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { type ErrorDetectionResult, errorRuleDetector } from "@/lib/error-rule-detector";
 import { isLocalCapacityError } from "@/lib/memory/governor";
+import { LOCAL_CAPACITY_ERROR_CODE, LOCAL_CAPACITY_ERROR_MESSAGE } from "@/lib/memory/http";
 import { redactJsonString } from "@/lib/utils/message-redaction";
 import { sanitizeErrorTextForDetail } from "@/lib/utils/upstream-error-detection";
 import type { ErrorOverrideResponse } from "@/repository/error-rules";
@@ -25,7 +26,7 @@ export const ALL_PROVIDERS_UNAVAILABLE_MESSAGE =
 /** Client message for failures that are not Error instances. */
 export const UNKNOWN_PROXY_ERROR_MESSAGE = "An unknown error occurred while proxying the request.";
 
-// What ProxyError.readReason reads of an upstream error reply.
+// What ProxyError.readReasonJson reads of an upstream error reply.
 const REASON_REPLY_BYTES = 64 * 1024;
 
 /**
@@ -45,6 +46,20 @@ export function boundReason(text: string): string {
 /** OpenAI's convention: `x-should-retry: false` says asking again would be refused again. */
 function saysDoNotRetry(headers: Headers): boolean {
   return headers.get("x-should-retry")?.trim().toLowerCase() === "false";
+}
+
+/** The wire contract is a real 429 with an exact type or code in the error envelope. */
+function isLocalCapacityResponse(status: number, parsed: unknown): boolean {
+  if (status !== 429 || !parsed || typeof parsed !== "object" || !("error" in parsed)) {
+    return false;
+  }
+  const error = parsed.error;
+  return (
+    error != null &&
+    typeof error === "object" &&
+    (("code" in error && error.code === LOCAL_CAPACITY_ERROR_CODE) ||
+      ("type" in error && error.type === LOCAL_CAPACITY_ERROR_CODE))
+  );
 }
 
 export class ProxyError extends Error {
@@ -103,6 +118,9 @@ export class ProxyError extends Error {
       /** Only the reason was kept of the reply (see fromUpstreamResponse "reason"). */
       reasonOnly?: boolean;
 
+      /** Present only for a definitive upstream capacity 429; null means there was no hint. */
+      localCapacityRetryAfter?: string | null;
+
       /** The upstream said, with `x-should-retry: false`, that asking again would not help. */
       shouldRetry?: false;
     },
@@ -132,53 +150,71 @@ export class ProxyError extends Error {
     keep: "all" | "reason" = "all"
   ): Promise<ProxyError> {
     const doNotRetry = saysDoNotRetry(response.headers) ? { shouldRetry: false as const } : {};
+    const rawBodyMaxChars = 4096;
+    let body = "";
+    let parsed: unknown;
+
     if (keep === "reason") {
-      const reason = await ProxyError.readReason(response);
+      parsed = await ProxyError.readReasonJson(response);
       void response.body?.cancel().catch(() => undefined);
+    } else {
+      // 1. 读取响应体
+      try {
+        body = await response.text();
+      } catch (error) {
+        body = `Failed to read response body: ${(error as Error).message}`;
+      }
+
+      // 2. 尝试解析 JSON（支持标准/扩展 JSON Content-Type 及以 {/ [ 开头的 JSON 响应体）
+      const trimmedBody = body.trim();
+      if (
+        trimmedBody &&
+        (isJsonResponseContentType(response.headers.get("content-type")) ||
+          (trimmedBody.length <= rawBodyMaxChars &&
+            (trimmedBody.startsWith("{") || trimmedBody.startsWith("["))))
+      ) {
+        try {
+          parsed = JSON.parse(trimmedBody);
+        } catch {
+          // 不是有效 JSON，保留原始文本
+        }
+      }
+    }
+
+    if (isLocalCapacityResponse(response.status, parsed)) {
+      return new ProxyError(LOCAL_CAPACITY_ERROR_MESSAGE, response.status, {
+        body: "",
+        providerId: provider.id,
+        providerName: provider.name,
+        localCapacityRetryAfter: response.headers.get("retry-after"),
+        ...doNotRetry,
+      });
+    }
+
+    // 3. 提取错误消息
+    const extractedMessage = ProxyError.extractErrorMessage(parsed);
+    if (keep === "reason") {
+      const error = (parsed as { error?: unknown } | null)?.error;
+      const client =
+        typeof error === "string" ? error : (error as { message?: unknown } | null)?.message;
       return new ProxyError(
-        reason?.message ?? `Provider returned HTTP ${response.status}`,
+        extractedMessage
+          ? boundReason(extractedMessage)
+          : `Provider returned HTTP ${response.status}`,
         response.status,
         {
           body: "",
           providerId: provider.id,
           providerName: provider.name,
           requestId: ProxyError.extractRequestIdFromHeaders(response.headers),
-          ...(reason?.client ? { safeClientMessageCandidate: reason.client } : {}),
+          ...(extractedMessage && typeof client === "string" && client.trim()
+            ? { safeClientMessageCandidate: boundReason(client) }
+            : {}),
           reasonOnly: true,
           ...doNotRetry,
         }
       );
     }
-
-    const contentType = response.headers.get("content-type") || "";
-    let body = "";
-    let parsed: unknown;
-
-    // 1. 读取响应体
-    try {
-      body = await response.text();
-    } catch (error) {
-      body = `Failed to read response body: ${(error as Error).message}`;
-    }
-
-    // 2. 尝试解析 JSON（支持标准/扩展 JSON Content-Type 及以 {/ [ 开头的 JSON 响应体）
-    const rawBodyMaxChars = 4096;
-    const trimmedBody = body.trim();
-    if (
-      trimmedBody &&
-      (isJsonResponseContentType(contentType) ||
-        (trimmedBody.length <= rawBodyMaxChars &&
-          (trimmedBody.startsWith("{") || trimmedBody.startsWith("["))))
-    ) {
-      try {
-        parsed = JSON.parse(trimmedBody);
-      } catch {
-        // 不是有效 JSON，保留原始文本
-      }
-    }
-
-    // 3. 提取错误消息
-    const extractedMessage = ProxyError.extractErrorMessage(parsed);
     const fallbackMessage = `Provider returned ${response.status}: ${response.statusText}`;
     const message = extractedMessage || fallbackMessage;
 
@@ -210,14 +246,10 @@ export class ProxyError extends Error {
   }
 
   /**
-   * The reason a JSON error reply gives, and nothing else of it. A reason is a sentence, so a
-   * reply past REASON_REPLY_BYTES is left unread: what fills one is an echo of the request. A
-   * reply that does not say it is JSON is not read at all: it may be media that never ends.
-   * `client` is the reason as the upstream worded it, before the error type is put in front.
+   * Read only a bounded JSON reply to extract its error reason or structured capacity marker.
+   * A reply that does not say it is JSON is not read at all: it may be media that never ends.
    */
-  private static async readReason(
-    response: Response
-  ): Promise<{ message: string; client?: string } | null> {
+  private static async readReasonJson(response: Response): Promise<unknown> {
     if (!isJsonResponseContentType(response.headers.get("content-type"))) return null;
     const reader = response.body?.getReader();
     if (!reader) return null;
@@ -234,21 +266,11 @@ export class ProxyError extends Error {
     } finally {
       reader.releaseLock();
     }
-    let parsed: unknown;
     try {
-      parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch {
       return null;
     }
-    const message = ProxyError.extractErrorMessage(parsed);
-    if (!message) return null;
-    const error = (parsed as { error?: unknown } | null)?.error;
-    const worded =
-      typeof error === "string" ? error : (error as { message?: unknown } | null)?.message;
-    return {
-      message: boundReason(message),
-      ...(typeof worded === "string" && worded.trim() ? { client: boundReason(worded) } : {}),
-    };
   }
 
   /**
@@ -782,6 +804,15 @@ export class ProxyError extends Error {
   }
 }
 
+export function isLocalCapacityRejection(error: unknown): boolean {
+  return (
+    isLocalCapacityError(error) ||
+    (error instanceof ProxyError &&
+      error.statusCode === 429 &&
+      error.upstreamError?.localCapacityRetryAfter !== undefined)
+  );
+}
+
 /**
  * 错误分类：区分供应商错误和系统错误
  */
@@ -871,10 +902,10 @@ export function isRetryableUpstreamStorageCapacityError(error: Error): boolean {
  * - Upstream storage-capacity 400 can also recover on retry.
  * - Other 4xx statuses (400, 401, 402, 403, 404, 413, 415, 422, etc.) will not succeed by resending
  *   the identical unmodified request to the same provider; skip same-provider retry and fail over.
- * - Nothing is asked again of an upstream that said `x-should-retry: false`.
+ * - Capacity rejections and `x-should-retry: false` are not retried.
  */
 export function isRetryableSameProviderHttpError(error: ProxyError): boolean {
-  if (error.upstreamError?.shouldRetry === false) {
+  if (isLocalCapacityRejection(error) || error.upstreamError?.shouldRetry === false) {
     return false;
   }
   const status = error.statusCode;
@@ -1252,6 +1283,9 @@ export function isEmptyResponseError(error: unknown): error is EmptyResponseErro
  * @returns 错误分类（CLIENT_ABORT、LOCAL_OVERLOAD、NON_RETRYABLE_CLIENT_ERROR、PROVIDER_ERROR 或 SYSTEM_ERROR）
  */
 export async function categorizeErrorAsync(error: Error): Promise<ErrorCategory> {
+  // A definitive capacity rejection outranks message-based detection and user error rules.
+  if (isLocalCapacityRejection(error)) return ErrorCategory.LOCAL_OVERLOAD;
+
   // 优先级 1: 真实上游 HTTP 5xx 始终表示供应商故障
   // 必须先于基于 message/cause 的中断与传输错误启发式，避免上游正文误导分类。
   // FAKE_200_* 的 5xx 是 CCH 根据 HTTP 200 响应体合成的，不能作为权威传输状态。
@@ -1271,7 +1305,7 @@ export async function categorizeErrorAsync(error: Error): Promise<ErrorCategory>
 
   // 优先级 3: 本地 DB admission 过载。Drizzle 会把底层错误包在 cause 中，
   // 必须在网络/规则分类前识别，避免重试上游或惩罚 Provider/endpoint circuit。
-  if (isDbPoolAdmissionError(error) || isLocalCapacityError(error)) {
+  if (isDbPoolAdmissionError(error)) {
     return ErrorCategory.LOCAL_OVERLOAD;
   }
 

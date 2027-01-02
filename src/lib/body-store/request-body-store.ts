@@ -31,17 +31,56 @@ export function retainRequestMemory(owner: object, lease: MemoryLease): void {
 const ADMISSION_WAIT_MS = 20000;
 
 /**
- * How the caller holds the body: parsed whole into JSON values, or as the bytes themselves,
- * reserving what it parses out of them with reserveParsedValues.
+ * Ordinary JSON values, chat values with deferred string fields, or raw bytes with
+ * separate reservations for the fields parsed by the media endpoints.
  */
-export type RequestBodyUse = "values" | "bytes";
+export type RequestBodyUse = "values" | "bytes" | "chat";
 
-/** Parsing builds V8 heap objects; refuse one that would take most of the heap left. */
-function assertHeapRoom(bytes: number): void {
+// The governor shares a RAM budget across workers. A single worker can run out of V8 heap
+// well before that budget is spent, and concurrent disk reads all see the same free heap.
+// Account for outstanding large parses synchronously, before reading them back from disk.
+const heapKey = Symbol.for("cch.requestHeap");
+const heapState = globalThis as typeof globalThis & { [heapKey]?: { reserved: number } };
+const heapBudget = (heapState[heapKey] ??= { reserved: 0 });
+
+function guardHeap(
+  lease: MemoryLease,
+  peak: number,
+  retained: number,
+  external = 0,
+  bulk = peak >= 1024 ** 2
+): MemoryLease {
+  if (!getMemoryGovernor().enabled) return lease;
   const heap = getHeapStatistics();
-  if (getMemoryGovernor().enabled && bytes > (heap.heap_size_limit - heap.used_heap_size) * 0.5) {
+  // Small work still gets the physical headroom check but isn't queued behind bulk work.
+  if (
+    peak > (heap.heap_size_limit - heap.used_heap_size) / 2 ||
+    (bulk && peak + heapBudget.reserved > heap.heap_size_limit / 2)
+  ) {
     throw new LocalCapacityError();
   }
+  if (!bulk) return lease;
+  let charged = peak;
+  heapBudget.reserved += charged;
+  return {
+    get reservedBytes() {
+      return lease.reservedBytes;
+    },
+    tryGrow: lease.tryGrow,
+    tryGrowAsync: lease.tryGrowAsync,
+    shrinkTo(bytes) {
+      lease.shrinkTo(bytes);
+      if (charged > retained && bytes <= retained + external) {
+        heapBudget.reserved -= charged - retained;
+        charged = retained;
+      }
+    },
+    release() {
+      heapBudget.reserved -= charged;
+      charged = 0;
+      lease.release();
+    },
+  };
 }
 
 /**
@@ -58,9 +97,56 @@ export async function reserveParsedValues(
     ADMISSION_WAIT_MS,
     "body_materialize"
   );
-  retainRequestMemory(request, lease);
-  assertHeapRoom(parsed.capacityBytes);
-  return lease;
+  try {
+    const guarded = guardHeap(lease, parsed.capacityBytes, parsed.retainedBytes);
+    retainRequestMemory(request, guarded);
+    return guarded;
+  } catch (error) {
+    lease.release();
+    throw error;
+  }
+}
+
+/**
+ * Restores the full working set per field or, for a native fallback, all at once.
+ */
+export interface ChatBudget {
+  check(): void;
+  reserve(size?: number): (() => void) | undefined;
+}
+
+/**
+ * The raw bytes already have a lease. Only a consumer that actually needs a JS string
+ * pays for decoding and a possible rewrite. Accessors run synchronously, so never queue
+ * behind a competing request while holding the buffer. A failed promotion is terminal:
+ * a best-effort consumer must not swallow a rejection and forward an unchecked body.
+ */
+function deferredChatBudget(owner: ArrayBuffer, bytes: number): ChatBudget {
+  let failure: unknown;
+  let remaining = bytes;
+  return {
+    check() {
+      if (failure) throw failure;
+    },
+    reserve(size = remaining) {
+      this.check();
+      if (!remaining) return;
+      const peak = AllocationEstimate.parsePeak(size);
+      const retained = AllocationEstimate.parseRetained(size);
+      const lease = getMemoryGovernor().tryLease(peak, "body_materialize");
+      try {
+        if (!lease) throw new LocalCapacityError();
+        const guarded = guardHeap(lease, peak, retained, 0, true);
+        retainRequestMemory(owner, guarded);
+        remaining -= size;
+        return () => guarded.shrinkTo(retained);
+      } catch (error) {
+        lease?.release();
+        failure = error;
+        throw error;
+      }
+    },
+  };
 }
 
 /** 入站流只有一个消费者；大正文可重读落盘，解压逐块校验输出上限。 */
@@ -76,6 +162,8 @@ export async function loadRequestBody(
   lease: MemoryLease;
   /** 调用方完成解析后应把 lease 收缩到该值。 */
   retainedBytes: number;
+  indexedChat: boolean;
+  deferred?: ChatBudget;
 }> {
   const governor = getMemoryGovernor();
   const started = performance.now();
@@ -101,7 +189,7 @@ export async function loadRequestBody(
   let originalByteLength = 0;
   // Recognized compressed input is never materialized as JSON; estimate only
   // the retained plaintext (or the original bytes for passthrough encodings).
-  const values = use === "values";
+  const values = use !== "bytes";
   const rawEstimate = compressed ? undefined : new AllocationEstimate();
   let estimate = rawEstimate;
   try {
@@ -225,8 +313,21 @@ export async function loadRequestBody(
     estimate ??= new AllocationEstimate();
     // Held bytes are one ArrayBuffer outside the V8 heap, the same before and after parsing,
     // and an index of the members is charged by their structure before it is built.
-    const capacityBytes = values ? estimate.capacityBytes : estimate.indexedBytes;
-    const retainedBytes = values ? estimate.retainedBytes : estimate.indexedBytes;
+    const indexedChat =
+      use === "chat" &&
+      source.byteLength >= 1024 ** 2 &&
+      estimate.structureBytes <= source.byteLength / 4;
+    // One external copy, plus the normal parse/serialize allowance for eager fields.
+    const deferred = indexedChat ? estimate.deferredChatBytes : 0;
+    // Include a bounded window for identity hashing, probe matching and escaping, plus
+    // space for the lazy property descriptors shared by all attempts.
+    const views = deferred ? STORE_SCRATCH_BYTES + estimate.chatViewBytes : 0;
+    const capacityBytes = values
+      ? estimate.capacityBytes - AllocationEstimate.parsePeak(deferred) + views
+      : estimate.indexedBytes;
+    const retainedBytes = values
+      ? estimate.retainedBytes - AllocationEstimate.parseRetained(deferred) + views
+      : estimate.indexedBytes;
     governor.observe("body_decode", performance.now() - decodeStarted, source.byteLength);
     const materializeStarted = performance.now();
     // 完整过滤、重写仍需要对象。其短期物化由独立租约约束，不给每个小请求预占 100 MiB。
@@ -247,19 +348,38 @@ export async function loadRequestBody(
       materializedLease.shrinkTo(capacityBytes);
       source.restoreMemoryAfterAdmission();
     }
-    assertHeapRoom(values ? capacityBytes : estimate.structureBytes);
+    materializedLease = guardHeap(
+      materializedLease,
+      values ? capacityBytes - deferred : estimate.structureBytes,
+      values ? retainedBytes - deferred : estimate.structureBytes,
+      deferred
+    );
     const buffer = await source.arrayBuffer();
-    materializedLease.shrinkTo(capacityBytes);
     governor.observe("body_materialize", performance.now() - materializeStarted, source.byteLength);
     const lease = materializedLease;
     materializedLease = null;
-    return { buffer, encoding, originalByteLength, lease, retainedBytes };
+    return {
+      buffer,
+      encoding,
+      originalByteLength,
+      lease,
+      retainedBytes,
+      indexedChat,
+      deferred: deferred ? deferredChatBudget(buffer, deferred) : undefined,
+    };
   } finally {
+    // A cancelled direct disk read may still pin the destination in the kernel. Return
+    // its charge alongside that store's scratch only after its last I/O has settled.
     await Promise.allSettled([
-      raw.dispose(() => rawLease.release()),
-      (decoded as ByteStore | null)?.dispose(() => decodedLease?.release()),
+      raw.dispose(() => {
+        rawLease.release();
+        if (!decoded) materializedLease?.release();
+      }),
+      (decoded as ByteStore | null)?.dispose(() => {
+        decodedLease?.release();
+        materializedLease?.release();
+      }),
     ]);
     if (!decoded) decodedLease?.release();
-    materializedLease?.release();
   }
 }

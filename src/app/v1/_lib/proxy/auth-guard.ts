@@ -1,6 +1,7 @@
 import { extractApiKeyFromHeaders as sharedExtractApiKeyFromHeaders } from "@/lib/api/auth-header-extractor";
 import { getClientIpWithFreshSettings } from "@/lib/ip";
 import { logger } from "@/lib/logger";
+import { admitLargeBodyForKey } from "@/lib/memory/large-body-key-budget";
 import { LoginAbusePolicy } from "@/lib/security/login-abuse-policy";
 import { resolveApiKeyAuthOutcome } from "@/repository/key";
 import { markUserExpired } from "@/repository/user";
@@ -117,6 +118,13 @@ export class ProxyAuthenticator {
 
     if (authState.success) {
       proxyAuthPolicy.recordSuccess(clientIp, authState.apiKey ?? undefined);
+      if (authState.key) {
+        await admitLargeBodyForKey(
+          authState.key.id,
+          session.decodedRequestBodyBytes,
+          session.clientAbortSignal ?? undefined
+        );
+      }
       return null;
     }
 

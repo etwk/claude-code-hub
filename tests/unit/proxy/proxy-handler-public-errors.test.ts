@@ -65,6 +65,7 @@ vi.mock("@/app/v1/_lib/proxy/errors", async (importOriginal) => ({
 }));
 
 vi.mock("@/app/v1/_lib/proxy/refusal-log", () => ({
+  LOCAL_CAPACITY_BLOCKED_BY: "local_capacity",
   recordGuardRefusal: boundary.recordGuardRefusal,
   recordIntakeRefusal: boundary.recordIntakeRefusal,
   recordLocalCapacityRejection: boundary.recordLocalCapacityRejection,
@@ -105,6 +106,7 @@ vi.mock("@/lib/logger", () => ({
 
 import { ProxyError } from "@/app/v1/_lib/proxy/errors";
 import { handleProxyRequest } from "@/app/v1/_lib/proxy-handler";
+import { buildLocalCapacityResponse } from "@/lib/memory/http";
 import { getRequestMemoryLifetimeStats } from "@/lib/memory/request-lifetime";
 
 const settings: ProxySettingsFixture = {
@@ -313,6 +315,62 @@ describe("handleProxyRequest public error behavior", () => {
     expect((await response.json()).error.code).toBe("local_capacity_exceeded");
   });
 
+  it.each(["1", "0", "Fri, 31 Dec 2027 23:59:59 GMT", null])(
+    "relays the definitive 429 through two proxy hops with Retry-After %s",
+    async (retryAfter) => {
+      const close = vi.fn(async () => {});
+      let reply = buildLocalCapacityResponse(retryAfter);
+      for (const [hop, keep] of (["all", "reason"] as const).entries()) {
+        const sessionId = `session-hop-${hop}`;
+        boundary.runGuards.mockImplementationOnce(async (session) => {
+          session.setSessionId(sessionId);
+          session.setMessageContext({ id: 21 + hop, user: { id: 9 } } as MessageContext);
+          vi.spyOn(session, "closeLiveObservability").mockImplementation(close);
+          return null;
+        });
+        const error = await ProxyError.fromUpstreamResponse(
+          reply,
+          { id: 3, name: "other gateway" },
+          keep
+        );
+        if (hop === 1) {
+          boundary.updateMessageRequestDetailsDurably.mockRejectedValueOnce(
+            new Error("database unavailable")
+          );
+        }
+        boundary.send.mockRejectedValueOnce(error);
+        reply = await handleProxyRequest(
+          new Context(
+            new Request("http://localhost/v1/messages", {
+              method: "POST",
+              body: JSON.stringify({ model: "claude-test", messages: [] }),
+            })
+          )
+        );
+        expect(reply.status).toBe(429);
+        expect(reply.headers.get("retry-after")).toBe(retryAfter);
+        expect(await reply.clone().json()).toEqual({
+          error: {
+            type: "local_capacity_exceeded",
+            code: "local_capacity_exceeded",
+            message: `Local request capacity exhausted; retry later. (session_id: ${sessionId})`,
+          },
+        });
+        expect(boundary.updateMessageRequestDetailsDurably).toHaveBeenNthCalledWith(
+          hop + 1,
+          21 + hop,
+          expect.objectContaining({ statusCode: 429, blockedBy: "local_capacity" })
+        );
+        expect(boundary.endRequest).toHaveBeenNthCalledWith(hop + 1, 9, 21 + hop);
+      }
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(boundary.releaseConcurrentCounts).toHaveBeenCalledTimes(2);
+      expect(boundary.getErrorOverride).not.toHaveBeenCalled();
+      expect(boundary.recordLocalCapacityRejection).not.toHaveBeenCalled();
+      expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
+    }
+  );
+
   it.each([false, true])("本地过载持久化失败=%s 时都结束追踪及实时观测", async (fails) => {
     const close = vi.fn().mockResolvedValue(undefined);
     boundary.runGuards.mockImplementation(async (session) => {
@@ -336,7 +394,10 @@ describe("handleProxyRequest public error behavior", () => {
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("1");
     expect((await response.json()).error.code).toBe("local_capacity_exceeded");
-    expect(boundary.updateMessageRequestDetailsDurably).toHaveBeenCalledOnce();
+    expect(boundary.updateMessageRequestDetailsDurably).toHaveBeenCalledExactlyOnceWith(
+      17,
+      expect.objectContaining({ statusCode: 429, blockedBy: "local_capacity" })
+    );
     expect(boundary.recordLocalCapacityRejection).not.toHaveBeenCalled();
     expect(boundary.recordGuardRefusal).not.toHaveBeenCalled();
     expect(boundary.endRequest).toHaveBeenCalledExactlyOnceWith(9, 17);

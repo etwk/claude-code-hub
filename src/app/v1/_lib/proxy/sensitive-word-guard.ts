@@ -16,6 +16,7 @@
 import { db } from "@/drizzle/db";
 import { messageRequest } from "@/drizzle/schema";
 import { logger } from "@/lib/logger";
+import { isLocalCapacityError } from "@/lib/memory/governor";
 import {
   extractTextFromMessages,
   extractTextFromRerankRequest,
@@ -87,6 +88,7 @@ export class ProxySensitiveWordGuard {
 
       return null; // 通过检测，放行
     } catch (error) {
+      if (isLocalCapacityError(error)) throw error;
       logger.error("[SensitiveWordGuard] Detection error:", error);
       return null; // 降级：检测失败时放行，不阻塞正常请求
     }

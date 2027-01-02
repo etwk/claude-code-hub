@@ -45,6 +45,30 @@ function makeContext(
 }
 
 describe("ProxySession.fromContext request body decompression", () => {
+  it("charges decompressed bytes and preserves model and body isolation across chat attempts", async () => {
+    const payload = JSON.stringify({
+      model: "chat",
+      messages: [{ role: "user", content: "x".repeat(1024 ** 2) }],
+    });
+    const bytes = encoder.encode(payload);
+    const ctx = makeContext(
+      "https://hub.test/v1/chat/completions",
+      {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+      },
+      gzipSync(bytes)
+    );
+    const session = await ProxySession.fromContext(ctx);
+    expect(session.decodedRequestBodyBytes).toBe(bytes.length);
+    session.beginProviderAttempt();
+    (session.request.message.messages as { content: string }[])[0].content = "first provider";
+    session.beginProviderAttempt();
+    const sent = session.request.rawJson!.serialize(session.request.message);
+    expect(Buffer.concat(sent.parts).toString()).toBe(payload);
+    expect(session.getMessagesLength()).toBe(1);
+  });
+
   it("decompresses a zstd codex /v1/responses body and strips content-encoding", async () => {
     const payload = JSON.stringify({
       model: "gpt-5-codex",

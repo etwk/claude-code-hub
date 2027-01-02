@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 let redisClientRef: {
@@ -41,6 +42,8 @@ vi.mock("@/lib/session-tracker", () => ({
   },
 }));
 
+import { RawJsonBody } from "@/app/v1/_lib/proxy/raw-json-model";
+import { logger } from "@/lib/logger";
 import { SessionManager } from "@/lib/session-manager";
 
 const MESSAGES = [{ role: "user", content: "identical tenant-sensitive prompt" }];
@@ -122,6 +125,92 @@ beforeEach(() => {
       };
     }
   );
+});
+
+describe("SessionManager.calculateMessagesHash", () => {
+  it("hashes byte-backed content and text without fully decoding either field", () => {
+    const large = '\ufeff"\\\n\u0000漢😀'.repeat(4_200);
+    const first = `${large}\ud800`;
+    const prefix = `${"p".repeat(98)}\ud83d`;
+    const left = `\ude00${large}\ud83d`;
+    const right = `\ude00${large}\ud800`;
+    const last = "\udc00tail\ud800";
+    const messages = [
+      { content: first },
+      {
+        content: [
+          { type: "text", text: prefix },
+          { type: "text", text: left },
+          { type: "image_url", text: large },
+          { type: "text", text: "" },
+          { type: "text", text: null },
+          { type: "text", text: right },
+        ],
+      },
+      { content: last },
+      { content: large },
+    ];
+    const json = JSON.stringify({ messages });
+    const raw = RawJsonBody.fromChat(new TextEncoder().encode(json), {
+      check() {},
+      reserve() {
+        throw new Error("Unexpected full chat string decode");
+      },
+    });
+    if (!raw) throw new Error("Expected a byte-backed chat body");
+
+    const joined = [first, prefix + left + right, last].join("|");
+    const hash = createHash("sha256").update(joined, "utf8").digest("hex").slice(0, 16);
+    expect(SessionManager.calculateMessagesHash(raw.message().messages)).toBe(hash);
+    expect(vi.mocked(logger.trace).mock.calls).toEqual([
+      ["SessionManager: Message content (string)", { index: 0, preview: first.slice(0, 100) }],
+      ["SessionManager: Message content (array)", { index: 1, preview: prefix + left[0] }],
+      ["SessionManager: Message content (string)", { index: 2, preview: last }],
+      ["SessionManager: Calculated hash", { hash, messageCount: 3, totalChars: joined.length }],
+    ]);
+    expect(SessionManager.calculateMessagesHash(JSON.parse(json).messages)).toBe(hash);
+  });
+
+  it.each([
+    { name: "non-array input", messages: null, joined: null },
+    { name: "an empty message list", messages: [], joined: null },
+    { name: "a single empty contribution", messages: [{ content: [] }], joined: "" },
+    {
+      name: "no valid content in the first three messages",
+      messages: [null, { content: 0 }, { content: {} }, { content: "ignored" }],
+      joined: null,
+    },
+    {
+      name: "empty string and array content around a skipped message",
+      messages: [{ content: "" }, { content: false }, { content: [] }, { content: "ignored" }],
+      joined: "|",
+    },
+    {
+      name: "text part join coercion",
+      messages: [
+        {
+          content: [
+            null,
+            { type: "text", text: 0 },
+            { type: "text", text: false },
+            { type: "text", text: null },
+            { type: "text" },
+            { type: "text", text: ["a", null, ["b", "c"]] },
+            { type: "text", text: {} },
+            { type: "image_url", text: "ignored" },
+          ],
+        },
+        { content: "end" },
+      ],
+      joined: "0falsea,,b,c[object Object]|end",
+    },
+  ])("preserves the legacy hash for $name", ({ messages, joined }) => {
+    const hash =
+      joined === null
+        ? null
+        : createHash("sha256").update(joined, "utf8").digest("hex").slice(0, 16);
+    expect(SessionManager.calculateMessagesHash(messages)).toBe(hash);
+  });
 });
 
 describe("SessionManager content-hash mapping tenant isolation", () => {

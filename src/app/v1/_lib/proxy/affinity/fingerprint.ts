@@ -1,5 +1,7 @@
-import { sha256Hex, stableStringify } from "@/lib/request-identity";
+import { createHash } from "node:crypto";
+import { sha256Hex, stableStringify, writeStableJson } from "@/lib/request-identity";
 import type { ClientFormat } from "../format-mapper";
+import { chatStringChunks, isByteBackedString } from "../raw-json-model";
 
 /**
  * 最长前缀亲和的链式指纹（CCHP planner/session/fingerprint.go 的移植与改进）。
@@ -89,6 +91,8 @@ function computeChainInner(
   format: ClientFormat,
   window: number
 ): FingerprintChain | null {
+  if (format === "openai") return computeOpenAIChatChain(message, window);
+
   const extracted = extractConversation(message, format);
   if (!extracted) return null;
 
@@ -140,8 +144,6 @@ function extractConversation(
   switch (format) {
     case "claude":
       return extractClaude(body);
-    case "openai":
-      return extractOpenAIChat(body);
     case "response":
       return extractResponses(body);
     case "gemini":
@@ -251,59 +253,120 @@ function digestMediaSource(source: Record<string, unknown> | null): string {
 
 // ===== openai (Chat Completions) =====
 
-function extractOpenAIChat(body: Record<string, unknown>): ExtractedConversation | null {
-  const messages = body.messages;
+class OpenAIHash {
+  private readonly hash = createHash("sha256");
+  private bytes = 0;
+
+  constructor(previous?: FingerprintBoundary) {
+    if (previous) {
+      this.hash.update(previous.fp);
+      this.bytes = previous.prefixBytes;
+    }
+  }
+
+  // ASCII tags and punctuation separate variable fields. Both writers keep surrogate
+  // pairs together within strings, so each chunk can be encoded independently.
+  write = (chunk: string): void => {
+    if (!chunk) return;
+    this.hash.update(chunk);
+    this.bytes += byteLength(chunk);
+  };
+
+  finish(depth: number): FingerprintBoundary {
+    return { depth, fp: this.hash.digest("hex").slice(0, 32), prefixBytes: this.bytes };
+  }
+}
+
+function computeOpenAIChatChain(
+  body: Record<string, unknown>,
+  window: number
+): FingerprintChain | null {
+  const messages = readChatStructure(body, "messages");
   if (!Array.isArray(messages)) return null;
 
-  const sysSegments: string[] = [SEP];
-  appendTools(sysSegments, body.tools, (tool) => {
-    const fn = readRecord(tool, "function");
+  const system = new OpenAIHash();
+  system.write(SEP);
+  const tools = sortedTools(readChatStructure(body, "tools"), (tool) => {
+    const fn = asRecord(readChatStructure(tool, "function"));
+    const spec = fn ?? tool;
     return {
-      name: fn ? readString(fn, "name") : readString(tool, "name"),
-      description: fn ? readString(fn, "description") : readString(tool, "description"),
-      parameters: fn ? readRecord(fn, "parameters") : null,
+      name: readString(spec, "name"),
+      description: readChatString(spec, "description"),
+      parameters: fn ? asRecord(readChatStructure(fn, "parameters")) : null,
     };
   });
+  for (const spec of tools) {
+    system.write(`${SEP}${spec.name}:`);
+    writeChatString(spec.description, system.write);
+    system.write(":");
+    if (spec.parameters) writeStableJson(spec.parameters, system.write);
+  }
 
-  const normalizedMessages: NormalizedMessage[] = [];
-  let inLeadingSystem = true;
+  let sys: FingerprintBoundary | undefined;
+  const tail: FingerprintBoundary[] = [];
   for (const raw of messages) {
     if (!raw || typeof raw !== "object") continue;
     const msg = raw as Record<string, unknown>;
     const role = readString(msg, "role");
     // 前导 system/developer 消息属于跨对话稳定段，并入 F_sys
-    if (inLeadingSystem && (role === "system" || role === "developer")) {
-      sysSegments.push(SEP, role, ":", serializeUnknownContent(msg.content));
+    if (!sys && (role === "system" || role === "developer")) {
+      system.write(`${SEP}${role}:`);
+      writeChatContent(msg, system.write);
       continue;
     }
-    inLeadingSystem = false;
+    sys ??= system.finish(0);
 
-    const parts: string[] = [SEP, role];
-    parts.push(SEP, "content:", serializeUnknownContent(msg.content));
-    const toolCalls = msg.tool_calls;
+    const previous = tail[tail.length - 1] ?? sys;
+    const entry = new OpenAIHash(previous);
+    entry.write(`${SEP}${role}${SEP}content:`);
+    writeChatContent(msg, entry.write);
+    const toolCalls = readChatStructure(msg, "tool_calls");
     if (Array.isArray(toolCalls)) {
       for (const call of toolCalls) {
         if (!call || typeof call !== "object") continue;
         const typedCall = call as Record<string, unknown>;
-        const fn = readRecord(typedCall, "function");
+        const fn = asRecord(readChatStructure(typedCall, "function"));
         // 剥 call id
-        parts.push(
-          SEP,
-          "tool_call:",
-          fn ? readString(fn, "name") : "",
-          ":",
-          fn ? readString(fn, "arguments") : ""
-        );
+        entry.write(`${SEP}tool_call:`);
+        if (fn) writeChatString(readChatString(fn, "name"), entry.write);
+        entry.write(":");
+        if (fn) writeChatString(readChatString(fn, "arguments"), entry.write);
       }
     }
-    if (msg.tool_call_id !== undefined) {
-      // tool 角色消息：剥 tool_call_id，内容已在 content 段
-      parts.push(SEP, "tool_result");
+    if (isByteBackedString(msg, "tool_call_id") || msg.tool_call_id !== undefined) {
+      // Only presence matters, not the ID itself.
+      entry.write(`${SEP}tool_result`);
     }
-    normalizedMessages.push(finishMessage(parts, false));
+    tail.push(entry.finish(previous.depth + 1));
   }
 
-  return { sysSegments, messages: normalizedMessages };
+  if (tail.length > window) tail.splice(0, tail.length - window);
+  return { sys: sys ?? system.finish(0), tail };
+}
+
+function readChatStructure(record: Record<string, unknown>, key: string): unknown {
+  // A byte-backed string will never pass the caller's array or record check.
+  return isByteBackedString(record, key) ? undefined : record[key];
+}
+
+function readChatString(record: Record<string, unknown>, key: string): Iterable<string> {
+  return chatStringChunks(record, key) ?? readString(record, key);
+}
+
+function writeChatString(value: Iterable<string>, write: (chunk: string) => void): void {
+  if (typeof value === "string") write(value);
+  else for (const chunk of value) write(chunk);
+}
+
+function writeChatContent(msg: Record<string, unknown>, write: (chunk: string) => void): void {
+  const chunks = chatStringChunks(msg, "content");
+  if (chunks) {
+    writeChatString(chunks, write);
+    return;
+  }
+  const content = msg.content;
+  if (typeof content === "string") write(content);
+  else if (content !== undefined && content !== null) writeStableJson(content, write);
 }
 
 // ===== response (OpenAI Responses / Codex) =====
@@ -461,13 +524,12 @@ interface NormalizedToolSpec {
   parameters: Record<string, unknown> | null;
 }
 
-function appendTools(
-  segments: string[],
+function sortedTools<T extends { name: string }>(
   tools: unknown,
-  project: (tool: Record<string, unknown>) => NormalizedToolSpec
-): void {
-  if (!Array.isArray(tools) || tools.length === 0) return;
-  const specs: NormalizedToolSpec[] = [];
+  project: (tool: Record<string, unknown>) => T
+): T[] {
+  const specs: T[] = [];
+  if (!Array.isArray(tools)) return specs;
   for (const raw of tools) {
     if (!raw || typeof raw !== "object") continue;
     const spec = project(raw as Record<string, unknown>);
@@ -475,8 +537,16 @@ function appendTools(
     specs.push(spec);
   }
   // 按 name 排序：工具顺序差异不产生不同 F_sys
-  specs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-  for (const spec of specs) {
+  return specs.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+function appendTools(
+  segments: string[],
+  tools: unknown,
+  project: (tool: Record<string, unknown>) => NormalizedToolSpec
+): void {
+  if (!Array.isArray(tools) || tools.length === 0) return;
+  for (const spec of sortedTools(tools, project)) {
     segments.push(
       SEP,
       spec.name,
@@ -518,7 +588,10 @@ function readString(record: Record<string, unknown>, key: string): string {
 }
 
 function readRecord(record: Record<string, unknown>, key: string): Record<string, unknown> | null {
-  const value = record[key];
+  return asRecord(record[key]);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;

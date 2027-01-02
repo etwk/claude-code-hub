@@ -230,6 +230,32 @@ describe("message terminal CAS and durable acknowledgement", () => {
     expect(pipelineExec).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["sync", "async"])(
+    "commits the capacity exclusion alongside the 429 (%s)",
+    async (mode) => {
+      // Load the repository only after installing this mode's mocked module boundary.
+      vi.resetModules();
+      const id = 807;
+      const patch = { durationMs: 200, statusCode: 429, blockedBy: "local_capacity" };
+      if (mode === "sync") {
+        const { set } = installSyncDurableBoundaries([{ id }]);
+        const { updateMessageRequestDetailsDurably } = await import("@/repository/message");
+        await expect(updateMessageRequestDetailsDurably(id, patch)).resolves.toBe(true);
+        expect(set).toHaveBeenCalledExactlyOnceWith(expect.objectContaining(patch));
+      } else {
+        const execute = vi.fn(async (_query: SqlQuery) => [{ id }]);
+        installAsyncDurableBoundaries(execute);
+        const { updateMessageRequestDetailsDurably } = await import("@/repository/message");
+        await expect(updateMessageRequestDetailsDurably(id, patch)).resolves.toBe(true);
+        expect(execute).toHaveBeenCalledOnce();
+        const { sql, params } = renderSql(execute.mock.calls[0]?.[0]);
+        expect(sql).toContain('"status_code" = CASE');
+        expect(sql).toContain('"blocked_by" = CASE');
+        expect(params).toEqual(expect.arrayContaining([429, "local_capacity"]));
+      }
+    }
+  );
+
   it("uses the direct DB update path when durable mode is synchronous", async () => {
     vi.resetModules();
     const { set, writerExecute } = installSyncDurableBoundaries();

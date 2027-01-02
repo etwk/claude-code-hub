@@ -15,6 +15,7 @@ export type MessageRequestUpdatePatch = {
   durationMs?: number;
   costUsd?: string;
   statusCode?: number;
+  blockedBy?: string;
   inputTokens?: number;
   outputTokens?: number;
   ttftMs?: number | null;
@@ -270,6 +271,7 @@ const COLUMN_MAP: Record<keyof MessageRequestUpdatePatch, string> = {
   durationMs: "duration_ms",
   costUsd: "cost_usd",
   statusCode: "status_code",
+  blockedBy: "blocked_by",
   inputTokens: "input_tokens",
   outputTokens: "output_tokens",
   // ttfb_ms 是 TTFT 的历史列名，见 schema.ts 的说明
