@@ -137,23 +137,24 @@ export class ByteStore {
     );
   }
 
-  /** The whole body. One held in memory is handed over as it is, not copied; do not append after. */
+  /**
+   * The whole body, without copying when already in memory. Do not append after this call.
+   * On a failed spill read, keep the result's lease until dispose's onSettled callback.
+   */
   async arrayBuffer(): Promise<ArrayBuffer> {
+    this.checkActive();
     if (!this.file) return this.memory.whole();
-    const result = new Uint8Array(this.byteLength);
-    const reader = this.stream().getReader();
+    const result = new ArrayBuffer(this.byteLength);
     let offset = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        result.set(value, offset);
-        offset += value.byteLength;
-      }
-    } finally {
-      reader.releaseLock();
+    while (offset < result.byteLength) {
+      const position = offset;
+      const length = Math.min(BLOCK_BYTES, result.byteLength - position);
+      offset += await this.operation(() =>
+        this.readInto(new Uint8Array(result, position, length), position)
+      );
     }
-    return result.buffer;
+    this.checkActive();
+    return result;
   }
 
   /** 只由所有者调用；等待在途文件操作后清理，避免提前归还仍在使用的工作集。 */
@@ -255,12 +256,16 @@ export class ByteStore {
   }
 
   private async readAtInternal(position: number): Promise<Uint8Array> {
-    if (!this.file || this.disposed) throw new Error("Body store disposed");
     const chunk = new Uint8Array(Math.min(BLOCK_BYTES, this.byteLength - position));
-    const operation = this.file.read(chunk, 0, chunk.byteLength, position);
-    const { bytesRead } = await operation;
-    if (bytesRead === 0) throw new Error("Unexpected EOF in body store");
+    const bytesRead = await this.readInto(chunk, position);
     return chunk.subarray(0, bytesRead);
+  }
+
+  private async readInto(target: Uint8Array, position: number): Promise<number> {
+    if (!this.file) throw new Error("Body store disposed");
+    const { bytesRead } = await this.file.read(target, 0, target.byteLength, position);
+    if (bytesRead === 0) throw new Error("Unexpected EOF in body store");
+    return bytesRead;
   }
 
   private async spill(): Promise<void> {

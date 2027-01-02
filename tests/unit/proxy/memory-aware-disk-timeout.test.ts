@@ -27,12 +27,12 @@ afterEach(() => {
 });
 
 describe("磁盘故障与取消", () => {
-  function setup() {
+  function setup(limit = STORE_SCRATCH_BYTES) {
     disk.statfs.mockResolvedValue({ type: 0, bavail: 1024 ** 3, bsize: 4096 });
     disk.mkdtemp.mockResolvedValue("C:/cch-test-spool/owned");
     disk.open.mockResolvedValue({ write: disk.write, read: disk.read, close: disk.close });
     const governor = new MemoryGovernor({
-      limit: STORE_SCRATCH_BYTES,
+      limit,
       remote: false,
       monitor: false,
       enabled: true,
@@ -86,38 +86,127 @@ describe("磁盘故障与取消", () => {
     expect(disk.rm).toHaveBeenCalledOnce();
   });
 
-  it("物化排队归还内存后，重新分配的读缓冲仍跟随实际磁盘 I/O 结束", async () => {
-    vi.useFakeTimers();
-    setup();
-    const governor = new MemoryGovernor({
-      limit: STORE_SCRATCH_BYTES * 2 + 4096,
-      remote: false,
-      monitor: false,
-      enabled: true,
-    });
-    const lease = governor.tryLease(STORE_SCRATCH_BYTES)!;
-    const store = new ByteStore(lease);
-    disk.write.mockResolvedValue({ bytesWritten: 100 });
-    await store.append(new Uint8Array(100));
-    await store.releaseMemoryForAdmission();
-    expect(governor.snapshot().usedBytes).toBe(0);
-    const materialized = governor.tryLease(STORE_SCRATCH_BYTES + 4096)!;
-    materialized.shrinkTo(4096);
-    store.restoreMemoryAfterAdmission();
+  it("reads short spilled slices directly into the result in order", async () => {
+    const { lease } = setup();
+    const block = 64 * 1024;
+    const body = Uint8Array.from({ length: block + 33 }, (_, index) => index % 251);
+    const store = new ByteStore(lease, { hotBytes: 0 });
+    disk.write.mockImplementation(async (_bytes, _offset, length) => ({ bytesWritten: length }));
+    disk.read.mockImplementation(
+      async (target: Uint8Array, offset: number, length: number, position: number) => {
+        const bytesRead = position === 0 ? 31 : length;
+        target.set(body.subarray(position, position + bytesRead), offset);
+        return { bytesRead };
+      }
+    );
+    try {
+      await store.append(body);
+      const result = await store.arrayBuffer();
+      expect(disk.read.mock.calls.map(([, , length, position]) => [length, position])).toEqual([
+        [block, 0],
+        [block, 31],
+        [2, block + 31],
+      ]);
+      for (const [target, , length] of disk.read.mock.calls) {
+        expect(target.buffer).toBe(result);
+        expect(target.byteLength).toBe(length);
+      }
+      expect(Buffer.from(result).equals(body)).toBe(true);
+    } finally {
+      await store.dispose(() => lease.release());
+    }
+  });
+
+  it("rejects unexpected EOF while reading a spilled body", async () => {
+    const { lease } = setup();
+    const store = new ByteStore(lease, { hotBytes: 0 });
+    disk.write.mockResolvedValue({ bytesWritten: 2 });
+    disk.read.mockResolvedValueOnce({ bytesRead: 1 }).mockResolvedValueOnce({ bytesRead: 0 });
+    try {
+      await store.append(new Uint8Array(2));
+      await expect(store.arrayBuffer()).rejects.toThrow("Unexpected EOF in body store");
+    } finally {
+      await store.dispose(() => lease.release());
+    }
+  });
+
+  it.each(["timeout", "abort"])(
+    "%s stops materializing a spill but keeps its leases until the read settles",
+    async (mode) => {
+      vi.useFakeTimers();
+      const block = 64 * 1024;
+      const bodySize = block + 1;
+      const { governor, lease } = setup(STORE_SCRATCH_BYTES + bodySize);
+      const controller = new AbortController();
+      const reason = new Error("Request canceled");
+      const store = new ByteStore(lease, {
+        hotBytes: 0,
+        signal: controller.signal,
+        ioTimeoutMs: 20,
+      });
+      disk.write.mockImplementation(async (_bytes, _offset, length) => ({ bytesWritten: length }));
+      await store.append(new Uint8Array(bodySize));
+      await store.releaseMemoryForAdmission();
+      expect(governor.snapshot().usedBytes).toBe(0);
+      const materialized = governor.tryLease(STORE_SCRATCH_BYTES + bodySize)!;
+      materialized.shrinkTo(bodySize);
+      store.restoreMemoryAfterAdmission();
+      const release = () => {
+        materialized.release();
+        lease.release();
+      };
+      const read = Promise.withResolvers<{ bytesRead: number }>();
+      disk.read.mockReturnValue(read.promise);
+      const buffer = store.arrayBuffer();
+      const rejected =
+        mode === "timeout"
+          ? expect(buffer).rejects.toBeInstanceOf(LocalCapacityError)
+          : expect(buffer).rejects.toBe(reason);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(disk.read).toHaveBeenCalledOnce();
+        if (mode === "timeout") await vi.advanceTimersByTimeAsync(20);
+        else controller.abort(reason);
+        await rejected;
+        await store.dispose(release);
+        expect(governor.snapshot().usedBytes).toBe(STORE_SCRATCH_BYTES + bodySize);
+        expect(disk.close).not.toHaveBeenCalled();
+        read.resolve({ bytesRead: block });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(disk.read).toHaveBeenCalledOnce();
+        expect(disk.close).toHaveBeenCalledOnce();
+        expect(governor.snapshot().usedBytes).toBe(0);
+      } finally {
+        read.resolve({ bytesRead: block });
+        await store.dispose(release);
+      }
+    }
+  );
+
+  it("does not return a spilled body when disposed during its last read", async () => {
+    const { governor, lease } = setup();
+    const store = new ByteStore(lease, { hotBytes: 0 });
+    const started = Promise.withResolvers<void>();
     const read = Promise.withResolvers<{ bytesRead: number }>();
-    disk.read.mockReturnValue(read.promise);
-    const buffer = store.arrayBuffer();
-    const rejected = expect(buffer).rejects.toBeInstanceOf(LocalCapacityError);
-    await vi.advanceTimersByTimeAsync(20000);
+    disk.write.mockResolvedValue({ bytesWritten: 1 });
+    disk.read.mockImplementation(() => {
+      started.resolve();
+      return read.promise;
+    });
+    await store.append(new Uint8Array(1));
+    const rejected = expect(store.arrayBuffer()).rejects.toBeInstanceOf(LocalCapacityError);
+    await started.promise;
+    const disposed = store.dispose(() => lease.release());
+    try {
+      expect(disk.close).not.toHaveBeenCalled();
+      expect(governor.snapshot().usedBytes).toBe(STORE_SCRATCH_BYTES);
+    } finally {
+      read.resolve({ bytesRead: 1 });
+      await disposed;
+    }
     await rejected;
-    materialized.release();
-    await store.dispose(() => lease.release());
-    expect(governor.snapshot().usedBytes).toBe(STORE_SCRATCH_BYTES);
-    expect(disk.close).not.toHaveBeenCalled();
-    read.resolve({ bytesRead: 100 });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(governor.snapshot().usedBytes).toBe(0);
     expect(disk.close).toHaveBeenCalledOnce();
+    expect(governor.snapshot().usedBytes).toBe(0);
   });
 
   it("门控失败立即返回，慢磁盘清理完成前保留额度", async () => {

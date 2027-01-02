@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { chatStringChunks } from "@/app/v1/_lib/proxy/raw-json-model";
 
 /**
  * 请求身份原语：Replay 身份推导与前缀亲和 scope 共用的哈希工具。
@@ -60,18 +61,42 @@ export function buildPublicSessionIdentity(sessionId: string, keyId: number | st
  * 用于无原始 buffer 时从解析后 message 派生确定性字节。
  */
 export function stableStringify(value: unknown): string {
+  let text = "";
+  writeStableJson(value, (chunk) => {
+    text += chunk;
+  });
+  return text;
+}
+
+/** Same canonical JSON for replay and affinity, without building a body-sized string. */
+export function writeStableJson(value: unknown, write: (chunk: string) => void): void {
   if (value === null || typeof value !== "object") {
-    return JSON.stringify(value) ?? "null";
+    write(JSON.stringify(value) ?? "null");
+    return;
   }
   if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item)).join(",")}]`;
+    write("[");
+    for (let index = 0; index < value.length; index++) {
+      if (index) write(",");
+      if (index in value) writeStableJson(value[index], write);
+    }
+    write("]");
+    return;
   }
-  const keys = Object.keys(value as Record<string, unknown>).sort();
-  const parts: string[] = [];
-  for (const key of keys) {
-    const child = (value as Record<string, unknown>)[key];
-    if (child === undefined) continue;
-    parts.push(`${JSON.stringify(key)}:${stableStringify(child)}`);
+  write("{");
+  let first = true;
+  for (const key of Object.keys(value).sort()) {
+    const chunks = chatStringChunks(value, key);
+    const child = chunks ? undefined : (value as Record<string, unknown>)[key];
+    if (!chunks && child === undefined) continue;
+    if (!first) write(",");
+    first = false;
+    write(`${JSON.stringify(key)}:`);
+    if (chunks) {
+      write('"');
+      for (const chunk of chunks) write(JSON.stringify(chunk).slice(1, -1));
+      write('"');
+    } else writeStableJson(child, write);
   }
-  return `{${parts.join(",")}}`;
+  write("}");
 }

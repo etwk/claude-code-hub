@@ -1,5 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { isDeepStrictEqual } from "node:util";
+import { CHAT_STRING_VIEW_BYTES } from "@/lib/body-store/allocation-estimate";
+import type { ChatBudget } from "@/lib/body-store/request-body-store";
 import type { ResponseInputRectifierAction } from "./response-input-rectifier";
 
 const encoder = new TextEncoder();
@@ -345,17 +347,57 @@ export function jsonTypeOf(value: unknown): string {
 
 // Chat policy must see real strings, including for nested edits and session hashing. A large
 // string is decoded once on first use; writes shadow the getter on that attempt only.
-const stringReaders = new WeakSet<() => unknown>();
+const stringReaders = new WeakMap<() => unknown, Uint8Array>();
+
+/** Read an unchanged field without invoking its memoizing getter. Attempt edits shadow it. */
+export function chatStringChunks(object: object, key: string): Iterable<string> | undefined {
+  const get = Object.getOwnPropertyDescriptor(object, key)?.get;
+  const bytes = get && stringReaders.get(get);
+  if (!bytes) return;
+  return { [Symbol.iterator]: () => decodeStringChunks(bytes) };
+}
+
+// Token has already passed UTF-8 and JSON validation. Split only between complete
+// escape sequences and code points. A pair of escaped UTF-16 surrogates must also
+// reach the same hash.update/JSON.stringify call, even across a chunk boundary.
+function* decodeStringChunks(bytes: Uint8Array): Generator<string> {
+  const end = bytes.length - 1;
+  let carry = "";
+  for (let start = 1; start < end; ) {
+    let next = Math.min(end, start + 16 * 1024);
+    while ((bytes[next] & 0xc0) === 0x80) next--;
+    const escaped = bytes.subarray(start, next).includes(0x5c);
+    if (escaped) {
+      for (let pos = start; pos < next; pos++) {
+        if (bytes[pos] !== 0x5c) continue;
+        pos += bytes[pos + 1] === 0x75 ? 5 : 1;
+        if (pos >= next) next = pos + 1;
+      }
+    }
+    const text = decoder.decode(bytes.subarray(start, next));
+    const part: string = carry + (escaped ? JSON.parse(`"${text}"`) : text);
+    const last = part.charCodeAt(part.length - 1);
+    carry = last >= 0xd800 && last <= 0xdbff && next < end ? part.slice(-1) : "";
+    yield carry ? part.slice(0, -1) : part;
+    start = next;
+  }
+}
 
 export function isByteBackedString(object: object, key: string): boolean {
   const read = Object.getOwnPropertyDescriptor(object, key)?.get;
   return read !== undefined && stringReaders.has(read);
 }
 
-function lazyString(bytes: Uint8Array, key: string): PropertyDescriptor {
+function lazyString(bytes: Uint8Array, key: string, budget?: ChatBudget): PropertyDescriptor {
   let value: string | undefined;
-  const get = () => (value ??= decodeKey(bytes, 0, bytes.length));
-  stringReaders.add(get);
+  const get = () => {
+    if (value !== undefined) return value;
+    const done = budget?.reserve(bytes.length);
+    value = decodeKey(bytes, 0, bytes.length);
+    done?.();
+    return value;
+  };
+  stringReaders.set(get, bytes);
   return {
     enumerable: true,
     configurable: true,
@@ -371,7 +413,12 @@ function lazyString(bytes: Uint8Array, key: string): PropertyDescriptor {
  * as views. This is only an optimization: ambiguous or unusually shaped inputs go through
  * the ordinary parser and serializer. Never replay a duplicate key hidden by JSON.parse.
  */
-function readChatValue(bytes: Uint8Array, start: number, end: number): unknown {
+function readChatValue(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  budget?: ChatBudget
+): unknown {
   let pos = start;
   function read(depth: number): unknown {
     if (depth > 64) throw unsupportedChat;
@@ -400,8 +447,8 @@ function readChatValue(bytes: Uint8Array, start: number, end: number): unknown {
         pos = skipWhitespace(bytes, skipWhitespace(bytes, keyEnd) + 1);
         if (bytes[pos] === 0x22) {
           const after = skipString(bytes, pos);
-          if (after - pos > FORWARD_AS_RECEIVED_BYTES) {
-            Object.defineProperty(result, key, lazyString(bytes.subarray(pos, after), key));
+          if (after - pos > CHAT_STRING_VIEW_BYTES) {
+            Object.defineProperty(result, key, lazyString(bytes.subarray(pos, after), key, budget));
           } else {
             defineMember(result, key, decodeKey(bytes, pos, after));
           }
@@ -508,7 +555,9 @@ export class RawJsonBody {
   /** Large chat fields stay readable (unlike opaque media); the snapshot is never edited. */
   private chat?: Record<string, unknown>;
 
-  static fromChat(bytes: Uint8Array): RawJsonBody | null {
+  private chatBudget?: ChatBudget;
+
+  static fromChat(bytes: Uint8Array, budget?: ChatBudget): RawJsonBody | null {
     const body = RawJsonBody.from(bytes, "chat");
     if (typeof body === "string" || !body.keys.has("messages")) return null;
     const { keys, spans } = body;
@@ -516,7 +565,7 @@ export class RawJsonBody {
     let index = 0;
     try {
       for (const key of keys) {
-        const value = readChatValue(bytes, spans[index + 1], spans[index + 2]);
+        const value = readChatValue(bytes, spans[index + 1], spans[index + 2], budget);
         defineMember(chat, key, value);
         index += 3;
       }
@@ -525,10 +574,12 @@ export class RawJsonBody {
       throw error;
     }
     body.chat = chat;
+    body.chatBudget = budget;
     return body;
   }
 
   cloneMessage(message: Record<string, unknown>): Record<string, unknown> {
+    this.chatBudget?.check();
     return this.chat
       ? (copyChatValue(message) as Record<string, unknown>)
       : cloneRawJsonMessage(message);
@@ -612,6 +663,17 @@ export class RawJsonBody {
     return message;
   }
 
+  /** A full debug snapshot needs a lease even when the provider only sees byte views. */
+  snapshot(body: ByteViews): string {
+    const done = this.chatBudget?.reserve();
+    const text =
+      body.parts.length === 1
+        ? decoder.decode(body.parts[0])
+        : Buffer.concat(body.parts).toString("utf8");
+    done?.();
+    return text;
+  }
+
   private parse(index: number): unknown {
     const value = this.bytes.subarray(this.spans[index * 3 + 1], this.spans[index * 3 + 2]);
     return JSON.parse(decoder.decode(value));
@@ -623,6 +685,7 @@ export class RawJsonBody {
    * ones are appended. Unchanged, this is one view of the received body.
    */
   serialize(message: Record<string, unknown>): ByteViews {
+    this.chatBudget?.check();
     const { bytes, keys, spans } = this;
     const out = new SpanWriter(bytes);
     let first = true;

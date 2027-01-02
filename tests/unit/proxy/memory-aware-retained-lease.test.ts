@@ -95,7 +95,10 @@ describe("解析后的请求额度按实际持有量占用", () => {
             messages: [{ role: "user", content: "x".repeat(size) }],
           }),
         });
-        await ProxySession.fromContext(createContext(request));
+        const session = await ProxySession.fromContext(createContext(request));
+        // A policy that needs full text still has to claim the extra heap.
+        const messages = session.request.message.messages as { content: string }[];
+        expect(messages[0].content.length).toBe(size);
         return new Response("OK");
       });
     try {
@@ -109,6 +112,57 @@ describe("解析后的请求额度按实际持有量占用", () => {
       heap.mockReset();
     }
   });
+  it("holds unmodified chats concurrently under a budget too small for one eager parse", async () => {
+    const mib = 1024 ** 2;
+    const governor = installGovernor(6 * mib);
+    const open = async (content: string, probe: boolean) =>
+      withRequestMemoryLifetime(async () => {
+        const body = JSON.stringify({ model: "m", messages: [{ role: "user", content }] });
+        const request = new Request("https://hub.test/v1/chat/completions", {
+          method: "POST",
+          body,
+        });
+        const session = await ProxySession.fromContext(createContext(request));
+        expect(session.isProbeRequest()).toBe(probe);
+        session.beginProviderAttempt();
+        const sent = session.request.rawJson!.serialize(session.request.message);
+        expect(sent.parts[0].buffer).toBe(session.request.buffer);
+        expect(sent.byteLength).toBe(Buffer.byteLength(body));
+        return new Response("OK");
+      });
+    const pad = " ".repeat(mib);
+    const responses = await Promise.all([
+      open(`${pad}CoUnT`, true),
+      open(`FO${pad}O`, false),
+      open(`foo${pad}`, true),
+      open(`not a probe${pad}`, false),
+    ]);
+    await Promise.all(responses.map((response) => response.body!.cancel()));
+    expect(governor.snapshot().usedBytes).toBe(0);
+  });
+
+  it("rejects before a native fallback or a policy read can exceed the remaining budget", async () => {
+    const governor = installGovernor(2 * 1024 ** 2);
+    const content = "x".repeat(1024 ** 2);
+    const run = (duplicate: boolean) =>
+      withRequestMemoryLifetime(async () => {
+        const body = `{"model":"m","messages":[{"content":"${content}"${duplicate ? ',"content":"last"' : ""}}]}`;
+        const request = new Request("https://hub.test/v1/chat/completions", {
+          method: "POST",
+          body,
+        });
+        const session = await ProxySession.fromContext(createContext(request));
+        const messages = session.request.message.messages as { content: string }[];
+        expect(() => messages[0].content).toThrow();
+        // A best-effort consumer swallowing the first error cannot allow an unchecked send.
+        session.beginProviderAttempt();
+        return new Response("unexpected");
+      });
+    await expect(run(true)).rejects.toMatchObject({ statusCode: 429 });
+    await expect(run(false)).rejects.toMatchObject({ statusCode: 429 });
+    expect(governor.snapshot().usedBytes).toBe(0);
+  });
+
   it("持有量估算为原始字节、UTF-16 字符串、结构与出站副本，低于解析峰值", () => {
     const bytes = new TextEncoder().encode(
       JSON.stringify({ messages: [{ role: "user", content: "x".repeat(100_000) }] })

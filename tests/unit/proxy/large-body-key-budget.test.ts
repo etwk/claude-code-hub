@@ -126,6 +126,50 @@ describe("large decoded request bodies per authenticated key", () => {
     await next.body!.cancel();
   });
 
+  it("admits a new burst after a previous consumer releases its Redis lease", async () => {
+    config.REDIS_URL = "redis://configured.example";
+    config.CCH_LARGE_BODY_KEY_BUDGET_BYTES = 4 * MIB;
+    const pending = Promise.withResolvers<void>();
+    let used = 0;
+    redisClient.mockReturnValue({
+      eval(_script: string, _keyCount: number, _key: string, action: string, member: string) {
+        const bytes = Number.parseInt(member, 10);
+        if (action === "release") used -= bytes;
+        else if (bytes + used > 4 * MIB) {
+          pending.resolve();
+          return Promise.resolve(0);
+        } else used += bytes;
+        return Promise.resolve(1);
+      },
+    });
+    const previous = await hold(7, 4 * MIB);
+    const next = hold(7, MIB);
+    await pending.promise;
+    expect(used).toBe(4 * MIB);
+    await previous.body!.cancel();
+    const admitted = await next;
+    expect(used).toBe(MIB);
+    await admitted.body!.cancel();
+    expect(used).toBe(0);
+  });
+
+  it("bounds parked bytes across keys and releases that allowance on cancellation", async () => {
+    config.REDIS_URL = "redis://configured.example";
+    config.CCH_LARGE_BODY_KEY_BUDGET_BYTES = 96 * MIB;
+    const acquire = vi.fn(async () => 0);
+    redisClient.mockReturnValue({ eval: acquire });
+    const abort = new AbortController();
+    const queued = hold(7, 32 * MIB, abort.signal);
+    const reason = new Error("caller cancelled");
+    const rejected = expect(queued).rejects.toBe(reason);
+    await expect(hold(8, MIB)).rejects.toBeInstanceOf(LocalCapacityError);
+    abort.abort(reason);
+    await rejected;
+    acquire.mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+    const replacement = await hold(8, 32 * MIB);
+    await replacement.body!.cancel();
+  });
+
   it("fails closed rather than splitting the budget when the configured Redis is unreachable", async () => {
     config.REDIS_URL = "redis://unavailable.example";
     redisClient.mockReturnValue({ eval: vi.fn().mockRejectedValue(new Error("unavailable")) });

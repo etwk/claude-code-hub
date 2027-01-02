@@ -15,7 +15,11 @@ import {
   normalizeEndpointPath,
   V1_ENDPOINT_PATHS,
 } from "@/app/v1/_lib/proxy/endpoint-paths";
-import { RawJsonBody, rewriteRawJsonResponseInput } from "@/app/v1/_lib/proxy/raw-json-model";
+import {
+  chatStringChunks,
+  RawJsonBody,
+  rewriteRawJsonResponseInput,
+} from "@/app/v1/_lib/proxy/raw-json-model";
 import { isRemoteCompactionV2Request } from "@/app/v1/_lib/proxy/remote-compaction";
 import { MAX_DECOMPRESSED_REQUEST_BYTES } from "@/app/v1/_lib/proxy/request-body-codec";
 import { AllocationEstimate } from "@/lib/body-store/allocation-estimate";
@@ -1642,6 +1646,25 @@ export class ProxySession {
     }
 
     const firstMessage = messages[0] as Record<string, unknown>;
+    const chunks = chatStringChunks(firstMessage, "content");
+    if (chunks) {
+      // A long literal may still be a whitespace-padded probe. Keep only the
+      // possible word, not megabytes of padding or a lowercased copy.
+      let word = "";
+      let trailing = false;
+      for (const chunk of chunks) {
+        const part = word ? chunk : chunk.trimStart();
+        const text = part.trimEnd();
+        if (!text) {
+          if (part && word) trailing = true;
+          continue;
+        }
+        if (trailing || word.length + text.length > 5) return false;
+        word += text;
+        trailing = part.length !== text.length;
+      }
+      return /^(foo|count)$/i.test(word);
+    }
     const content = firstMessage.content;
 
     // content 必须是字符串
@@ -2025,7 +2048,11 @@ async function parseRequestBody(
     // These may hold what any request may: how much a recording or document may take is the
     // provider's to say.
     jsonEndpoint ? MAX_DECOMPRESSED_REQUEST_BYTES : undefined,
-    jsonEndpoint ? "bytes" : "values"
+    jsonEndpoint
+      ? "bytes"
+      : normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.CHAT_COMPLETIONS
+        ? "chat"
+        : "values"
   );
   retainRequestMemory(c.req.raw, loaded.lease);
   if (jsonEndpoint) {
@@ -2189,15 +2216,8 @@ async function parseRequestBody(
   // 非 multipart：按 content-encoding（zstd/gzip/deflate/br）解压请求体，
   // 使下游模型解析、过滤、计费、日志与转发都基于明文。
   const requestBodyBuffer = loaded.buffer;
-  // Still a normal, fully guarded chat. Reserve for a full decode: any policy may read or
-  // transform the entire conversation. Index only large string-dominated objects; dense
-  // inputs are better served by the native parser than by keeping another object graph.
-  if (
-    normalizeEndpointPath(pathname) === V1_ENDPOINT_PATHS.CHAT_COMPLETIONS &&
-    requestBodyBuffer.byteLength >= 1024 * 1024 &&
-    loaded.structureBytes <= requestBodyBuffer.byteLength / 4
-  ) {
-    const rawJson = RawJsonBody.fromChat(new Uint8Array(requestBodyBuffer));
+  if (loaded.indexedChat) {
+    const rawJson = RawJsonBody.fromChat(new Uint8Array(requestBodyBuffer), loaded.deferred);
     if (rawJson) {
       const message = rawJson.message();
       loaded.lease.shrinkTo(loaded.retainedBytes);
@@ -2213,6 +2233,9 @@ async function parseRequestBody(
       };
     }
   }
+  // Invalid, duplicated or otherwise unindexable chat: restore the ordinary full
+  // working set before decoding. A capacity refusal is not a JSON syntax error.
+  const finishDecode = loaded.deferred?.reserve();
   let requestBodyText = "";
   try {
     requestBodyText = new TextDecoder().decode(requestBodyBuffer);
@@ -2231,6 +2254,7 @@ async function parseRequestBody(
     requestBodyLog = requestBodyText;
     requestBodyLogNote = "请求体不是合法 JSON，已记录原始文本。";
   }
+  finishDecode?.();
   // 解析峰值已结束。请求剩余生命周期（含长时间流式响应、过滤、重试与后台消费者）按正文结构
   // 估算的实际持有量占用额度；密集小对象的 V8 开销计入 structureBytes，不能只按字节数估算。
   loaded.lease.shrinkTo(loaded.retainedBytes);

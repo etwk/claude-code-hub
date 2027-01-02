@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { getEnvConfig } from "@/lib/config/env.schema";
-import { buildScopeTag, sha256Hex, stableStringify } from "@/lib/request-identity";
+import { buildScopeTag, sha256Hex, writeStableJson } from "@/lib/request-identity";
 import { getCachedProxyRuntimeSettings } from "@/lib/system-settings/proxy-runtime";
 import { isAudioSpeechEndpointPath, isSystemOneEndpointPath } from "../endpoint-paths";
 import type { ClientFormat } from "../format-mapper";
@@ -66,7 +67,9 @@ export function deriveReplayIdentity(session: ProxySession): ReplayIdentity | nu
     const format = session.originalFormat;
     const model = session.getOriginalModel();
     const scopeTag = buildScopeTag(keyId, format, model);
-    const bodyHash = sha256Hex(stableStringify(message));
+    const hash = createHash("sha256");
+    writeStableJson(message, (chunk) => hash.update(chunk));
+    const bodyHash = hash.digest("hex");
     const idempotencyKey =
       session.headers.get("idempotency-key")?.trim() ||
       session.headers.get("x-idempotency-key")?.trim() ||

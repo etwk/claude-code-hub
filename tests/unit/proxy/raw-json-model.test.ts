@@ -3,9 +3,10 @@ import { isDeepStrictEqual } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { computeFingerprintChain } from "@/app/v1/_lib/proxy/affinity/fingerprint";
 import { extractTextFromMessages } from "@/lib/message-extractor";
-import { stableStringify } from "@/lib/request-identity";
+import { stableStringify, writeStableJson } from "@/lib/request-identity";
 import {
   type ByteViews,
+  chatStringChunks,
   RawJsonBody,
   RawJsonValue,
   rewriteRawJsonModel,
@@ -176,6 +177,34 @@ describe("scanJsonObject", () => {
 describe("Indexed Chat Completions", () => {
   const large = `data:image/png;base64,${"eA==".repeat(40_000)}`;
   const source = ` { "model" : "alias", "messages": [{"role":"user","content":[{"type":"text","text":"check me"},{"type":"image_url","image_url":{"url":"${large}"}}]}],"seed":9007199254740993 }\n`;
+
+  it.each(["\\uD800\\uDC00", "\\uD800x", 'a\\"b', "\\\\", "\\t", "汉字", "𐀀"])(
+    "keeps %s intact across streaming identity boundaries",
+    (separator) => {
+      for (let split = 0; split <= 7; split++) {
+        const text = `{"messages":[{"content":"${"x".repeat(16384 - split)}${separator}suffix"}]}`;
+        const expected = JSON.parse(text);
+        const raw = RawJsonBody.fromChat(bytesOf(text), {
+          check() {},
+          reserve() {
+            throw new Error("full decode");
+          },
+        })!;
+        const message = raw.message();
+        const first = (message.messages as { content: string }[])[0];
+        const chunks = chatStringChunks(first, "content")!;
+        const bytes = Buffer.concat(Array.from(chunks, (part) => Buffer.from(part)));
+        expect(bytes.equals(Buffer.from(expected.messages[0].content))).toBe(true);
+        let canonical = "";
+        writeStableJson(message, (part) => {
+          canonical += part;
+        });
+        expect(canonical).toBe(JSON.stringify(expected));
+        first.content = "changed";
+        expect(stableStringify(message)).toBe('{"messages":[{"content":"changed"}]}');
+      }
+    }
+  );
 
   it("keeps nested strings undecoded on a redirect and isolates subsequent attempts", () => {
     const bytes = bytesOf(source);

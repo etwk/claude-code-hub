@@ -4116,7 +4116,7 @@ export class ProxyForwarder {
             session.forwardedRequestBody =
               retainForwardedBody &&
               (isLangfuseEnabled() || session.shouldPersistSessionRequestArtifacts())
-                ? Buffer.concat(requestBody.parts).toString("utf8")
+                ? indexedChat.snapshot(requestBody)
                 : null;
           } else {
             session.forwardedRequestBody = retainForwardedBody

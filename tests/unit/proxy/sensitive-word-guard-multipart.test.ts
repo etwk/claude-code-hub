@@ -46,6 +46,7 @@ vi.mock("@/lib/sensitive-word-detector", () => ({
 
 import { ProxySensitiveWordGuard } from "@/app/v1/_lib/proxy/sensitive-word-guard";
 import { ProxySession } from "@/app/v1/_lib/proxy/session";
+import { LocalCapacityError } from "@/lib/memory/governor";
 import { sensitiveWordDetector } from "@/lib/sensitive-word-detector";
 
 function createContext(request: Request) {
@@ -118,6 +119,26 @@ async function createDeepSystemOneSession(
 
 beforeEach(() => {
   vi.clearAllMocks();
+});
+
+describe("ProxySensitiveWordGuard - indexed chats", () => {
+  it("inspects text beyond the first window and propagates admission failures", async () => {
+    const session = await createJsonSession(
+      { model: "m", messages: [{ role: "user", content: `${"x".repeat(1024 ** 2)}blocked` }] },
+      "/v1/chat/completions"
+    );
+    const response = await ProxySensitiveWordGuard.ensure(session);
+    expect(response?.status).toBe(400);
+    const messages = session.request.message.messages as object[];
+    Object.defineProperty(messages[0], "content", {
+      get() {
+        throw new LocalCapacityError();
+      },
+    });
+    await expect(ProxySensitiveWordGuard.ensure(session)).rejects.toMatchObject({
+      statusCode: 429,
+    });
+  });
 });
 
 describe("ProxySensitiveWordGuard - multipart image logical body", () => {

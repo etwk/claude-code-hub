@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { RawJsonBody } from "@/app/v1/_lib/proxy/raw-json-model";
 import { deriveReplayIdentity } from "@/app/v1/_lib/proxy/replay/replay-identity";
 import type { ProxySession } from "@/app/v1/_lib/proxy/session";
 import { buildScopeTag } from "@/lib/request-identity";
@@ -68,6 +69,21 @@ beforeEach(() => {
 });
 
 describe("deriveReplayIdentity：确定性", () => {
+  it("streams the canonical filtered message rather than the incoming token text", () => {
+    const text = `{"stream":true,"messages":[{"role":"user","content":"${"x".repeat(20_000)}\\u0061"}]}`;
+    const raw = RawJsonBody.fromChat(new TextEncoder().encode(text), {
+      check() {},
+      reserve() {
+        throw new Error("full decode");
+      },
+    })!;
+    const message = raw.message();
+    const id = deriveReplayIdentity(makeSession({ message }));
+    expect(id).not.toBeNull();
+    expect(id).toEqual(deriveReplayIdentity(makeSession({ message: JSON.parse(text) })));
+    (message.messages as { content: string }[])[0].content = "filtered";
+    expect(deriveReplayIdentity(makeSession({ message }))?.replayId).not.toBe(id!.replayId);
+  });
   it.each(["/v1/systemone", "/V1/SystemOne/?trace=1"])(
     "does not create a streaming replay identity for System One: %s",
     (endpoint) => {

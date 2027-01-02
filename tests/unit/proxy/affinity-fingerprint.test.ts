@@ -7,6 +7,8 @@ import {
   fingerprintTip,
   MAX_AFFINITY_WINDOW,
 } from "@/app/v1/_lib/proxy/affinity/fingerprint";
+import { RawJsonBody } from "@/app/v1/_lib/proxy/raw-json-model";
+import { sha256Hex } from "@/lib/request-identity";
 
 const HEX32 = /^[0-9a-f]{32}$/;
 
@@ -387,6 +389,123 @@ describe("computeFingerprintChain - openai leading system merge", () => {
       "openai"
     );
     expect(chain.tail).toHaveLength(2);
+  });
+});
+
+describe("computeFingerprintChain - byte-backed OpenAI chat", () => {
+  function byteBackedChat(json: string): Record<string, unknown> {
+    const raw = RawJsonBody.fromChat(new TextEncoder().encode(json), {
+      check() {},
+      reserve() {
+        throw new Error("Affinity must not materialize byte-backed strings");
+      },
+    });
+    if (!raw) throw new Error("Expected a byte-backed chat body");
+    return raw.message();
+  }
+
+  it("preserves every digest and byte count across escaped and multibyte string chunks", () => {
+    // The escaped high surrogate ends exactly at a 16 KiB raw chunk boundary.
+    const large = `${"x".repeat(16 * 1024 - 6)}🚀\uFEFF\\"\n\t\uD800x\uDC00${"界".repeat(9000)}`;
+    const url = `data:image/png;base64,${"aA+/".repeat(9000)}`;
+    const body = {
+      tools: [
+        { function: { name: "z", description: "Z" } },
+        {
+          function: { name: "a", description: "A", parameters: { z: [{ note: large }], a: true } },
+        },
+      ],
+      messages: [
+        null,
+        { role: "system", content: large },
+        { role: "developer", content: [{ type: "text", text: large }] },
+        { role: "user", content: large },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: large },
+            { type: "image_url", image_url: { url, detail: "high" } },
+          ],
+        },
+        { role: "assistant", tool_calls: [{ function: { name: "a", arguments: large } }] },
+        { role: "tool", tool_call_id: "call-1", content: 0 },
+        { role: "system", content: "late" },
+      ],
+    };
+    const json = JSON.stringify(body).replaceAll("🚀", "\\uD83D\\uDE80");
+
+    // Hash the original joined normalization independently of the chunked writer.
+    const parameters = JSON.stringify({ a: true, z: [{ note: large }] });
+    const developer = JSON.stringify([{ text: large, type: "text" }]);
+    const multimodal = JSON.stringify([
+      { text: large, type: "text" },
+      { image_url: { detail: "high", url }, type: "image_url" },
+    ]);
+    const sep = "\u001f";
+    const system = `${sep}${sep}a:A:${parameters}${sep}z:Z:${sep}system:${large}${sep}developer:${developer}`;
+    const sys = {
+      depth: 0,
+      fp: sha256Hex(system).slice(0, 32),
+      prefixBytes: Buffer.byteLength(system),
+    };
+    const tail: FingerprintChain["tail"] = [];
+    for (const text of [
+      `${sep}user${sep}content:${large}`,
+      `${sep}user${sep}content:${multimodal}`,
+      `${sep}assistant${sep}content:${sep}tool_call:a:${large}`,
+      `${sep}tool${sep}content:0${sep}tool_result`,
+      `${sep}system${sep}content:late`,
+    ]) {
+      const prev = tail[tail.length - 1] ?? sys;
+      tail.push({
+        depth: prev.depth + 1,
+        fp: sha256Hex(prev.fp + text).slice(0, 32),
+        prefixBytes: prev.prefixBytes + Buffer.byteLength(text),
+      });
+    }
+    expect(mustChain(JSON.parse(json), "openai")).toEqual({ sys, tail });
+    expect(mustChain(byteBackedChat(json), "openai")).toEqual({ sys, tail });
+    expect(mustChain(byteBackedChat(json), "openai", 2)).toEqual({ sys, tail: tail.slice(-2) });
+  });
+
+  it("does not consume discarded fields or the bytes of a tool result ID", () => {
+    const large = "ignored".repeat(3000);
+    const body = {
+      tools: [
+        { name: large, description: large, function: { name: "run" } },
+        { function: { parameters: { ignored: large } } },
+      ],
+      messages: [
+        { role: "system", content: "sys", tool_calls: large, tool_call_id: large },
+        {
+          role: "assistant",
+          tool_calls: [{ id: large, function: { name: "run", arguments: { ignored: large } } }],
+        },
+        { role: "tool", tool_call_id: large, content: "done" },
+      ],
+    };
+    const equivalent = {
+      tools: [{ function: { name: "run" } }],
+      messages: [
+        { role: "system", content: "sys" },
+        { role: "assistant", tool_calls: [{ function: { name: "run" } }] },
+        { role: "tool", tool_call_id: null, content: "done" },
+      ],
+    };
+    expect(mustChain(byteBackedChat(JSON.stringify(body)), "openai")).toEqual(
+      mustChain(equivalent, "openai")
+    );
+  });
+
+  it("hashes attempt edits instead of the original byte-backed string", () => {
+    const body = byteBackedChat(
+      JSON.stringify({ messages: [{ role: "user", content: "x".repeat(9000) }] })
+    );
+    const [message] = body.messages as Record<string, unknown>[];
+    message.content = [{ text: "edited 🐈", type: "text" }];
+    expect(mustChain(body, "openai")).toEqual(
+      mustChain({ messages: [{ role: "user", content: message.content }] }, "openai")
+    );
   });
 });
 

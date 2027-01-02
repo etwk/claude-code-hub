@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { getEnvConfig } from "@/lib/config/env.schema";
 import { logger } from "@/lib/logger";
 import { getRedisClient } from "@/lib/redis/client";
@@ -9,6 +10,13 @@ const LARGE_BODY_BYTES = 1024 * 1024;
 const LEASE_TTL_MS = 60_000;
 const RENEW_INTERVAL_MS = 15_000;
 const RENEW_RETRY_MS = 5_000;
+
+// A response can reach the client before its last consumer and Redis release finish.
+// Bound parked bodies across all keys, including on a worker without global admission.
+const MAX_WAITING_BYTES = 32 * 1024 ** 2;
+const waitKey = Symbol.for("cch.largeBodyWaiting");
+const waitState = globalThis as typeof globalThis & { [waitKey]?: { bytes: number } };
+const waiting = (waitState[waitKey] ??= { bytes: 0 });
 
 // One sorted set per authenticated key: expiry in the score and bytes in each unique
 // member. Only acquisition sums members, and each live member accounts for >= 1 MiB.
@@ -89,9 +97,24 @@ async function acquireInRedis(
   const remove = () => {
     void mutate("release").catch((error) => warn("release", error));
   };
+  const acquire = () => untilAborted(mutate("acquire", limit, bytes), signal);
   let acquired: unknown;
   try {
-    acquired = await untilAborted(mutate("acquire", limit, bytes), signal);
+    acquired = await acquire();
+    // Only recheck an explicit full ledger. Never retry transport failures, extend
+    // an existing grant, or select a provider before the atomic reservation succeeds.
+    if (acquired === 0 && bytes <= Math.min(limit / 2, MAX_WAITING_BYTES - waiting.bytes)) {
+      waiting.bytes += bytes;
+      try {
+        for (const ms of [50, 150, 300, 500]) {
+          await delay(ms, undefined, { signal });
+          acquired = await acquire();
+          if (acquired !== 0) break;
+        }
+      } finally {
+        waiting.bytes -= bytes;
+      }
+    }
   } catch (error) {
     // The acquire may have reached Redis despite cancellation or transport failure.
     // Send cleanup behind it; the TTL is the fallback if delivery remains uncertain.
